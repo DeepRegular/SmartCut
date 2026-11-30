@@ -316,7 +316,7 @@ fn pcr_packet(pid: u16, pcr: &[u8; 6]) -> [u8; PACKET] {
 
 /// CRC-32/MPEG-2, which every section ends with and no section is accepted
 /// without.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= (b as u32) << 24;
@@ -1557,7 +1557,19 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
     if pos > 0 {
         f.seek(SeekFrom::Start(pos as u64))?;
     }
-    let mut buf = vec![0u8; WINDOW];
+    // Not past the end of the recording the range opens in, where the file
+    // is several joined end to end: what comes after the seam is another
+    // recording's -- another channel's time table, guide and clock, the time
+    // of day moved back by the difference between two clocks that have
+    // nothing to do with each other (07:12 written for a range that opened
+    // at 17:01), or no guide at all for a service that is not on it. A range
+    // opening just before a seam is cut off there (see
+    // [`crate::plan::plan_on`]) and the next one, which opens after it, reads
+    // its own.
+    let window = next_seam(input, pos).map_or(WINDOW, |at| {
+        usize::try_from(at - pos.max(0) as u64).map_or(WINDOW, |len| len.min(WINDOW))
+    });
+    let mut buf = vec![0u8; window];
     let n = read_fully(&mut f, &mut buf)?;
     buf.truncate(n);
     let Some((base, stride)) = framing(&buf) else {
@@ -1703,6 +1715,22 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
         }
     }
     Ok(out)
+}
+
+/// The first byte after `pos` where one of several transport streams joined
+/// end to end gives way to the next ([`crate::restamp::cat_of`]), for an
+/// input read through the table that says so. `None` for every other
+/// recording -- a disc's clip whose clocks are put back together included:
+/// it is one recording, and read as it always was.
+fn next_seam(input: &crate::input::Input, pos: i64) -> Option<u64> {
+    // The URL [`crate::input::Input::parse`] gives such a file.
+    let (table, _) = input.url.strip_prefix("restamp:")?.split_once('|')?;
+    let table = crate::restamp::Restamp::decode(table)?;
+    if !table.found() {
+        return None;
+    }
+    let from = pos.max(0) as u64;
+    table.seams().into_iter().map(|s| s.at).find(|&at| at > from)
 }
 
 // --- what the recording says the programme was ---------------------------
@@ -5823,6 +5851,62 @@ mod tests {
         assert!((after - (1.4 - 1800.0)).abs() < 1e-3, "{after}");
         let after = reading("smartcut-clock-on.ts", 1.0, 1800.0).expect("a clock");
         assert!((after - (1.4 + 1800.0)).abs() < 1e-3, "{after}");
+    }
+
+    #[test]
+    fn the_clock_is_not_read_past_a_seam_into_the_next_recording() {
+        // A picture, the clock a tenth at a time, and two recordings joined
+        // at the twentieth packet: the time table and the guide arrive only
+        // after the join, on the other recording's clock.
+        let mut out = Vec::new();
+        let (mut cc, mut ec) = (0u8, 0u8);
+        let mut seam = 0;
+        for tenth in 0..40 {
+            if tenth == 20 {
+                seam = out.len();
+            }
+            let t = if tenth >= 20 { 7000.0 } else { 29_000.0 } + f64::from(tenth) / 10.0;
+            out.extend_from_slice(&pcr_at(0x1FF, t));
+            if tenth == 0 {
+                let pts = (29_001.0 * 90_000.0) as i64;
+                let mut p = vec![0x47, 0x41, 0xFF, 0x10, 0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5];
+                p.extend_from_slice(&[
+                    0x21 | (((pts >> 30) & 7) << 1) as u8,
+                    (pts >> 22) as u8,
+                    (((pts >> 15) & 0x7F) << 1) as u8 | 1,
+                    (pts >> 7) as u8,
+                    ((pts & 0x7F) << 1) as u8 | 1,
+                ]);
+                p.resize(PACKET, 0xFF);
+                out.extend_from_slice(&p);
+            }
+            if tenth == 24 {
+                packetize(PID_EIT, &eit_pf(1, 0, &[]), &mut ec, &mut out);
+                packetize(PID_TDT, &tot(61_000, 1, 0, 50), &mut cc, &mut out);
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-past-a-seam.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let path = at.to_string_lossy().to_string();
+        // Read as the one recording it says it is, everything is taken.
+        let plain = crate::input::Input::plain(&path);
+        let snap = snapshot_at(&plain, 0, 1).expect("a reading");
+        assert!(snap.tot.is_some() && !snap.eit.is_empty());
+        // Read as two joined end to end, nothing of the second is.
+        let mut joined = plain.clone();
+        joined.url = format!("restamp:cat188;0:0:0,{seam}:0:0|{path}");
+        assert_eq!(next_seam(&joined, 0), Some(seam as u64));
+        assert_eq!(next_seam(&joined, seam as i64), None);
+        let snap = snapshot_at(&joined, 0, 1).expect("a reading");
+        assert!(snap.tot.is_none() && snap.eit.is_empty(), "{snap:?}");
+        // After the seam, the second recording's own.
+        let snap = snapshot_at(&joined, seam as i64, 1).expect("a reading");
+        assert!(snap.tot.is_some() && !snap.eit.is_empty());
+        // A disc's table is one recording: read through as before.
+        let mut disc = plain.clone();
+        disc.url = format!("restamp:0:0:0,{seam}:0:0|{path}");
+        assert_eq!(next_seam(&disc, 0), None);
+        let _ = std::fs::remove_file(&at);
     }
 
     fn nit_of(streams: &[(u16, u8, u16)]) -> Vec<u8> {

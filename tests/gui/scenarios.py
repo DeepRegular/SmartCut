@@ -16170,6 +16170,1030 @@ SCENARIOS.append(cat_tangled_ja_58)
 
 
 
+def _cat59_make(cfg):
+    """Two recordings joined with cat, each 10 s of 25 pictures a second
+    (x264, GOP 50, B pyramid, AAC), the second numbered from 1000 and on a
+    clock that starts where the first's did (ffmpeg's 1.4 s): the clock goes
+    back 10 s at the join. Under the 16 MB a transport stream is read whole
+    for (restamp::CAT_WHOLE), so the open sees the join."""
+    d = os.path.join(cfg.work, "cat59appjs")
+    os.makedirs(d, exist_ok=True)
+    cat = os.path.join(d, "catrows.ts")
+    if not os.path.exists(cat):
+        with open(cat + ".part", "wb") as o:
+            for k, base in ((0, 0), (1, 1000)):
+                p = os.path.join(d, f"part{k}.ts")
+                g = (f"testsrc2=s=640x{360 - STRIP}:r=25:d=10[a];"
+                     f"color=c=black:s=640x{STRIP}:r=25:d=10,format=yuv420p,"
+                     f"geq=lum='16+28*mod(floor((N+{base})/pow(8\\,floor(X*4/W)))\\,8)':cb=128:cr=128[s];"
+                     f"[a][s]vstack,format=yuv420p[v]")
+                _m50_ff(["-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=48000",
+                         "-filter_complex", g, "-map", "[v]", "-map", "0:a",
+                         "-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "3",
+                         "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                         "-t", "10", "-f", "mpegts", p])
+                o.write(open(p, "rb").read())
+                os.remove(p)
+        os.replace(cat + ".part", cat)
+    return d
+
+
+def cat_rows_59(cfg, t):
+    """(59th pass, appjs.) A cat-joined .ts in the list on an ordinary day:
+    the row's length is both recordings'; 分割 into three puts the middle
+    part across the join; that part duplicated (複製) and the copy cut across
+    the join and OK'd; part 1 removed and put back. Each row's output holds
+    exactly the pictures its row showed, in order, with nothing of the other
+    recording's clock mixed in -- the numbers on the pictures read back as
+    the source's 0..249 then 1000..1249."""
+    d = _cat59_make(cfg)
+    path = os.path.join(d, "catrows.ts")
+    src = _numbers(path)
+    want_src = list(range(250)) + list(range(1000, 1250))
+    if src != want_src:
+        t.check("59c material", False, f"{len(src)} numbers, head {src[:3]} around 250 {src[248:252]}")
+        return
+    with App(cfg, "cat_rows_59", [{"path": path}]) as app:
+        app.to_list()
+        sub = lambda n: app.s.js(  # noqa: E731
+            f"const e = document.querySelector('#cliplist > li:nth-child({n}) .sub'); return e ? e.innerText : '';")
+        said = wait_for("the row's length", lambda: (lambda s: s if "フレーム" in s else None)(sub(1)), 120)
+        m = re.search(r"\((\d+) フレーム\)", said)
+        t.check("59c the row of a cat-joined .ts counts both recordings",
+                m is not None and int(m.group(1)) in (500, 501), repr(said))
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("分割 to be offered", lambda: app.s.js(
+            "return !document.getElementById('divide-clip').disabled"), 120)
+        app.s.click("#divide-clip")
+        wait_for("the divide box", lambda: app.s.js(
+            "return !document.getElementById('divide').hidden"), 5)
+        app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                 "f.dispatchEvent(new Event('change'));"
+                 "const v = document.getElementById('divide-value'); v.value = '3';"
+                 "v.dispatchEvent(new Event('input'));")
+        wait_for("分割 to be pressable", lambda: app.s.js(
+            "return !document.getElementById('divide-ok').disabled"), 60)
+        app.s.click("#divide-ok")
+        wait_for("three rows", lambda: app.rows() == 3, 10)
+        parts = []
+        for n in (1, 2, 3):
+            app.open_row(n, "catrows.ts")
+            parts.append(app.state()["frames"])
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(2) .nm")
+        wait_for("複製", lambda: not app.s.js(
+            "return document.getElementById('duplicate-clip').disabled"), 15)
+        app.s.click("#duplicate-clip")
+        wait_for("four rows", lambda: app.rows() == 4, 10)
+        app.open_row(3, "catrows.ts")
+        copied = app.state()["frames"]
+        # Output pictures 40..120 of the middle part: across the join when
+        # the part starts within 40 pictures before it.
+        left = app.cut(40, 120)
+        app.ok()
+        app.gone()
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        wait_for("three rows", lambda: app.rows() == 3, 10)
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("four rows again", lambda: app.rows() == 4, 10)
+        subs = [sub(n) for n in (1, 2, 3, 4)]
+        t.check("59c the parts of a cat-joined row add up to it",
+                sum(parts) in (500, 501) and copied == parts[1], f"parts {parts}, copy {copied}; rows {subs}")
+        files = app.export()
+        by = {}
+        for f in files:
+            m = re.search(r"_(\d+)\.ts$", f)
+            by[f] = _numbers(f)
+        got = sorted(len(v) for v in by.values())
+        t.check("59c four outputs, each with its row's pictures",
+                len(files) == 4 and got == sorted(parts + [left]),
+                f"outputs {[(os.path.basename(f), len(v)) for f, v in by.items()]} (want {sorted(parts + [left])})")
+        whole = [v for v in by.values() if len(v) != left]
+        whole.sort(key=lambda v: v[0] if v else -1)
+        joined = [n for v in whole for n in v]
+        t.check("59c the three parts read back as the source, in order",
+                joined == want_src[:len(joined)] and len(joined) == 500,
+                f"{len(joined)} pictures; first bad at "
+                f"{next((i for i, (a, b) in enumerate(zip(joined, want_src)) if a != b), None)}")
+        cutv = [v for v in by.values() if len(v) == left]
+        mid = [v for v in whole if v and v[0] != 0 and v[-1] != 1249]
+        if cutv and mid:
+            exp = mid[0][:40] + mid[0][121:]
+            t.check("59c the copy cut across the join keeps the rest of the part",
+                    cutv[0] == exp, f"copy {cutv[0][:3]}..{cutv[0][-3:]} ({len(cutv[0])}), want {len(exp)}; "
+                    f"part spans {mid[0][0]}..{mid[0][-1]}")
+        else:
+            t.check("59c the copy cut across the join keeps the rest of the part", False,
+                    f"no cut output or no middle part: {[len(v) for v in by.values()]}")
+        for f in files:
+            os.remove(f)
+
+
+SCENARIOS.append(cat_rows_59)
+
+
+
+def _cat59_big(cfg):
+    """Two recordings joined with cat, 20 s and 80 s at 30 a second, 2.5
+    Mbit/s: over the 16 MB read whole, so the open's head-and-tail look can
+    miss the join and the walk finds it (lib.rs Rejoined). Numbered 0..599
+    and 1000..3399."""
+    d = _cat59_make(cfg)
+    big = os.path.join(d, "catbig59.ts")
+    if not os.path.exists(big):
+        with open(big + ".part", "wb") as o:
+            for k, (base, sec) in enumerate(((0, 20), (1000, 80))):
+                p = os.path.join(d, f"big{k}.ts")
+                g = (f"testsrc2=s=640x{360 - STRIP}:r=30:d={sec}[a];"
+                     f"color=c=black:s=640x{STRIP}:r=30:d={sec},format=yuv420p,"
+                     f"geq=lum='16+28*mod(floor((N+{base})/pow(8\\,floor(X*4/W)))\\,8)':cb=128:cr=128[s];"
+                     f"[a][s]vstack,format=yuv420p[v]")
+                _m50_ff(["-f", "lavfi", "-i", f"sine=frequency=440:duration={sec}:sample_rate=48000",
+                         "-filter_complex", g, "-map", "[v]", "-map", "0:a", "-b:v", "2500k"] + H58_X264 +
+                        ["-c:a", "aac", "-b:a", "96k", "-t", str(sec), "-f", "mpegts", p])
+                o.write(open(p, "rb").read())
+                os.remove(p)
+        os.replace(big + ".part", big)
+    return big
+
+
+def cat_rows_big_59(cfg, t):
+    """(59th pass, appjs.) The larger cat in the list, twice: fresh, and
+    again in a second session that starts from the index caches the first
+    left. Each time the row must count both recordings once the walk is in,
+    and what is written must be the source's pictures in order: divided in
+    two in the first session, cut across the join (pictures 550..700) in the
+    second."""
+    big = _cat59_big(cfg)
+    src = _numbers(big)
+    want = list(range(600)) + list(range(1000, 3400))
+    if src != want:
+        t.check("59b material", False, f"{len(src)} numbers")
+        return
+    first = App(cfg, "cat_rows_big_59a", [{"path": big}])
+    sub = lambda app: app.s.js(  # noqa: E731
+        "const e = document.querySelector('#cliplist > li:nth-child(1) .sub'); return e ? e.innerText : '';")
+    frames = lambda s: (lambda m: int(m.group(1)) if m else None)(re.search(r"\((\d+) フレーム\)", s or ""))  # noqa: E731
+    try:
+        with first as app:
+            app.to_list()
+            early = wait_for("the first look", lambda: (lambda s: s if "フレーム" in s else None)(sub(app)), 60)
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("分割 to be offered (the walk in)", lambda: app.s.js(
+                "return !document.getElementById('divide-clip').disabled"), 300)
+            late = sub(app)
+            t.check("59b fresh: the row counts both recordings once read",
+                    frames(late) in (3000, 3001), f"first look {early!r}; read {late!r}")
+            app.s.click("#divide-clip")
+            wait_for("the divide box", lambda: app.s.js(
+                "return !document.getElementById('divide').hidden"), 5)
+            app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                     "f.dispatchEvent(new Event('change'));"
+                     "const v = document.getElementById('divide-value'); v.value = '2';"
+                     "v.dispatchEvent(new Event('input'));")
+            wait_for("分割 to be pressable", lambda: app.s.js(
+                "return !document.getElementById('divide-ok').disabled"), 60)
+            app.s.click("#divide-ok")
+            wait_for("two rows", lambda: app.rows() == 2, 10)
+            files = app.export(600)
+            got = [n for f in files for n in _numbers(f)]
+            t.check("59b fresh: the two parts read back as the source",
+                    got == want, f"{[os.path.basename(f) for f in files]}: {len(got)} pictures, first bad at "
+                    f"{next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)}")
+            for f in files:
+                os.remove(f)
+        second = App(cfg, "cat_rows_big_59b", [{"path": big}])
+        cache = os.path.join(second.dir, "xdg", "cache")
+        shutil.rmtree(cache)
+        shutil.copytree(os.path.join(first.dir, "xdg", "cache"), cache)
+        with second as app:
+            app.to_list()
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("分割 to be offered (read from the cache)", lambda: app.s.js(
+                "return !document.getElementById('divide-clip').disabled"), 300)
+            late = sub(app)
+            t.check("59b cached: the row counts both recordings",
+                    frames(late) in (3000, 3001), repr(late))
+            app.open_row(1, "catbig59.ts")
+            _walk_landed(app, 300)
+            left = app.cut(550, 700)
+            app.ok()
+            app.gone()
+            files = app.export(600)
+            got = [n for f in files for n in _numbers(f)]
+            exp = want[:550] + want[701:]
+            t.check("59b cached: a cut across the join keeps the rest, in order",
+                    len(files) == 1 and got == exp and len(got) == left,
+                    f"{len(got)} pictures (editor {left}, want {len(exp)}); first bad at "
+                    f"{next((i for i, (a, b) in enumerate(zip(got, exp)) if a != b), None)}")
+            for f in files:
+                os.remove(f)
+        shutil.rmtree(first.dir, ignore_errors=True)
+        shutil.rmtree(second.dir, ignore_errors=True)
+    finally:
+        pass
+
+
+SCENARIOS.append(cat_rows_big_59)
+
+
+
+def _dur(path, stream="v:0"):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
+                          "packet=pts_time,duration_time", "-of", "csv=p=0", path],
+                         capture_output=True, text=True).stdout
+    ends = []
+    for line in out.splitlines():
+        f = [x for x in line.strip().split(",") if x]
+        try:
+            ends.append(float(f[0]) + (float(f[1]) if len(f) > 1 else 0.0))
+        except (ValueError, IndexError):
+            pass
+    return max(ends) if ends else None
+
+
+def _whole(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                         capture_output=True, text=True).stdout.strip()
+    try:
+        return float(out)
+    except ValueError:
+        return None
+
+
+def stills_divided_59(cfg, t):
+    """(59th pass, appjs.) A slide show (7 s a picture, one held 65 s; the
+    58th's slide.mp4 and slide.mkv) divided in the list into three parts
+    off the access points, as somebody splitting a long recording would:
+    every picture of the show is in some part, in order (a part that begins
+    inside a still begins with that still -- cut.rs still_up_from), and
+    each part's sound runs the part's whole length (+-0.5 s)."""
+    d = _h58_make(cfg)
+    for name in ("slide.mp4", "slide.mkv"):
+        path = os.path.join(d, name)
+        src = _numbers(path)
+        with App(cfg, f"stills_divided_59_{name.split('.')[1]}", [{"path": path}]) as app:
+            app.to_list()
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("分割 to be offered", lambda: app.s.js(
+                "return !document.getElementById('divide-clip').disabled"), 300)
+            app.s.click("#divide-clip")
+            wait_for("the divide box", lambda: app.s.js(
+                "return !document.getElementById('divide').hidden"), 5)
+            app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                     "f.dispatchEvent(new Event('change'));"
+                     "const p = document.getElementById('divide-points'); p.checked = false;"
+                     "p.dispatchEvent(new Event('change'));"
+                     "const v = document.getElementById('divide-value'); v.value = '3';"
+                     "v.dispatchEvent(new Event('input'));")
+            wait_for("分割 to be pressable", lambda: app.s.js(
+                "return !document.getElementById('divide-ok').disabled"), 60)
+            time.sleep(1)
+            said = app.s.js("return document.getElementById('divide-preview').innerText")
+            app.s.click("#divide-ok")
+            time.sleep(2)
+            rows = app.rows()
+            t.check(f"59s {name}: divided in three off the access points", rows == 3, f"{rows} rows; box said {said!r}")
+            if rows < 2:
+                continue
+            files = app.export(900)
+            got = [_numbers(f) for f in files]
+            seq = []
+            for part in got:
+                for n in part:
+                    if not seq or seq[-1] != n:
+                        seq.append(n)
+            t.check(f"59s {name}: the three parts hold every picture, in order",
+                    len(files) == rows and seq == src, f"source {src}; parts {got}")
+            off = []
+            # The last part runs to the walk's end of the show (its last
+            # picture's stated length), past where the source's sound stops.
+            for f in files[:-1]:
+                v, a = _whole(f), _dur(f, "a:0")
+                if v is None or a is None or abs(v - a) > 0.5:
+                    off.append((os.path.basename(f), v, a))
+            t.check(f"59s {name}: each part's sound runs its whole length", not off, f"{off}")
+            for f in files:
+                os.remove(f)
+
+
+SCENARIOS.append(stills_divided_59)
+
+
+
+def presets_roundtrip_59(cfg, t):
+    """(59th pass, appjs.) A preset on an ordinary day: the prefix and the
+    container set, saved under a name, the screen changed, the preset picked
+    again -- the screen shows it and the run writes under it; in the next
+    session (the same profile) it is still listed and picking it does the
+    same."""
+    name = "テスト 59"
+
+    def setv(app, id_, v):
+        app.s.js(f"const e = document.getElementById('{id_}'); e.value = arguments[0];"
+                 " e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change'));", v)
+
+    def shown(app):
+        return app.s.js("return [document.getElementById('out-prefix').value,"
+                        " document.getElementById('out-container').value,"
+                        " document.getElementById('out-preset').value]")
+
+    def pick(app):
+        app.s.js("const e = document.getElementById('out-preset'); e.value = arguments[0];"
+                 " e.dispatchEvent(new Event('change'));", name)
+        time.sleep(0.5)
+
+    first = App(cfg, "presets_roundtrip_59a", [{"path": cfg.a}])
+    second = App(cfg, "presets_roundtrip_59b", [{"path": cfg.a}])
+    with first as app:
+        app.to_list()
+        app.s.click('button.tab[data-screen="outset"]')
+        time.sleep(0.5)
+        setv(app, "out-prefix", "P_")
+        setv(app, "out-container", "mkv")
+        app.s.click("#preset-save")
+        wait_for("the name box", lambda: app.s.js("return !document.getElementById('preset-ask').hidden"), 5)
+        app.s.js("document.getElementById('preset-ask-name').value = arguments[0];", name)
+        app.s.click("#preset-ask-ok")
+        wait_for("the box to go", lambda: app.s.js("return document.getElementById('preset-ask').hidden"), 5)
+        saved = shown(app)
+        setv(app, "out-prefix", "Q_")
+        setv(app, "out-container", "ts")
+        moved = shown(app)
+        pick(app)
+        back = shown(app)
+        t.check("59p a preset picked again puts its settings back",
+                saved == ["P_", "mkv", name] and moved[2] == "" and back == ["P_", "mkv", name],
+                f"saved {saved}, changed {moved}, picked {back}")
+        files = app.export()
+        t.check("59p the run writes under the preset",
+                len(files) == 1 and os.path.basename(files[0]).startswith("P_") and files[0].endswith(".mkv"),
+                f"{[os.path.basename(f) for f in files]}")
+        for f in files:
+            os.remove(f)
+    for k in ("data", "config"):
+        dst = os.path.join(second.dir, "xdg", k)
+        shutil.rmtree(dst)
+        shutil.copytree(os.path.join(first.dir, "xdg", k), dst)
+    with second as app:
+        app.to_list()
+        app.s.click('button.tab[data-screen="outset"]')
+        time.sleep(0.5)
+        listed = app.s.js("return [...document.getElementById('out-preset').options].map((o) => o.value)")
+        pick(app)
+        back = shown(app)
+        t.check("59p the next session lists the preset and picking it puts it in force",
+                name in listed and back == ["P_", "mkv", name], f"listed {listed}, picked {back}")
+    shutil.rmtree(first.dir, ignore_errors=True)
+    shutil.rmtree(second.dir, ignore_errors=True)
+
+
+SCENARIOS.append(presets_roundtrip_59)
+
+
+
+# --- 59th pass, mainjs: begin ---
+# Recordings joined with cat (the timeline now holds the whole file since
+# 0.9.2) and recordings of stills, worked in the editor: the counter, the
+# strip, J, K, the arrows, IN/OUT and playback with sound across a join or
+# inside a still, and each output against what the editor showed.
+
+M59_X264 = ["-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-bf", "3", "-sc_threshold", "0",
+            "-pix_fmt", "yuv420p"]
+
+
+def _m59_dir(cfg):
+    d = os.path.join(cfg.work, "m59mainjs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _m59_cat(d, name, parts, fmt=()):
+    """`parts` = [(first picture, pictures, clock offset s)], 30 a second,
+    numbered from 0 across all the parts, each written as its own .ts
+    (ffmpeg's clock + the offset) and put end to end."""
+    out = os.path.join(d, name)
+    if os.path.exists(out):
+        return out
+    total = max(a + n for a, n, _ in parts) / 30 + 1
+    with open(out + ".part", "wb") as o:
+        for k, (a, n, off) in enumerate(parts):
+            p = os.path.join(d, f"{name}.{k}.part")
+            g = _num_graph(640, 360, 30, total,
+                           f"format=yuv420p,trim=start_frame={a}:end_frame={a + n},setpts=PTS-STARTPTS")
+            _m50_ff(["-f", "lavfi", "-i", f"sine=frequency=440:duration={n / 30}:sample_rate=48000",
+                     "-filter_complex", g, "-map", "[v]", "-map", "0:a"] + M59_X264 +
+                    ["-c:a", "aac", "-b:a", "96k", "-output_ts_offset", str(off)] + list(fmt) +
+                    ["-f", "mpegts", p])
+            o.write(open(p, "rb").read())
+            os.remove(p)
+    os.replace(out + ".part", out)
+    return out
+
+
+def _m59_stills(d):
+    """A timelapse (a picture every 2 s, no sound), one picture with 30 s of
+    sound, and a slide show (5 s a picture, sound) as .mp4, .mkv and .ts."""
+    made = {}
+    sine = lambda sec: ["-f", "lavfi", "-i", f"sine=frequency=440:duration={sec}:sample_rate=48000"]  # noqa: E731
+    still = ["-c:v", "libx264", "-preset", "veryfast", "-g", "250", "-bf", "3", "-pix_fmt", "yuv420p",
+             "-fps_mode", "passthrough"]
+    tl = os.path.join(d, "tl.mp4")
+    if not os.path.exists(tl):
+        _m50_ff(["-filter_complex", _num_graph(640, 360, "1/2", 60), "-map", "[v]"] + still +
+                ["-f", "mp4", tl + ".part"])
+        os.replace(tl + ".part", tl)
+    made["tl.mp4"] = (tl, False)
+    one = os.path.join(d, "one.mp4")
+    if not os.path.exists(one):
+        _m50_ff(sine(30) + ["-filter_complex", _num_graph(640, 360, 1, 1), "-map", "[v]", "-map", "0:a"] +
+                still + ["-c:a", "aac", "-b:a", "96k", "-f", "mp4", one + ".part"])
+        os.replace(one + ".part", one)
+    made["one.mp4"] = (one, True)
+    sl = os.path.join(d, "sl5.mp4")
+    if not os.path.exists(sl):
+        _m50_ff(sine(60) + ["-filter_complex", _num_graph(640, 360, "1/5", 60), "-map", "[v]", "-map", "0:a"] +
+                still + ["-c:a", "aac", "-b:a", "96k", "-f", "mp4", sl + ".part"])
+        os.replace(sl + ".part", sl)
+    made["sl5.mp4"] = (sl, True)
+    for ext, f in (("mkv", "matroska"), ("ts", "mpegts")):
+        out = os.path.join(d, "sl5." + ext)
+        if not os.path.exists(out):
+            _m50_ff(["-i", sl, "-map", "0", "-c", "copy", "-f", f, out + ".part"])
+            os.replace(out + ".part", out)
+        made["sl5." + ext] = (out, True)
+    return made
+
+
+def _m59_levels(app):
+    r = app.s.js("return window.__TAURI__.core.invoke('audio_levels').then((v) => v, (e) => String(e));")
+    return max(r) if isinstance(r, list) and r else (0.0 if isinstance(r, list) else r)
+
+
+def _m59_peak(app, at):
+    r = app.s.js("return window.__TAURI__.core.invoke('audio_peak_at', {time: arguments[0], window: 0.04,"
+                 " dropStreams: []}).then((v) => v, (e) => String(e));", at)
+    return max(r) if isinstance(r, list) and r else (0.0 if isinstance(r, list) else r)
+
+
+def _m59_open(app, row, name):
+    app.to_list()
+    for attempt in range(3):
+        app.open_row(row, name, wait=False)
+        try:
+            wait_for("the editor window", app.editor, 25 if attempt < 2 else 60)
+            break
+        except Failure:
+            app.to_list()
+            time.sleep(2)
+    app.to_editor()
+    wait_for(f"the editor on {name}", lambda: name in app.state()["title"], 120, 0.3)
+    _walk_landed(app, 300)
+    time.sleep(1.5)
+
+
+def _m59_play(app, secs, every=0.2):
+    """Space, `secs` of playback read in the page every `every` s (counter,
+    button, and the meter's green pixels: the page's own meter takes the
+    levels, so they are read off its canvas), space again; then 2 s for the
+    stop's picture."""
+    app.s.keys(" ")
+    raw = app.s.js(
+        "const ms = arguments[0] * 1000, every = arguments[1] * 1000, out = [], t0 = performance.now();"
+        "return new Promise((done) => { const tick = async () => {"
+        "  const c = document.getElementById('counter').innerText;"
+        "  const p = document.getElementById('play').textContent;"
+        "  let l = 0; const f = document.getElementById('meter-face');"
+        "  if (f && f.width) { const g = f.getContext('2d').getImageData(0, 0, f.width, f.height).data;"
+        "    for (let i = 0; i < g.length; i += 4) if (g[i + 1] > 150 && g[i] < 120) l++; }"
+        "  out.push([Math.round(performance.now() - t0) / 1000, c, p, l]);"
+        "  if (performance.now() - t0 < ms) setTimeout(tick, every); else done(out); };"
+        " tick(); });", secs, every)
+    app.s.keys(" ")
+    time.sleep(2.0)
+    seen = []
+    for at, c, p, lv in raw or []:
+        m = re.match(r"^\s*(\d+)\s*/\s*(\d+)", c or "")
+        tm = re.search(r"(\d+):(\d+):(\d+)\.(\d+)", c or "")
+        ct = None if not tm else int(tm[1]) * 3600 + int(tm[2]) * 60 + int(tm[3]) + int(tm[4]) / 100
+        seen.append((at, int(m.group(1)) if m else None, ct, p, lv))
+    return seen
+
+
+def _m59_cat_visit(t, app, path, name, row, seams, total):
+    tag = f"59m {name}"
+    _m59_open(app, row, name)
+    h = 360
+    st = app.state()
+    t.check(f"{tag}: the timeline holds every recording", st["frames"] == total,
+            f"{st['frames']} pictures, want {total}; status {st['status']!r}")
+    app.s.keys("Home")
+    time.sleep(1.5)
+    first = _shown_number(app, h)
+    app.s.keys("End")
+    _h58_settle(app)
+    last, at_end = _shown_number(app, h), app.state()["at"]
+    t.check(f"{tag}: Home the first picture, End the last", first == 0 and last == total - 1 and at_end == total - 1,
+            f"Home {first}, End {last} at {at_end}")
+    bad, strips = [], []
+    for s in seams:
+        app.goto(s - 1)
+        seq = [_shown_number(app, h)]
+        for k in ("Right", "Right", "Left", "Left"):
+            app.s.keys(k)
+            _h58_settle(app, 1.0)
+            seq.append((app.state()["at"], _shown_number(app, h)))
+        want = [s - 1, (s, s), (s + 1, s + 1), (s, s), (s - 1, s - 1)]
+        app.goto(s)
+        on = _shown_number(app, h)
+        if seq != want or on != s:
+            bad.append((s, seq, "J", on))
+        _frame_strip(app)
+        time.sleep(2.5)
+        strip = [x for x in _strip_numbers(app, h) if x is not None]
+        strips.append(strip)
+    t.check(f"{tag}: J, -> and <- across each join show the picture the counter names", not bad, f"{bad}")
+    t.check(f"{tag}: the strip runs on across each join",
+            all(s in st_ and all(b - a == 1 for a, b in zip(st_, st_[1:])) for s, st_ in zip(seams, strips)),
+            f"{strips}")
+    # K on the first picture after a join, then on the one before.
+    keys0 = app.state()["keys"]
+    app.goto(seams[0])
+    app.s.keys("k")
+    time.sleep(0.5)
+    keys1 = app.state()["keys"]
+    t.check(f"{tag}: K puts a mark on the join's picture", keys1 != keys0, f"{keys0!r} -> {keys1!r}")
+    # Playback across the last join, with sound.
+    s = seams[-1]
+    app.goto(s - 45)
+    seen = _m59_play(app, 6.0)
+    ct = app.state()["at"]
+    got = _shown_number(app, h)
+    after = [x for x in seen if x[1] is not None and x[1] > s + 3]
+    loud = [x[4] for x in after if isinstance(x[4], (int, float))]
+    t.check(f"{tag}: playback runs across the join and stops on what it shows",
+            all(x[3] == "■" for x in seen) and ct is not None and ct > s + 10 and got == ct,
+            f"seen {[x[:4] for x in seen]}; stopped at {ct}, shown {got}")
+    t.check(f"{tag}: the meter moves after the join", loud and max(loud) > 0,
+            f"green pixels after the join {loud}; all {[(x[1], x[4]) for x in seen]}")
+    pk = _m59_peak(app, (s + 15) / 30)
+    t.check(f"{tag}: the meter reads the sound after the join (paused)", isinstance(pk, float) and pk > 0.01,
+            f"{pk}")
+    # IN 3 before the first join, OUT 3 after it, Del.
+    s = seams[0]
+    app.goto(s - 3)
+    na = _shown_number(app, h)
+    app.s.keys("i")
+    app.goto(s + 3)
+    nb = _shown_number(app, h)
+    app.s.keys("o")
+    time.sleep(0.3)
+    app.s.keys("Delete")
+    wait_for("the cut across the join", lambda: app.state()["frames"] == total - 7, 10)
+    app.goto(s - 4)
+    a = _shown_number(app, h)
+    app.s.keys("Right")
+    _h58_settle(app, 1.0)
+    b = _shown_number(app, h)
+    t.check(f"{tag}: the cut across the join takes IN..OUT and joins what is either side",
+            (na, nb, a, b) == (s - 3, s + 3, s - 4, s + 4), f"IN {na} OUT {nb}; then {a} -> {b}")
+    app.ok()
+    app.gone()
+    time.sleep(0.5)
+    return [(na, nb)]
+
+
+def editor_cat_59(cfg, t):
+    """(59th pass, mainjs.) Recordings joined with cat whose clock goes back
+    at each join, worked in the editor (0.9.2 reads them as one): two parts
+    of 20 s whose clocks start 2000 s and 30 s in; three of 8 s, 2 s and
+    10 s at 900 s, 400 s and 50 s; the pair again as .m2ts (192-byte
+    packets). The counter's count, Home/End, J, -> and <- across each join,
+    the strip there, K, playback across the last join with its sound, the
+    meter, and IN..OUT across the first join; each output holds exactly what
+    the editor left."""
+    d = _m59_dir(cfg)
+    cats = [
+        ("plain.ts", _m59_cat(d, "plain.ts", [(0, 600, 2000)]), [300], 600),
+        ("cat2.ts", _m59_cat(d, "cat2.ts", [(0, 600, 2000), (600, 600, 30)]), [600], 1200),
+        ("cat3.ts", _m59_cat(d, "cat3.ts", [(0, 240, 900), (240, 60, 400), (300, 300, 50)]), [240, 300], 600),
+        ("cat2.m2ts", _m59_cat(d, "cat2.m2ts", [(0, 600, 2000), (600, 600, 30)], ["-mpegts_m2ts_mode", "1"]),
+         [600], 1200),
+    ]
+    only = os.environ.get("M59_ONLY")
+    if only:
+        cats = [c for c in cats if c[0] in only.split(",")]
+    with App(cfg, "editor_cat_59", [{"path": c[1]} for c in cats]) as app:
+        done = {}
+        for i, (name, path, seams, total) in enumerate(cats, 1):
+            try:
+                done[i] = (name, total, _m59_cat_visit(t, app, path, name, i, seams, total))
+            except Failure as e:
+                t.check(f"59m {name}: visit ran to the end", False, str(e))
+                if app.editor() is not None:
+                    app.to_editor()
+                    app.escape(True, expect_dialog=False)
+                    time.sleep(1)
+        if not done:
+            return
+        app.save()
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, (name, total, gone) in done.items():
+            files = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            want = [n for n in range(total) if not any(a <= n <= b for a, b in gone)]
+            diff = [(k, x, y) for k, (x, y) in enumerate(zip(got or [], want)) if x != y][:4]
+            dur = None
+            if len(files) == 1:
+                raw = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                                      "-of", "csv=p=0", files[0]], capture_output=True, text=True).stdout
+                dur = [x for x in raw.split() if x]
+            t.check(f"59m {name}: output = what the editor left (pictures, and sound to the end)",
+                    got == want, f"got {None if got is None else len(got)} want {len(want)}; first diff {diff};"
+                                 f" streams {dur}; files {[os.path.basename(f) for f in files]}")
+            for f in files:
+                os.remove(f)
+
+
+SCENARIOS.append(editor_cat_59)
+
+
+def _m59_base(path):
+    """Where the first picture is, on the CLI's clock (the container's
+    start, which on a .ts is the sound's when it begins first)."""
+    def probe(*a):
+        r = subprocess.run(["ffprobe", "-v", "error"] + list(a) + ["-of", "csv=p=0", path],
+                           capture_output=True, text=True).stdout.split()
+        return float(r[0].strip(",")) if r and r[0].strip(",") not in ("", "N/A") else 0.0
+    return probe("-select_streams", "v:0", "-show_entries", "frame=pts_time", "-read_intervals", "%+#1") - \
+        probe("-show_entries", "format=start_time")
+
+
+def _m59_cli_still(path, at, d):
+    """The number on the picture the CLIs of 0.9.2 (rev59base) and 0.9.1
+    (rev58base) save with --still at `at`."""
+    out = []
+    for b in ("~/rev59base/smartcut", "~/rev58base/smartcut"):
+        png = os.path.join(d, "still59.png")
+        if os.path.exists(png):
+            os.remove(png)
+        r = subprocess.run(["timeout", "120", os.path.expanduser(b), path, "--still", f"{at:.3f}", "-o", png],
+                           capture_output=True, text=True)
+        n = _numbers(png) if r.returncode == 0 and os.path.exists(png) else None
+        out.append(n[0] if n else None)
+        if os.path.exists(png):
+            os.remove(png)
+    return out
+
+
+def _m59_still_visit(t, app, d, path, name, row, sound):
+    tag = f"59s {name}"
+    h = 360
+    nums = _numbers(path)
+    times = _h58_times(path)
+    if len(nums) != len(times):
+        t.check(f"{tag}: material", False, f"{len(nums)} numbers, {len(times)} times")
+        return None
+    _m59_open(app, row, name)
+    st = app.state()
+    cfr = st["frames"] is not None
+    app.s.keys("Home")
+    time.sleep(1.5)
+    zero = _counter_time(app) or 0.0
+    first = _shown_number(app, h)
+    t.check(f"{tag}: Home shows the first picture", first == nums[0], f"shown {first}; state {st}")
+    end = times[-1] + (times[-1] - times[-2] if len(times) > 1 else 30.0)
+    gap = lambda k: (times[k + 1] if k + 1 < len(times) else end) - times[k]  # noqa: E731
+    # J into a still, early and late: the stage, the counter and the CLIs.
+    bad, cli = [], []
+    for k in [k for k in (1, 4) if k < len(times)] or [0]:
+        for frac in (0.2, 0.8):
+            ask = times[k] + frac * gap(k)
+            _h58_jump(app, zero + ask)
+            _h58_settle(app, 1.0)
+            got, ct = _shown_number(app, h), _counter_time(app)
+            c59, c58 = _m59_cli_still(path, (ct or 0) - zero + 0.005 + _m59_base(path), d)
+            cli.append((round(ask, 2), got, c59, c58))
+            # The picture the counter names (the known 57th item: inside a
+            # long hold the stage answers with the nearer picture, so past a
+            # still's middle J lands on the next; a constant-rate timeline
+            # takes the first picture at or after the time typed).
+            j = max((i for i in range(len(times)) if times[i] <= (ct or 0) - zero + 0.011), default=0)
+            if got != nums[j] or got not in (nums[k], nums[min(k + 1, len(nums) - 1)]):
+                bad.append((round(ask, 2), "shown", got, "counter", ct, "names", nums[j]))
+    t.check(f"{tag}: J inside a still shows the still or the next, and the counter names it", not bad,
+            f"{bad}; (at, stage, 0.9.2, 0.9.1) {cli}")
+    t.check(f"{tag}: the stage shows what --still saves at the counter's instant (0.9.2 / 0.9.1)",
+            all(g == a for _, g, a, _b in cli), f"(at, stage, 0.9.2, 0.9.1) {cli}")
+    # The arrows from a still to the next and back.
+    if len(times) > 3:
+        _h58_jump(app, zero + times[2] + 0.4 * gap(2))
+        seq = [_shown_number(app, h)]
+        for k in ("Right", "Right", "Left"):
+            app.s.keys(k)
+            _h58_settle(app, 1.0)
+            seq.append(_shown_number(app, h))
+        p = nums.index(seq[0]) if seq[0] in nums else 2
+        want = [nums[min(p + k, len(nums) - 1)] for k in (0, 1, 2, 1)]
+        t.check(f"{tag}: -> and <- step a still at a time", seq == want, f"{seq} want {want}")
+    app.s.keys("End")
+    _h58_settle(app)
+    last = _shown_number(app, h)
+    t.check(f"{tag}: End shows the last picture", last == nums[-1], f"{last} want {nums[-1]}")
+    # Playback from inside a still, with its sound, and the meter paused.
+    k = min(4, len(times) - 1)
+    mid = times[k] + 0.5 * gap(k)
+    _h58_jump(app, zero + mid)
+    seen = _m59_play(app, 7.0)
+    ct = _counter_time(app)
+    got = _shown_number(app, h)
+    on = max((j for j in range(len(times)) if times[j] <= (ct or 0) - zero + 0.01), default=0)
+    moved = [x[2] for x in seen if x[2] is not None]
+    t.check(f"{tag}: playback from inside a still runs and stops on what it shows",
+            all(x[3] == "■" for x in seen) and moved and max(moved) - min(moved) > 2.0 and got == nums[on],
+            f"seen {[x[:4] for x in seen]}; stopped at {ct}, shown {got}, want {nums[on]}")
+    if sound:
+        loud = [x[4] for x in seen[1:] if isinstance(x[4], (int, float))]
+        t.check(f"{tag}: the meter moves playing from inside a still", loud and max(loud) > 0,
+                f"green pixels {[x[4] for x in seen]}")
+        pk = _m59_peak(app, mid)
+        t.check(f"{tag}: the meter reads the sound inside a still (paused)", isinstance(pk, float) and pk > 0.01,
+                f"{pk}")
+    # Playback of the last still: the sound runs on to the end of the
+    # recording, and so should the playing (the button stays ■).
+    if sound and len(times) > 2:
+        _h58_jump(app, zero + times[-2])
+        left = end - times[-2]
+        seen = _m59_play(app, left + 2.0, every=0.5)
+        on = [x[0] for x in seen if x[3] == "■"]
+        t.check(f"{tag}: playback runs on through the last still's sound to the end",
+                on and max(on) > left - 1.5,
+                f"{left:.1f} s of the recording from the picture before the last; button ■ until "
+                f"{max(on) if on else None} s; {[(x[0], x[2], x[3]) for x in seen]}")
+    # One picture and its sound: the playhead stands where J puts it, and
+    # IN..OUT inside the picture cut that much of it (0.9.2's cutter keeps
+    # the picture on screen at a range's edges).
+    if len(times) == 1:
+        app.s.keys("Home")
+        time.sleep(1.0)
+        _h58_jump(app, zero + 6.0)
+        c6 = _counter_time(app)
+        app.s.keys("i")
+        app.s.keys("Right")
+        _h58_settle(app, 1.0)
+        c7 = _counter_time(app)
+        _h58_jump(app, zero + 20.0)
+        c20 = _counter_time(app)
+        app.s.keys("o")
+        time.sleep(0.3)
+        app.s.js("document.getElementById('cut-range').click();")
+        time.sleep(2.0)
+        plan = app.state()["plan"]
+        t.check(f"{tag}: J, -> and IN/OUT stand inside the one picture, and ✂ cuts that much",
+                c6 is not None and abs(c6 - (zero + 6.0)) < 0.02 and c7 is not None and abs(c7 - (zero + 7.0)) < 0.02
+                and c20 is not None and abs(c20 - (zero + 20.0)) < 0.02 and "00:00:15" in plan,
+                f"counter after J 6 {c6}, -> {c7}, J 20 {c20}; plan {plan!r}")
+        app.ok()
+        app.gone()
+        time.sleep(0.5)
+        return nums, [0.0, 6.0, 21.0], end, (nums[0], -1)
+    # IN on a still, OUT on a later one, ✂.
+    gone = None
+    if len(times) > 7:
+        _h58_jump(app, zero + times[2] + 0.6 * gap(2))
+        na, ia = _shown_number(app, h), _counter_time(app)
+        app.s.keys("i")
+        _h58_jump(app, zero + times[6] + 0.4 * gap(6))
+        nb, ib = _shown_number(app, h), _counter_time(app)
+        app.s.keys("o")
+        time.sleep(0.3)
+        app.s.js("document.getElementById('cut-range').click();")
+        time.sleep(2.0)
+        ka = nums.index(na) if na in nums else 1
+        kb = nums.index(nb) if nb in nums else len(nums) - 2
+        _h58_jump(app, zero + times[max(0, ka - 1)])
+        a = _shown_number(app, h)
+        app.s.keys("Right")
+        _h58_settle(app, 1.0)
+        b = _shown_number(app, h)
+        t.check(f"{tag}: the cut takes the stills IN..OUT and joins what is either side",
+                ka >= 1 and kb + 1 < len(nums) and (a, b) == (nums[ka - 1], nums[kb + 1]),
+                f"IN {na} at {ia} OUT {nb} at {ib}; then {a} -> {b}; status {app.state()['status']!r}")
+        gone = (na, nb)
+    app.ok()
+    app.gone()
+    time.sleep(0.5)
+    return nums, times, end, gone
+
+
+def editor_stills_59(cfg, t):
+    """(59th pass, mainjs.) Recordings of stills in the editor (0.9.2 cuts a
+    range edge inside a still on that still, cut.rs comes_as_stills): a
+    timelapse (2 s a picture, no sound), one picture with 30 s of sound, a
+    slide show (5 s a picture, sound) as .mp4 / .mkv / .ts. Home, J early and
+    late inside a still against what the CLIs' --still save (0.9.2, 0.9.1),
+    the arrows, End, playback and the meter from inside a still, IN on one
+    still, OUT on a later one, ✂; the output holds the stills the editor left
+    for as long as they stood."""
+    d = _m59_dir(cfg)
+    made = _m59_stills(d)
+    names = ["tl.mp4", "one.mp4", "sl5.mp4", "sl5.mkv", "sl5.ts"]
+    only = os.environ.get("M59_ONLY")
+    if only:
+        names = [n for n in names if n in only.split(",")]
+    with App(cfg, "editor_stills_59", [{"path": made[n][0]} for n in names]) as app:
+        done = {}
+        for i, name in enumerate(names, 1):
+            path, sound = made[name]
+            try:
+                v = _m59_still_visit(t, app, d, path, name, i, sound)
+            except Failure as e:
+                t.check(f"59s {name}: visit ran to the end", False, str(e))
+                v = None
+                if app.editor() is not None:
+                    app.to_editor()
+                    app.escape(True, expect_dialog=False)
+                    time.sleep(1)
+            if v and v[3]:
+                done[i] = (name,) + v
+        if not done:
+            return
+        app.save()
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, (name, nums, times, end, (na, nb)) in done.items():
+            files = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            if nb == -1:
+                # The one picture, 6..21 s of it taken out: it opens each of
+                # the two ranges left.
+                want, kept = nums + nums, end - (times[2] - times[1])
+            else:
+                a, b = nums.index(na), nums.index(nb)
+                want = nums[:a] + nums[b + 1:]
+                kept = end - (times[b + 1] - times[a])
+            streams = []
+            if len(files) == 1:
+                raw = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                                      "-of", "csv=p=0", files[0]], capture_output=True, text=True).stdout
+                streams = [x.split(",") for x in raw.split() if x]
+            lens = [float(x[1]) for x in streams if len(x) > 1 and x[1] not in ("", "N/A")]
+            t.check(f"59s {name}: output = the stills the editor left, for as long as they stood",
+                    got == want and lens and all(abs(x - kept) < 0.6 for x in lens),
+                    f"got {got} want {want}; streams {streams}, want {kept:.2f} s; "
+                    f"files {[os.path.basename(f) for f in files]}")
+            for f in files:
+                os.remove(f)
+
+
+# EXTRA: two of its checks fail until play() plays on past the last picture
+# and the .ts slide show is read at its own rate (lead_todo, from mainjs).
+EXTRA.append(editor_stills_59)
+
+
+def _m59_bc(d):
+    """A broadcast-shaped .ts: MPEG-2 720x480 at 29.97, interlaced, GOP 15
+    with B, MP2 sound, its clock an hour in."""
+    out = os.path.join(d, "bc.ts")
+    if not os.path.exists(out):
+        _m50_ff(["-f", "lavfi", "-i", "sine=frequency=440:duration=20:sample_rate=48000",
+                 "-filter_complex", _num_graph(720, 480, "30000/1001", 20), "-map", "[v]", "-map", "0:a",
+                 "-c:v", "mpeg2video", "-b:v", "4M", "-g", "15", "-bf", "2", "-flags", "+ilme+ildct",
+                 "-top", "1", "-c:a", "mp2", "-b:a", "192k", "-output_ts_offset", "3600",
+                 "-f", "mpegts", out + ".part"])
+        os.replace(out + ".part", out)
+    return out
+
+
+def _m59_stage_visit(t, app, d, path, name, row, h, asks, cut):
+    """J to each of `asks` (s): the picture on the stage against what the
+    CLIs' --still save at the instant the counter then names; IN at
+    `cut[0]`, OUT at `cut[1]`, Del."""
+    tag = f"59v {name}"
+    nums = _numbers(path)
+    _m59_open(app, row, name)
+    app.s.keys("Home")
+    time.sleep(1.5)
+    zero = _counter_time(app) or 0.0
+    rows = []
+    for x in asks:
+        _h58_jump(app, zero + x)
+        _h58_settle(app, 1.0)
+        got, ct = _shown_number(app, h), _counter_time(app)
+        c59, c58 = _m59_cli_still(path, (ct or 0) - zero + 0.005 + _m59_base(path), d)
+        rows.append((x, ct, got, c59, c58))
+    t.check(f"{tag}: the stage shows what --still saves at the counter's instant (0.9.2 = 0.9.1)",
+            all(g == a == b for _, _, g, a, b in rows), f"(asked, counter, stage, 0.9.2, 0.9.1) {rows}")
+    _h58_jump(app, zero + cut[0])
+    na = _shown_number(app, h)
+    app.s.keys("i")
+    _h58_jump(app, zero + cut[1])
+    nb = _shown_number(app, h)
+    app.s.keys("o")
+    time.sleep(0.3)
+    app.s.keys("Delete")
+    time.sleep(2.0)
+    app.ok()
+    app.gone()
+    time.sleep(0.5)
+    return nums, (na, nb)
+
+
+def stage_vs_still_59(cfg, t):
+    """(59th pass, mainjs.) On recordings that are NOT stills -- a paused
+    screen recording (.ts), a phone's jittered 30 a second with a dropped
+    picture every 37 (.mp4), a broadcast-shaped MPEG-2 .ts -- the picture the
+    editor shows after J against what --still of 0.9.2 and of 0.9.1 save at
+    the instant the counter names, and a cut whose output must hold what the
+    editor left (0.9.2's stills rules must not reach these)."""
+    d = _m59_dir(cfg)
+    h58 = _h58_make(cfg)
+    vids = [
+        ("scr.ts", os.path.join(h58, "scr.ts"), 360, [0.5, 6.4, 9.0, 20.0, 40.0, 77.0, 120.0], (7.0, 21.0)),
+        ("phone.mp4", os.path.join(h58, "phone.mp4"), 360, [0.5, 1.2, 4.77, 9.31, 15.02], (3.1, 6.4)),
+        ("bc.ts", _m59_bc(d), 480, [0.5, 3.37, 7.01, 12.6, 18.3], (4.2, 9.9)),
+    ]
+    only = os.environ.get("M59_ONLY")
+    if only:
+        vids = [v for v in vids if v[0] in only.split(",")]
+    with App(cfg, "stage_vs_still_59", [{"path": v[1]} for v in vids]) as app:
+        done = {}
+        for i, (name, path, h, asks, cut) in enumerate(vids, 1):
+            try:
+                done[i] = (name, _m59_stage_visit(t, app, d, path, name, i, h, asks, cut))
+            except Failure as e:
+                t.check(f"59v {name}: visit ran to the end", False, str(e))
+                if app.editor() is not None:
+                    app.to_editor()
+                    app.escape(True, expect_dialog=False)
+                    time.sleep(1)
+        if not done:
+            return
+        app.save()
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, (name, (nums, (na, nb))) in done.items():
+            files = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            ok = na in nums and nb in nums
+            want = nums[:nums.index(na)] + nums[nums.index(nb) + 1:] if ok else None
+            diff = [(k, x, y) for k, (x, y) in enumerate(zip(got or [], want or [])) if x != y][:4]
+            t.check(f"59v {name}: output = what the editor left", ok and got == want,
+                    f"IN {na} OUT {nb}; got {None if got is None else len(got)} want "
+                    f"{None if want is None else len(want)}; first diff {diff}")
+            for f in files:
+                os.remove(f)
+
+
+SCENARIOS.append(stage_vs_still_59)
+
+
+def cat_refused_editor_59(cfg, t):
+    """(59th pass, mainjs.) A cat file that cannot be split (Cat::Tangled),
+    opened in the editor before the list has read it (two larger rows ahead
+    of it in the list's queue): the editor says it cannot open it, in
+    Japanese, and stays usable -- the next row opens."""
+    d = os.path.join(cfg.work, "tangled58")
+    tangled = os.path.join(d, "tangled.ts")
+    if not os.path.exists(tangled):
+        return t.check("59r material (made by cat_tangled_ja_58)", False, tangled)
+    h58 = _h58_make(cfg)
+    rows = [{"path": os.path.join(h58, "catbig.ts")}, {"path": os.path.join(h58, "scr.ts")}, {"path": tangled}]
+    with App(cfg, "cat_refused_editor_59", rows) as app:
+        app.open_row(3, "tangled.ts", wait=False)
+        app.to_editor()
+        said = wait_for("the editor to say it cannot open it", lambda: (lambda s: s if (
+            "開けません" in s or "Cannot open" in s) else None)(app.state()["status"] or ""), 120)
+        state = app.s.js("return [...document.querySelectorAll('#cliplist > li')].length")
+        t.check("59r the editor's refusal of a tangled cat file reads in Japanese",
+                "つなぎ目の前後を見分けられません" in said and "joined end to end" not in said, repr(said))
+        app.to_list()
+        app.open_row(2, "scr.ts", wait=False)
+        app.to_editor()
+        ok = True
+        try:
+            wait_for("the next row in the editor", lambda: "scr.ts" in app.state()["title"], 120, 0.3)
+            _walk_landed(app, 300)
+        except Failure:
+            ok = False
+        t.check("59r the next row opens after the refusal", ok, f"{app.state()} ({state})")
+        if ok:
+            app.escape(True, expect_dialog=False)
+
+
+SCENARIOS.append(cat_refused_editor_59)
+# --- 59th pass, mainjs: end ---
+
+
 def main():
     cfg = Cfg()
     os.makedirs(cfg.work, exist_ok=True)
@@ -16210,6 +17234,1447 @@ def main():
     clear_sidecars(cfg)
     print(f"=== {t.passed} passed, {t.failed} failed ===")
     return 0 if t.failed == 0 else 1
+
+
+def lang_language_env_59(cfg, t):
+    """(59th pass, tauri.) The desktop's language when `LANGUAGE` names it.
+    GLib -- and so WebKitGTK's navigator.languages, which the window paints
+    its first frame in -- reads `LANGUAGE` ahead of `LC_ALL`/`LANG`; the
+    backend's os_locale (lang::from_os), which has the last word while the
+    preference is "auto" (i18n.js confirmWithOs), read only the three. So a
+    desktop set to English menus over a Japanese LANG (`LANGUAGE=en`) came up
+    in Japanese, and one set to Japanese over an English LANG
+    (`LANGUAGE=ja:en`) in English. A fresh profile, so the preference is
+    "auto"."""
+    for name, env, want in (("en", {"LANG": "ja_JP.UTF-8", "LC_ALL": "ja_JP.UTF-8", "LANGUAGE": "en"}, "en"),
+                            ("ja", {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "LANGUAGE": "ja:en"}, "ja"),
+                            ("de", {"LANG": "ja_JP.UTF-8", "LC_ALL": "ja_JP.UTF-8", "LANGUAGE": "de:ja"}, "ja")):
+        app = App(cfg, f"lang_language_env_59_{name}", clips(cfg))
+        app.env.update(env)
+        with app:
+            app.to_list()
+            said = app.s.js("return window.__TAURI__.core.invoke('os_locale')")
+            time.sleep(3)
+            text = app.s.js("return document.getElementById('batch-go').textContent")
+            shown = "ja" if text == "バッチ開始" else "en"
+            refused = app.s.js("return window.__TAURI__.core.invoke('update_restart', {on: true})"
+                               ".then(() => 'ok', (e) => String(e))")
+            backend = "ja" if any(ord(c) > 0x3000 for c in refused) else "en"
+            t.check(f"59t LANGUAGE {env['LANGUAGE']!r} over LANG {env['LANG']}: shown in {want}",
+                    shown == want and backend == want,
+                    f"os_locale {said!r}, shown {shown} ({text!r}), backend {backend} ({refused!r})")
+
+
+SCENARIOS.append(lang_language_env_59)
+
+
+def cat_flat_unopened_59(cfg, t):
+    """(59th pass, tauri, from detect.) The list's black/white and quiet lanes
+    (detect_blank_at / detect_quiet_at), and the editor's detections begun
+    before a row is open, read a recording nothing has open through
+    flat_source / detect_cm's fallback: the outline. A cat-joined .ts that only
+    the walk finds (here two parts of one broadcast, the second starting 20 s
+    before the first ends) was then read on the raw clock, the second part on
+    top of the first: its black passed over, later stretches up to 20 s early.
+    The walk lane is stopped at once, so the lanes cannot lean on it.
+
+    Material (EXTRA, not made here): ~/rev59w/tauri/ov.ts = a broadcast .ts cut
+    at the key packet 120.2 s in, then the same .ts again from its key at
+    100.2 s (whole 188-byte packets); the first part has black at ~59.0 and
+    ~102.9 s. Joined, part 2 begins at 120.2 s, so its black is at ~122.9."""
+    path = os.path.expanduser("~/rev59w/tauri/ov.ts")
+    if not os.path.exists(path):
+        t.check("59t cat flat lanes NOT REACHED: no ov.ts", True, "")
+        return
+    with App(cfg, "cat_flat_unopened_59", [{"path": path}]) as app:
+        app.s.js("return window.__TAURI__.core.invoke('stop_batch', {lane: 'walk'})")
+        app.s.js(
+            "window.__flat59 = null; window.__TAURI__.core.invoke('detect_blank_at', {path: arguments[0],"
+            " minSeconds: 0.1, minPictures: 1, black: true, white: false,"
+            " levels: {blackLevel: 0.04, whiteLevel: 0.99, coverage: 0.98}})"
+            ".then((r) => { window.__flat59 = r.runs.map((x) => [x.kind, x.start, x.end]); },"
+            " (e) => { window.__flat59 = String(e); });", path)
+        runs = wait_for("the black lane's answer", lambda: app.s.js("return window.__flat59"), 600, 1)
+        starts = [round(r[1], 1) for r in runs] if isinstance(runs, list) else []
+        t.check("59t a cat found only by the walk: the black lane reads it on one clock",
+                any(121.5 < s < 124.5 for s in starts), f"runs {runs}")
+
+
+EXTRA.append(cat_flat_unopened_59)
+
+
+def detect_during_walk_59(cfg, t):
+    """(59th pass, p2gui.) A detection asked for while the editor's FIRST walk
+    of an ordinary broadcast .ts is still under way (nothing kept yet, the
+    list's lanes paused so the editor is the only reader). Stage 1's
+    unopened_source walked the whole recording a second time beside the
+    editor's own walk; now the pass waits for that walk (gui.log says
+    "waiting for the editor's walk") and answers exactly as the same pass
+    asked once the recording is open. The bytes the GUI read up to the
+    answer are printed (before the fix: about one walk more)."""
+    long = os.path.expanduser("~/media/terrestrial_nhke.ts")
+    if not os.path.exists(long):
+        t.check("59g detection during the walk (material)", False, f"{long} missing")
+        return
+
+    def rchar(pid):
+        try:
+            with open(f"/proc/{pid}/io") as f:
+                return int(next(l for l in f if l.startswith("rchar")).split()[1])
+        except (OSError, StopIteration, ValueError):
+            return 0
+
+    ask = ("window.__q59 = null; window.__TAURI__.core.invoke('detect_silence', {path: arguments[0],"
+           " thresholdDb: -50, minSeconds: 0.5}).then((r) => { window.__q59 = r.runs.map((x) => [x.start, x.end]); },"
+           " (e) => { window.__q59 = String(e); });")
+    with App(cfg, "detect_during_walk_59", [{"path": long}]) as app:
+        _lanes_paused(app)
+        pid = app.gui_pid()
+        before = rchar(pid)
+        app.open_row(1, "terrestrial_nhke", wait=False)
+        app.to_editor()
+        wait_for("the walk under way", lambda: "読み込んで" in (app.state()["plan"] or ""), 60, 0.05)
+        app.s.js(ask, long)
+        mid = "読み込んで" in (app.state()["plan"] or "")
+        first = wait_for("the quiet pass asked during the walk", lambda: app.s.js("return window.__q59"), 600, 0.5)
+        read = rchar(pid) - before
+        _walk_done(app)
+        app.s.js(ask, long)
+        again = wait_for("the quiet pass asked once open", lambda: app.s.js("return window.__q59"), 600, 0.5)
+        waited = "waiting for the editor's walk" in app.read_log()
+        size = os.path.getsize(long)
+        t.check("59g a detection during the first walk waits for it and answers as after it",
+                mid and waited and isinstance(first, list) and first == again,
+                f"{'asked mid-walk' if mid else 'walk had ended (NOT REACHED)'}; waited {waited}; "
+                f"{len(first) if isinstance(first, list) else first} runs vs "
+                f"{len(again) if isinstance(again, list) else again}; read {read / size:.2f} x the file "
+                f"up to the first answer")
+    # The same on a cat only the walk finds (cat_flat_unopened_59's ov.ts,
+    # EXTRA material): the pass that waited reads it on the walk's one clock.
+    ov = os.path.expanduser("~/rev59w/tauri/ov.ts")
+    if not os.path.exists(ov):
+        t.check("59g a walk-only cat during the walk NOT REACHED: no ov.ts", True, "")
+        return
+    black = ("window.__b59 = null; window.__TAURI__.core.invoke('detect_blank', {path: arguments[0],"
+             " minSeconds: 0.1, minPictures: 1, black: true, white: false,"
+             " levels: {blackLevel: 0.04, whiteLevel: 0.99, coverage: 0.98}})"
+             ".then((r) => { window.__b59 = r.runs.map((x) => x.start); }, (e) => { window.__b59 = String(e); });")
+    with App(cfg, "detect_during_walk_59_cat", [{"path": ov}]) as app:
+        _lanes_paused(app)
+        app.open_row(1, "ov.ts", wait=False)
+        app.to_editor()
+        wait_for("the walk under way", lambda: "読み込んで" in (app.state()["plan"] or ""), 60, 0.05)
+        app.s.js(black, ov)
+        mid = "読み込んで" in (app.state()["plan"] or "")
+        runs = wait_for("the black pass asked during the walk", lambda: app.s.js("return window.__b59"), 600, 0.5)
+        waited = "waiting for the editor's walk" in app.read_log()
+        t.check("59g a walk-only cat asked during the walk: black found on the walk's clock",
+                mid and isinstance(runs, list) and any(121.5 < s < 124.5 for s in runs),
+                f"{'asked mid-walk' if mid else 'walk had ended (NOT REACHED)'}; waited {waited}; runs {runs}")
+
+
+SCENARIOS.append(detect_during_walk_59)
+
+
+def _p3h_crc(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def _p3h_tot(secs, cc):
+    """A time and offset table stating `secs` (a time of day), as one packet."""
+    bcd = lambda v: ((v // 10) << 4) | (v % 10)  # noqa: E731
+    mjd = 60000 + secs // 86400
+    s = secs % 86400
+    body = bytes([0x73, 0x70, 11, mjd >> 8, mjd & 0xFF, bcd(s // 3600), bcd(s // 60 % 60), bcd(s % 60), 0xF0, 0x00])
+    pkt = bytes([0x47, 0x40, 0x14, 0x10 | (cc & 0xF), 0x00]) + body + _p3h_crc(body).to_bytes(4, "big")
+    return pkt + b"\xff" * (188 - len(pkt))
+
+
+def _p3h_make(d, name, parts, w=640, h=360, rate="1M", m2ts=False, secs=60, cbr=False):
+    """Two or more recordings of ONE broadcast whose reservations overlapped,
+    put end to end with cat: one numbered recording (30 a second, sound,
+    a time and offset table every 5 s on its clock reference, as a station
+    sends it), and of it the packets from `parts` = [(from s, to s or None)]
+    on its clock. The recording itself is kept beside as <name>.whole.ts."""
+    out = os.path.join(d, name)
+    if os.path.exists(out):
+        return out
+    full, whole = out + ".full.ts", out + ".whole.ts"
+    g = _num_graph(w, h, 30, secs)
+    pad = ["-minrate", rate, "-maxrate", rate, "-bufsize", rate, "-x264-params", "nal-hrd=cbr"] if cbr else []
+    _m50_ff(["-f", "lavfi", "-i", f"sine=frequency=440:duration={secs}:sample_rate=48000",
+             "-filter_complex", g, "-map", "[v]", "-map", "0:a"] + M59_X264 +
+            ["-b:v", rate] + pad + ["-c:a", "aac", "-b:a", "96k", "-f", "mpegts", full])
+    times, pcr0, last, cc, n = [], None, None, 0, 0
+    with open(full, "rb") as f, open(whole, "wb") as o:
+        while True:
+            buf = f.read(188 * 8192)
+            if len(buf) < 188:
+                break
+            chunk = bytearray()
+            for i in range(0, len(buf) - 187, 188):
+                p = buf[i:i + 188]
+                chunk += p
+                n += 1
+                if p[3] & 0x20 and p[4] >= 7 and p[5] & 0x10:
+                    v = (p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7)
+                    pcr0 = v if pcr0 is None else pcr0
+                    t = (v - pcr0) / 90000
+                    if last is None or t - last >= 5:
+                        chunk += _p3h_tot(12 * 3600 + int(t), cc)
+                        cc, last, n = cc + 1, t, n + 1
+                    times.append((n, t))
+            o.write(chunk)
+    os.remove(full)
+    at = lambda sec: 0 if sec <= 0 else next(k for k, t in times if t >= sec)  # noqa: E731
+    k = 0
+    with open(whole, "rb") as f, open(out + ".part", "wb") as o:
+        for a, b in parts:
+            lo, hi = at(a), (n if b is None else at(b))
+            f.seek(lo * 188)
+            for x in range(lo, hi, 8192):
+                buf = f.read(188 * min(8192, hi - x))
+                if m2ts:
+                    buf = b"".join(((((k + i) * 1000) & 0x3FFFFFFF).to_bytes(4, "big") + buf[i * 188:i * 188 + 188])
+                                   for i in range(len(buf) // 188))
+                k += min(8192, hi - x)
+                o.write(buf)
+    os.replace(out + ".part", out)
+    return out
+
+
+def _p3h_visit(t, app, path, name, row, joins, total, h):
+    """The editor on an overlap cat: the timeline must be the broadcast once
+    -- picture n of it at frame n everywhere, the copy the cut drops nowhere
+    -- so that nothing can be placed on pictures the output leaves out."""
+    tag = f"59h {name}"
+    _m59_open(app, row, name)
+    st = app.state()
+    t.check(f"{tag}: the timeline holds the broadcast once", st["frames"] == total,
+            f"{st['frames']} pictures, want {total}; plan {st['plan']!r}; status {st['status']!r}")
+    app.s.keys("Home")
+    time.sleep(1.5)
+    first = _shown_number(app, h)
+    app.s.keys("End")
+    _h58_settle(app)
+    last = _shown_number(app, h)
+    t.check(f"{tag}: Home the first picture, End the last", (first, last) == (0, total - 1),
+            f"Home {first}, End {last}")
+    # Every picture near each join where the later recording can first be
+    # cut from (the first key picture after its start), J'd to: its own.
+    bad = []
+    for j in joins:
+        for k in j:
+            for n in (k - 1, k, k + 1):
+                app.goto(n)
+                got = _shown_number(app, h)
+                if got != n:
+                    bad.append((n, got))
+    t.check(f"{tag}: J shows picture n at frame n across each join", not bad, f"{bad}")
+    bad = []
+    for j in joins:
+        k = j[1]
+        app.goto(k - 1)
+        seq = [_shown_number(app, h)]
+        for key in ("Right", "Right", "Left", "Left"):
+            app.s.keys(key)
+            _h58_settle(app, 1.0)
+            seq.append((app.state()["at"], _shown_number(app, h)))
+        if seq != [k - 1, (k, k), (k + 1, k + 1), (k, k), (k - 1, k - 1)]:
+            bad.append((k, seq))
+    t.check(f"{tag}: -> and <- across each join step one picture", not bad, f"{bad}")
+    _frame_strip(app)
+    strips = []
+    for j in joins:
+        app.goto(j[1])
+        time.sleep(2.5)
+        strips.append([x for x in _strip_numbers(app, h) if x is not None])
+    t.check(f"{tag}: the strip runs on across each join, the dropped copy not in it",
+            all(j[1] in s_ and all(b - a == 1 for a, b in zip(s_, s_[1:])) for j, s_ in zip(joins, strips)),
+            f"{strips}")
+    # Cuts: one across the first join, one ending just before the second
+    # candidate of it, one starting just after the last.
+    k = joins[0][1]
+    gone = []
+    # A picture's frame once the cuts so far are made: its number less what
+    # they took before it.
+    frame = lambda n: n - sum(b - a + 1 for a, b in gone if b < n)  # noqa: E731
+    app.cut(k - 3, k + 3)
+    gone.append((k - 3, k + 3))
+    app.goto(frame(k - 4))
+    x = _shown_number(app, h)
+    app.s.keys("Right")
+    _h58_settle(app, 1.0)
+    y = _shown_number(app, h)
+    t.check(f"{tag}: the cut across the join joins what is either side", (x, y) == (k - 4, k + 4),
+            f"{x} -> {y}")
+    for a, b in ((joins[-1][2] + 2, joins[-1][2] + 31), (joins[0][0] - 20, joins[0][0] - 2)):
+        app.cut(frame(a), frame(b))
+        gone.append((a, b))
+    app.ok()
+    app.gone()
+    time.sleep(0.5)
+    return gone
+
+
+def overlap_cat_59(cfg, t):
+    """(59th pass, p3hole.) Recordings of ONE channel whose reservations
+    overlapped, joined with cat: the clock goes back at each join by the
+    overlap, and the broadcast's own clock (its time and offset table) says
+    so; the copy before the join is dropped (restamp.rs overlap_at). Two
+    parts (0-35 s and 20-60 s of one numbered minute), the same as .m2ts,
+    three parts (0-25, 15-45, 35-60), and two parts of 30 MB (found by the
+    walk, not at open). In the editor: the timeline is the minute once,
+    J / -> / <- / the strip across each join show picture n at frame n,
+    and cuts at and beside the join; each output holds exactly the minute
+    less what the editor cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    keys = lambda s: [60 * -(-int(s * 30) // 60) + 60 * i for i in range(3)]  # noqa: E731
+    cats = [
+        ("ovl.ts", _p3h_make(d, "ovl.ts", [(0, 35), (20, None)]), [keys(20)], 360),
+        ("ovl.m2ts", _p3h_make(d, "ovl.m2ts", [(0, 35), (20, None)], m2ts=True), [keys(20)], 360),
+        ("ovl3.ts", _p3h_make(d, "ovl3.ts", [(0, 25), (15, 45), (35, None)]), [keys(15), keys(35)], 360),
+        ("ovlbig.ts", _p3h_make(d, "ovlbig.ts", [(0, 35), (20, None)], 1280, 720, "4M"), [keys(20)], 720),
+    ]
+    only = os.environ.get("P3H_ONLY")
+    if only:
+        cats = [c for c in cats if c[0] in only.split(",")]
+    total = 1800
+    with App(cfg, "overlap_cat_59", [{"path": c[1]} for c in cats]) as app:
+        done = {}
+        for i, (name, path, joins, h) in enumerate(cats, 1):
+            try:
+                done[i] = (name, path, _p3h_visit(t, app, path, name, i, joins, total, h))
+            except Failure as e:
+                t.check(f"59h {name}: visit ran to the end", False, str(e))
+                if app.editor() is not None:
+                    app.to_editor()
+                    app.escape(True, expect_dialog=False)
+                    time.sleep(1)
+        if not done:
+            return
+        app.save()
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, (name, path, gone) in done.items():
+            files = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            want = [n for n in range(total) if not any(a <= n <= b for a, b in gone)]
+            diff = [(k, x, y) for k, (x, y) in enumerate(zip(got or [], want)) if x != y][:4]
+            dur = None
+            if len(files) == 1:
+                raw = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                                      "-of", "csv=p=0", files[0]], capture_output=True, text=True).stdout
+                dur = [x for x in raw.split() if x]
+            t.check(f"59h {name}: output = the broadcast once less what the editor cut",
+                    got == want, f"got {None if got is None else len(got)} want {len(want)}; first diff {diff};"
+                                 f" streams {dur}; files {[os.path.basename(f) for f in files]}")
+            secs = dict(x.split(",")[:2] for x in (dur or []) if "," in x)
+            ok = set(secs) == {"video", "audio"} and abs(float(secs["video"]) - float(secs["audio"])) < 0.1
+            t.check(f"59h {name}: the sound runs as long as the pictures", ok, f"{dur}")
+            for f in files:
+                os.remove(f)
+
+
+SCENARIOS.append(overlap_cat_59)
+
+
+def overlap_cat_walk_59(cfg, t):
+    """(59th pass, p3hole; EXTRA: a 1 GB recording.) An overlap cat too big
+    for the look an open takes (found by the walk): ten numbered minutes as
+    0-350 s and 290-600 s. During the walk the editor reads the file on the
+    clock it states, which for one channel is the broadcast's own; a cut made
+    then on a picture after the join has to stay on that picture once the walk
+    lands and the file is read on one clock, and the output must hold the ten
+    minutes once less that cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total, h = 18000, 360
+    with App(cfg, "overlap_cat_walk_59", [{"path": path}]) as app:
+        app.to_list()
+        app.open_row(1, "ovlwalk.ts", wait=False)
+        wait_for("the editor window", app.editor, 60)
+        app.to_editor()
+        wait_for("the editor on ovlwalk.ts", lambda: "ovlwalk.ts" in app.state()["title"]
+                 and app.state()["frames"], 120, 0.1)
+        before = app.state()
+        walking = "読み込んで" in (before["plan"] or "")
+        f = 14400
+        app.goto(f)
+        n0 = _shown_number(app, h)
+        app.cut(f, f + 29)
+        # And IN..OUT put down during the walk, past the cut, Del only after.
+        g = 16000
+        app.goto(g - 30)
+        app.s.keys("i")
+        app.goto(g - 30 + 10)
+        app.s.keys("o")
+        mid = "読み込んで" in (app.state()["plan"] or "")
+        _walk_landed(app, 600)
+        time.sleep(2)
+        app.s.keys("Delete")
+        wait_for("the Del after the walk", lambda: app.state()["frames"] == total - 41, 10)
+        after = app.state()
+        after["frames"] += 11
+        t.check("59h walk: the timeline holds the ten minutes once, before the walk and after",
+                after["frames"] == total - 30, f"before {before['frames']} ({'walking' if walking else 'walked'}),"
+                                               f" after {after['frames']}; cut made {'during' if mid else 'after'}"
+                                               f" the walk")
+        app.goto(f - 1)
+        x = _shown_number(app, h)
+        app.s.keys("Right")
+        _h58_settle(app, 1.0)
+        y = _shown_number(app, h)
+        # The numbers are four octal digits: they come round every 4096.
+        m = lambda n: n % 4096  # noqa: E731
+        t.check("59h walk: the cut made during the walk stays on its pictures",
+                (n0, x, y) == (m(f), m(f - 1), m(f + 30)),
+                f"shown at the cut {n0} (want {m(f)}); after the walk {x} -> {y} (want {m(f - 1)} -> {m(f + 30)})")
+        app.ok()
+        app.gone()
+        app.export(timeout=900)
+        files = [f_ for f_ in _ord_outputs(app).get(1, []) if not f_.endswith(".log")]
+        got = _numbers(files[0]) if len(files) == 1 else None
+        want = [m(k) for k in range(total) if not (f <= k <= f + 29 or g <= k <= g + 10)]
+        diff = [(k, a, b) for k, (a, b) in enumerate(zip(got or [], want or [])) if a != b][:4]
+        t.check("59h walk: output = the ten minutes once less the cut made during the walk", got == want,
+                f"got {None if got is None else len(got)} want {None if want is None else len(want)}; first diff {diff}")
+        for f_ in files:
+            os.remove(f_)
+
+
+EXTRA.append(overlap_cat_walk_59)
+
+
+def _p5_waiting(app):
+    """Whether the editor's band says it waits for the walk (`waitForWalk`)."""
+    return bool(app.s.js("const w = document.getElementById('walk-wait'); return !!w && !w.hidden"))
+
+
+def _p5_saw_wait(app, secs=1.5):
+    """Whether the band put up its wait within `secs` (polled closely: a walk
+    nearly done when OK is pressed lands within a second, and the wait with
+    it); and whether it is still up at the end of the look."""
+    seen, end = False, time.time() + secs
+    while time.time() < end:
+        try:
+            now = app.editor() is not None and _p5_waiting(app)
+        except Exception:  # noqa: BLE001 -- the window went while asked
+            now = False
+        seen = seen or now
+        if seen and not now:
+            break
+        time.sleep(0.05)
+    return seen, now
+
+
+def _p5_cold(path):
+    """Drop `path` from the page cache (clean pages need no privilege), so
+    that the walk reads it off the disk and lasts long enough to work in."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _p5_open_walking(app, row, name, path=None):
+    """Open `row` without waiting for the walk; back once the outline is up.
+    With `path`, read from the disk rather than the page cache."""
+    if path:
+        _p5_cold(path)
+    app.to_list()
+    app.open_row(row, name, wait=False)
+    wait_for("the editor window", app.editor, 60)
+    app.to_editor()
+    wait_for(f"the editor on {name}", lambda: name in app.state()["title"]
+             and app.state()["frames"], 120, 0.1)
+
+
+def _p5_walking(app):
+    return "読み込んで" in (app.state()["plan"] or "")
+
+
+def _p5_output(app, row):
+    files = [f_ for f_ in _ord_outputs(app).get(row, []) if not f_.endswith(".log")]
+    got = _numbers(files[0]) if len(files) == 1 else None
+    for f_ in files:
+        os.remove(f_)
+    return got
+
+
+def _p5_cmp(t, label, got, want):
+    diff = [(k, a, b) for k, (a, b) in enumerate(zip(got or [], want)) if a != b][:4]
+    t.check(label, got == want, f"got {None if got is None else len(got)} want {len(want)}; first diff {diff}")
+
+
+def overlap_ok_during_walk_59(cfg, t):
+    """(59th pass, p4check, turned round by p5fix; EXTRA: the 1 GB recording
+    of overlap_cat_walk_59.) An overlap cat that only the walk finds, cut
+    during the walk on a picture after the join, then OK at once. Handed over
+    then, the cut stood on the outline's clock and the output took other
+    pictures (the S1 p4check left). Now OK WAITS for the walk, with the band
+    saying so: Escape stops the wait and the window stays with the cut in it;
+    OK again waits, and the window goes once the walk lands. The output must
+    leave out the pictures the editor cut, and the row opened again must
+    show the cut on the same pictures."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total, h = 18000, 360
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    with App(cfg, "overlap_ok_during_walk_59", [{"path": path}]) as app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.goto(f)
+        n0 = _shown_number(app, h)
+        frames = app.cut(f, f + 29)
+        mid = _p5_walking(app)
+        t.check("59p5 ok: the cut was made during the walk", mid and n0 == m(f), f"walking {mid}, shown {n0}")
+        app.ok()
+        seen, end = False, time.time() + 1.5
+        while time.time() < end and not seen:
+            seen = app.editor() is not None and _p5_waiting(app)
+            time.sleep(0.02)
+        if seen:
+            # At once, while the walk is still on its way.
+            app.s.keys("Escape")
+        time.sleep(0.5)
+        waited = seen and app.editor() is not None
+        t.check("59p5 ok: OK waits for the walk, saying so", seen, f"seen {seen}")
+        if waited:
+            time.sleep(0.5)
+            st = app.state()
+            t.check("59p5 ok: Escape stops the wait; the window stays with the cut",
+                    app.editor() is not None and not _p5_waiting(app) and st["frames"] == frames
+                    and "待つのをやめ" in (st["status"] or ""),
+                    f"up {app.editor() is not None}, waiting {_p5_waiting(app)}, frames {st['frames']} "
+                    f"(want {frames}), status {st['status']!r}")
+            app.ok()
+            seen2, _ = _p5_saw_wait(app)
+            t.check("59p5 ok: OK again waits again (or the walk had landed)", seen2 or not _p5_walking(app), "")
+        app.gone(900)
+        app.export(timeout=900)
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, "59p5 ok: output = the ten minutes once less the cut made during the walk",
+                _p5_output(app, 1), want)
+        # And the row opened again: the cut on its pictures once that walk lands.
+        app.to_list()
+        app.s.click('button.tab[data-screen="input"]')
+        time.sleep(1)
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        _walk_landed(app, 600)
+        time.sleep(2)
+        app.goto(f - 1)
+        x = _shown_number(app, h)
+        app.s.keys("Right")
+        _h58_settle(app, 1.0)
+        y = _shown_number(app, h)
+        t.check("59p5 ok: opened again, the cut stands on its pictures", (x, y) == (m(f - 1), m(f + 30)),
+                f"{x} -> {y} (want {m(f - 1)} -> {m(f + 30)}); frames {app.state()['frames']}")
+        app.ok()
+        app.gone(60)
+
+
+EXTRA.append(overlap_ok_during_walk_59)
+
+
+def overlap_switch_cross_walk_59(cfg, t):
+    """(59th pass, p5fix; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59.)
+    The other two ways out of a visit cut during the walk of an overlap cat
+    only the walk finds. (1) Another row double-clicked in the list: the
+    window stays on the cat, saying it waits, and goes over to the other row
+    once the walk lands. (2) The title bar's cross: the window stays until
+    the walk lands, then goes. The cat's output leaves out both cuts."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    small = _p3h_make(d, "p5small.ts", [(0, None)], secs=8)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f, g = 14400, 16000
+    with App(cfg, "overlap_switch_cross_walk_59", [{"path": path}, {"path": small}]) as app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, _ = _p5_saw_wait(app, 3)
+        held = seen
+        t.check("59p5 switch: the cut was made during the walk, and the window waits on it",
+                (mid and held) or not mid, f"walking {mid}, title {app.state()['title']!r}, "
+                f"waiting {_p5_waiting(app)}")
+        wait_for("the editor on p5small.ts", lambda: "p5small.ts" in app.state()["title"]
+                 and app.state()["frames"], 900, 0.5)
+        app.ok()
+        app.gone(60)
+        app.export(timeout=900)
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, "59p5 switch: output = the cat once less the cut made during the walk",
+                _p5_output(app, 1), want)
+    # (2) the cross, in a program of its own: within one, the second open
+    # already knows the file for a cat (`restamp` keeps the answer), and the
+    # walk then moves nothing.
+    with App(cfg, "overlap_switch_cross_walk_59b", [{"path": path}]) as app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(g, g + 29)
+        mid2 = _p5_walking(app)
+        # Past the report's debounce (the known cross-before-debounce item).
+        time.sleep(0.5)
+        close_by_cross(app)
+        stays, _ = _p5_saw_wait(app, 3)
+        t.check("59p5 cross: the cross waits for the walk, saying so", (mid2 and stays) or not mid2,
+                f"walking {mid2}, up {app.editor() is not None}")
+        app.gone(900)
+        app.export(timeout=900)
+        want = [m(k) for k in range(total) if not g <= k <= g + 29]
+        _p5_cmp(t, "59p5 cross: output = the cat once less the cut made during the walk",
+                _p5_output(app, 1), want)
+
+
+EXTRA.append(overlap_switch_cross_walk_59)
+
+
+def ordinary_ts_walk_wait_59(cfg, t):
+    """(59th pass, p5fix; EXTRA: a 1 GB ordinary recording made here, deleted
+    after.) The wait on an ORDINARY transport stream, and where it is not
+    taken. (1) Opened and OK'd during the walk with nothing done: the window
+    goes at once. (2) Cut during the walk, OK: the window waits for the walk
+    and goes; the output leaves out exactly the pictures cut (the wait
+    changes when, not what). (3) The same recording remuxed to .mp4 (not a
+    transport stream), cut at once, OK: no wait. (4) Cut during the walk and
+    closed by the cross: waits, goes, and the cut is in the output."""
+    d = os.path.join(cfg.work, "p5fix")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ordwalk.ts", [(0, None)], rate="12M", secs=600, cbr=True)
+    mp4 = os.path.join(d, "ordwalk.mp4")
+    if not os.path.exists(mp4):
+        _m50_ff(["-i", path, "-map", "0", "-c", "copy", mp4])
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    with App(cfg, "ordinary_ts_walk_wait_59", [{"path": path}, {"path": mp4}]) as app:
+        # (1) nothing done.
+        _p5_open_walking(app, 1, "ordwalk.ts", path)
+        mid = _p5_walking(app)
+        app.ok()
+        t0 = time.time()
+        app.gone(15)
+        t.check("59p5 ord: untouched, OK during the walk closes at once", time.time() - t0 < 3,
+                f"walking {mid}, {time.time() - t0:.1f} s")
+        # (2) a cut.
+        _p5_open_walking(app, 1, "ordwalk.ts", path)
+        app.cut(9000, 9029)
+        mid = _p5_walking(app)
+        app.ok()
+        waited, _ = _p5_saw_wait(app)
+        t.check("59p5 ord: cut during the walk, OK waits for it", waited or not mid, f"walking {mid}")
+        app.gone(900)
+        # (3) the .mp4.
+        _p5_open_walking(app, 2, "ordwalk.mp4")
+        app.cut(9000, 9029)
+        app.ok()
+        seen, _ = _p5_saw_wait(app, 0.5)
+        app.gone(15)
+        t.check("59p5 ord: an .mp4 never waits", not seen, "")
+        app.export(timeout=1200)
+        want = [m(k) for k in range(total) if not 9000 <= k <= 9029]
+        _p5_cmp(t, "59p5 ord: the .ts output leaves out exactly the cut", _p5_output(app, 1), want)
+        _p5_cmp(t, "59p5 ord: the .mp4 output leaves out its cut", _p5_output(app, 2), want)
+    # (4) the cross, on a profile of its own (no index of the first's walk).
+    with App(cfg, "ordinary_ts_walk_wait_59b", [{"path": path}]) as app:
+        _p5_open_walking(app, 1, "ordwalk.ts", path)
+        app.cut(12000, 12029)
+        mid = _p5_walking(app)
+        # Past the report's debounce (the known cross-before-debounce item).
+        time.sleep(0.5)
+        close_by_cross(app)
+        stays, _ = _p5_saw_wait(app, 3)
+        t.check("59p5 ord: the cross waits for the walk", stays or not mid, f"walking {mid}")
+        app.gone(900)
+        app.export(timeout=1200)
+        want = [m(k) for k in range(total) if not 12000 <= k <= 12029]
+        _p5_cmp(t, "59p5 ord: closed by the cross, the output leaves out the cut", _p5_output(app, 1), want)
+    for x in (path, path + ".whole.ts", mp4):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(ordinary_ts_walk_wait_59)
+
+
+def overlap_export_during_walk_59(cfg, t):
+    """(59th pass, p5fix; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59.)
+    An overlap cat only the walk finds, cut during the walk, and 出力開始
+    pressed in the list with the editor still up: the run takes the list's
+    copy of the edit, which the editor sent on the outline's clock until the
+    walk lands. The output must still leave out the pictures the editor cut.
+    Passed on the 59th's p5fix build (the walk landed, and the editor's
+    report after it reached the list, before the run read the row); a slower
+    walk (a share) is not covered -- see p5fix/report.md."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    with App(cfg, "overlap_export_during_walk_59", [{"path": path}]) as app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        mid = _p5_walking(app)
+        time.sleep(0.3)
+        app.export(timeout=900)
+        t.check("59p5 export: the cut was made during the walk", mid, f"walking {mid}")
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, "59p5 export: output run during the walk leaves out the cut", _p5_output(app, 1), want)
+
+
+EXTRA.append(overlap_export_during_walk_59)
+
+
+_P6_SLOW_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/types.h>
+static unsigned char marked[65536];
+static void mark(int fd, const char *p) {
+  const char *m = getenv("SLOW_MATCH");
+  if (fd >= 0 && fd < 65536) marked[fd] = (m && p && strstr(p, m)) ? 1 : 0;
+}
+static void slow(int fd, ssize_t n) {
+  if (n <= 0 || fd < 0 || fd >= 65536 || !marked[fd]) return;
+  const char *f = getenv("SLOW_FLAG");
+  if (!f || access(f, F_OK) != 0) return;
+  const char *b = getenv("SLOW_BPS");
+  double s = n / (b ? atof(b) : 4e6);
+  struct timespec ts = { (time_t)s, (long)((s - (time_t)s) * 1e9) };
+  nanosleep(&ts, 0);
+}
+typedef int (*open_t)(const char *, int, ...);
+typedef int (*openat_t)(int, const char *, int, ...);
+#define MODE mode_t m = 0; if (fl & (O_CREAT | O_TMPFILE)) { va_list a; va_start(a, fl); m = va_arg(a, int); va_end(a); }
+int open(const char *p, int fl, ...) { static open_t r; if (!r) r = (open_t)dlsym(RTLD_NEXT, "open"); MODE
+  int fd = r(p, fl, m); mark(fd, p); return fd; }
+int open64(const char *p, int fl, ...) { static open_t r; if (!r) r = (open_t)dlsym(RTLD_NEXT, "open64"); MODE
+  int fd = r(p, fl, m); mark(fd, p); return fd; }
+int openat(int d, const char *p, int fl, ...) { static openat_t r; if (!r) r = (openat_t)dlsym(RTLD_NEXT, "openat"); MODE
+  int fd = r(d, p, fl, m); mark(fd, p); return fd; }
+int openat64(int d, const char *p, int fl, ...) { static openat_t r; if (!r) r = (openat_t)dlsym(RTLD_NEXT, "openat64"); MODE
+  int fd = r(d, p, fl, m); mark(fd, p); return fd; }
+ssize_t read(int fd, void *b, size_t n) { static ssize_t (*r)(int, void *, size_t); if (!r) r = dlsym(RTLD_NEXT, "read");
+  ssize_t k = r(fd, b, n); slow(fd, k); return k; }
+ssize_t pread64(int fd, void *b, size_t n, off_t o) { static ssize_t (*r)(int, void *, size_t, off_t); if (!r) r = dlsym(RTLD_NEXT, "pread64");
+  ssize_t k = r(fd, b, n, o); slow(fd, k); return k; }
+int close(int fd) { static int (*r)(int); if (!r) r = dlsym(RTLD_NEXT, "close");
+  if (fd >= 0 && fd < 65536) marked[fd] = 0; return r(fd); }
+"""
+
+
+def _p6_slow(cfg, app, match, bps):
+    """Throttle the program's reads of files whose path holds `match` to
+    `bps` bytes a second while the returned flag file exists: a share, made
+    on this machine (an LD_PRELOAD shim built here with cc)."""
+    so = os.path.join(cfg.work, "p6slow.so")
+    if not os.path.exists(so):
+        c = so[:-3] + ".c"
+        with open(c, "w") as f:
+            f.write(_P6_SLOW_C)
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", so, c, "-ldl"], check=True)
+    flag = os.path.join(app.dir, "slow.flag")
+    open(flag, "w").close()
+    app.env.update(LD_PRELOAD=so, SLOW_MATCH=match, SLOW_FLAG=flag, SLOW_BPS=str(bps))
+    return flag
+
+
+def overlap_export_slow_walk_59(cfg, t):
+    """(59th pass, p6check; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s as from a slow share until just after the cut.) An overlap
+    cat only the walk finds, cut by hand during the walk, the editor left up,
+    and 出力開始 pressed in the list the moment it can be (the row is ready
+    once the walk lands). The run takes the list's copy of the edit; the
+    editor's copy on the outline's clock reached it until the walk landed, and
+    on p5fix's build the run took that copy and left out other pictures (17970
+    pictures, the cut 1804 pictures early). Now the list holds the row back
+    while the editor's last report says the walk is owed (`walkOwedRow`): a
+    press in that moment is refused with a word, and the run leaves out the
+    pictures the editor cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    app = App(cfg, "overlap_export_slow_walk_59", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        t.check("59p6 export: the cut was made during the (slow) walk", mid, f"walking {mid}")
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        os.remove(flag)
+        label = wait_for("the start button", lambda: app.s.js(
+            "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 900, 0.02)
+        refused = 0
+        for _ in range(40):
+            app.s.click("#run-export")
+            time.sleep(0.3)
+            if app.s.js("return document.getElementById('run-export').innerText") != label:
+                break
+            if "まだ読み込んでいます" in app.s.js("return document.getElementById('out-note').textContent"):
+                refused += 1
+            time.sleep(0.2)
+        wait_for("the run to finish", lambda: app.s.js(
+            "return document.getElementById('run-export').innerText") == label, 1200, 0.5)
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, f"59p6 export: the run pressed as the walk lands leaves out the cut (refused {refused}x first)",
+                _p5_output(app, 1), want)
+
+
+EXTRA.append(overlap_export_slow_walk_59)
+
+
+def overlap_save_slow_walk_59(cfg, t):
+    """(59th pass, p6check; EXTRA: as overlap_export_slow_walk_59.) Ctrl+S in
+    the list while the editor is up mid-walk on an overlap cat cut by hand:
+    the project written then must hold the cut where the output leaves out
+    the pictures the editor cut -- opened again (once the walk is known) and
+    run, it must."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    app = App(cfg, "overlap_save_slow_walk_59", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        was = os.stat(app.project).st_mtime_ns
+        app.s.keys("Control+s")
+        time.sleep(3)
+        said = "まだ読み込んでいます" in app.s.js("return document.getElementById('out-note').textContent")
+        wrote = os.stat(app.project).st_mtime_ns != was
+        t.check("59p6 save: Ctrl+S during the walk is refused, saying so",
+                mid and said and not wrote, f"walking {mid}, said {said}, written {wrote}")
+        early = None
+        if wrote:
+            with open(app.project) as fh:
+                early = json.load(fh)
+        os.remove(flag)
+        app.to_editor()
+        _walk_landed(app, 900)
+        time.sleep(1)
+        saved = early or app.save()
+        app.to_editor()
+        app.ok()
+        app.gone(60)
+    # The project as written (mid-walk where that was not refused), run in a
+    # program of its own.
+    keep = {k: v for k, v in (saved.get("settings") or {}).items() if k not in ("dir", "subfolder")}
+    app2 = App(cfg, "overlap_save_slow_walk_59b", saved["clips"], settings=keep)
+    with app2:
+        app2.export(timeout=1200)
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, "59p6 save: the project saved mid-walk, run, leaves out the cut", _p5_output(app2, 1), want)
+
+
+EXTRA.append(overlap_save_slow_walk_59)
+
+
+def switch_wait_cancel_59(cfg, t):
+    """(59th pass, p6check.) A transport stream cut by hand during its walk
+    (read slowly, as from a share), another row double-clicked in the list --
+    the window waits on the first row (p5fix) -- and キャンセル pressed in that
+    wait, answered yes. What キャンセル drops is the visit of the row on
+    screen: the first row must be written whole, and the second as it was."""
+    d = os.path.join(cfg.work, "p6check")
+    os.makedirs(d, exist_ok=True)
+    # Over 16 MB, so that the open reads a head and a tail, not the whole.
+    path = _p3h_make(d, "p6slow.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "p6other.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "switch_wait_cancel_59", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "p6slow.ts", 250_000)
+    with app:
+        _p5_open_walking(app, 1, "p6slow.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        t.check("59p6 cancel: the cut was made during the walk, and the switch waits",
+                mid and now, f"walking {mid}, seen {seen}, waiting {now}")
+        on = app.state()["title"]
+        app.s.click("#editor-cancel")
+        asked = app.answer(True, timeout=5)
+        t.check("59p6 cancel: still on the first row, waiting, when キャンセル is answered",
+                "p6slow.ts" in on and _p5_walking(app) if app.editor() else "p6slow.ts" in on, f"title {on!r}")
+        app.gone(30)
+        os.remove(flag)
+        app.export(timeout=600)
+        got = _p5_output(app, 1)
+        t.check("59p6 cancel: the row cancelled in the wait is written whole",
+                got == [m(k) for k in range(1800)],
+                f"asked {asked}, got {None if got is None else len(got)} pictures (want 1800)")
+        got2 = _p5_output(app, 2)
+        t.check("59p6 cancel: the other row is written whole", got2 is not None and len(got2) == 240,
+                f"got {None if got2 is None else len(got2)}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(switch_wait_cancel_59)
+
+
+def quit_while_held_59(cfg, t):
+    """(59th pass, p6check.) The editor's cross held for the walk (p5fix:
+    a transport stream cut by hand during its walk, read slowly) must not
+    hold the program: 終了 in the list asks, as it does over an open editor,
+    and answered yes the program goes, editor and all."""
+    d = os.path.join(cfg.work, "p6check")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "p6slowq.ts", [(0, None)], rate="3M", secs=60)
+    app = App(cfg, "quit_while_held_59", [{"path": path}])
+    _p6_slow(cfg, app, "p6slowq.ts", 250_000)
+    with app:
+        _p5_open_walking(app, 1, "p6slowq.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        close_by_cross(app)
+        held, _ = _p5_saw_wait(app, 3)
+        t.check("59p6 quit: the cross is held for the walk", mid and held and app.editor() is not None,
+                f"walking {mid}, held {held}")
+        pid = app.gui_pid()
+        app.to_list()
+        # 終了 asks over an open editor (its buttons carry no mnemonic: put
+        # away with Escape); `quit` is what its yes calls.
+        app.s.js("document.getElementById('menu-quit').click()")
+        try:
+            w = wait_for("the quit question", lambda: (app.dialogs() or [None])[0], 10, 0.2)
+            sh(f"xdotool windowactivate --sync {w}", app.env)
+            time.sleep(0.3)
+            sh("xdotool key --clearmodifiers Escape", app.env)
+            wait_for("the question to go", lambda: w not in app.dialogs(), 10, 0.2)
+            asked = True
+        except Failure:
+            asked = False
+        try:
+            app.s.js("window.__TAURI_INTERNALS__.invoke('quit')")
+        except Exception:  # noqa: BLE001 -- the page goes with the program
+            pass
+        gone = False
+        end = time.time() + 20
+        while time.time() < end and not gone:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                gone = True
+            else:
+                # A zombie waiting on its parent counts as gone.
+                try:
+                    with open(f"/proc/{pid}/stat") as fh:
+                        gone = fh.read().split(")")[-1].split()[0] == "Z"
+                except OSError:
+                    gone = True
+            time.sleep(0.25)
+        t.check("59p6 quit: 終了 asks and the program goes with the editor held", asked and gone,
+                f"asked {asked}, gone {gone}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(quit_while_held_59)
+
+
+def _p7_row_ready(app, n, timeout):
+    app.to_list()
+    wait_for(f"row {n} to be ready", lambda: "ready" in (app.s.js(
+        f"const b = document.querySelector('#cliplist > li:nth-child({n}) .badge'); return b && b.className") or ""),
+        timeout, 0.5)
+
+
+def _p7_saves(app):
+    """Ctrl+S in the list: whether the project was written, and whether the
+    list said the walk was owed instead."""
+    app.to_list()
+    was = os.stat(app.project).st_mtime_ns
+    app.s.js("document.getElementById('out-note').textContent = ''")
+    app.s.keys("Control+s")
+    end = time.time() + 4
+    while time.time() < end and os.stat(app.project).st_mtime_ns == was:
+        time.sleep(0.1)
+    said = "まだ読み込んでいます" in app.s.js("return document.getElementById('out-note').textContent")
+    return os.stat(app.project).st_mtime_ns != was, said
+
+
+def _p7_dropped_at(got, total, m, n=30):
+    """Where `got` (the numbers read off an output) leaves out a run of `n`
+    pictures of the `total` numbered ones, or None if that is not what it is."""
+    if got is None or len(got) != total - n:
+        return None
+    k0 = next((k for k, v in enumerate(got) if v != m(k)), None)
+    if k0 is None:
+        return None
+    return k0 if got == [m(k) for k in range(total) if not k0 <= k < k0 + n] else None
+
+
+def hand_over_now_59(cfg, t):
+    """(59th pass, p7fix; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s as from a slow share.) 「このまま渡す」 on the band the
+    wait for the walk puts up (the maintainer's decision of 2026-11-30, fourth
+    set): it ends the wait and hands the edits over as 0.9.2 did, on the
+    outline's clock, so that a walk that never lands no longer holds them.
+    (1) Cut during the walk, another row double-clicked: the window waits on
+    the cat. 保存 in the list then is refused -- the list is on the other row
+    but the cut still owes the walk (the editor's outline-clock cut was
+    written into the project on p6check's build). このまま渡す: the window
+    goes to the other row at once, and 保存 works. (2) Cut during the walk,
+    OK, このまま渡す: the window goes at once, 保存 works. Both outputs leave
+    out the 30 pictures as far before the cut as the overlap is long (what
+    0.9.2 wrote; p4check measured 1804 pictures), not the ones cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    small = _p3h_make(d, "p5small.ts", [(0, None)], secs=8)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f, g = 14400, 16000
+    app = App(cfg, "hand_over_now_59", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        t.check("59p7 switch: the cut was made during the (slow) walk, and the switch waits",
+                mid and now, f"walking {mid}, seen {seen}, waiting {now}")
+        wrote, said = _p7_saves(app)
+        t.check("59p7 switch: 保存 while the window waits on the cat is refused, saying so",
+                said and not wrote, f"said {said}, written {wrote}")
+        app.to_editor()
+        app.s.click("#walk-wait-give")
+        t0 = time.time()
+        wait_for("the editor on p5small.ts", lambda: "p5small.ts" in app.state()["title"]
+                 and app.state()["frames"], 60, 0.2)
+        t.check("59p7 switch: このまま渡す goes to the other row at once (the walk still slow)",
+                time.time() - t0 < 20 and os.path.exists(flag), f"{time.time() - t0:.1f} s")
+        wrote, said = _p7_saves(app)
+        t.check("59p7 switch: 保存 works once handed over", wrote and not said, f"said {said}, written {wrote}")
+        app.to_editor()
+        app.ok()
+        app.gone(60)
+        os.remove(flag)
+        _p7_row_ready(app, 1, 1200)
+        app.export(timeout=1200)
+        got = _p5_output(app, 1)
+        k0 = _p7_dropped_at(got, total, m)
+        t.check("59p7 switch: the output leaves out 30 pictures where 0.9.2 put the cut (overlap before it)",
+                k0 is not None and f - 1810 <= k0 <= f - 1795,
+                f"got {None if got is None else len(got)} pictures, dropped from {k0} (cut at {f})")
+    # (2) OK, in a program of its own (the first knows the file for a cat).
+    app = App(cfg, "hand_over_now_59b", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(g, g + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.ok()
+        seen, now = _p5_saw_wait(app, 3)
+        t.check("59p7 ok: OK during the (slow) walk waits", mid and now, f"walking {mid}, waiting {now}")
+        # The band and the buttons after it within the window.
+        fit = app.s.js("""
+            const w = window.innerWidth, r = (id) => document.getElementById(id).getBoundingClientRect();
+            return [w, Math.round(r('walk-wait').left), Math.round(r('walk-wait').right),
+                    Math.round(r('editor-cancel').right), Math.round(r('walk-wait').bottom),
+                    Math.round(r('editor-ok').top)];""")
+        t.check("59p7 ok: the band and キャンセル fit the window, the band above OK",
+                fit[1] >= 0 and fit[2] <= fit[0] and fit[3] <= fit[0] and fit[4] <= fit[5], f"{fit}")
+        if os.environ.get("GUITEST_SHOT"):
+            subprocess.run(["scrot", os.environ["GUITEST_SHOT"]], env=app.env, check=False)
+        app.s.click("#walk-wait-give")
+        t0 = time.time()
+        app.gone(30)
+        t.check("59p7 ok: このまま渡す closes the window at once (the walk still slow)",
+                time.time() - t0 < 10 and os.path.exists(flag), f"{time.time() - t0:.1f} s")
+        wrote, said = _p7_saves(app)
+        t.check("59p7 ok: 保存 works once handed over", wrote and not said, f"said {said}, written {wrote}")
+        os.remove(flag)
+        _p7_row_ready(app, 1, 1200)
+        app.export(timeout=1200)
+        got = _p5_output(app, 1)
+        k0 = _p7_dropped_at(got, total, m)
+        t.check("59p7 ok: the output leaves out 30 pictures where 0.9.2 put the cut (overlap before it)",
+                k0 is not None and g - 1810 <= k0 <= g - 1795,
+                f"got {None if got is None else len(got)} pictures, dropped from {k0} (cut at {g})")
+
+
+EXTRA.append(hand_over_now_59)
+
+
+def _p4_open_files(app, name, cut=None, h=360):
+    """Open row 1 (`name`) and wait for the whole open, files and all; with
+    `cut`, cut it by hand during the walk (frames on the outline)."""
+    app.to_list()
+    app.open_row(1, name, wait=False)
+    wait_for("the editor window", app.editor, 60)
+    app.to_editor()
+    wait_for(f"the editor on {name}", lambda: name in app.state()["title"] and app.state()["frames"], 120, 0.1)
+    mid = None
+    if cut is not None:
+        app.cut(*cut)
+        mid = "読み込んで" in (app.state()["plan"] or "")
+    wait_for("the open", lambda: (lambda st: st["frames"] is not None and st["plan"]
+             and "読み込んで" not in st["plan"] and "Reading" not in st["plan"])(app.state()), 900, 0.3)
+    time.sleep(2)
+    return mid
+
+
+def _p4_write_back(app, path, keys):
+    app.s.keys(keys)
+    time.sleep(1.5)
+    with open(path, "rb") as f:
+        return f.read().decode()
+
+
+def overlap_files_early_59(cfg, t):
+    """(59th pass, p4check.) A walk-found overlap cat (40 MB, found by the
+    walk, not at open) with a .keyframe beside it, read before the walk lands
+    on the outline (the broadcast's clock). Its numbers count the recording's
+    pictures in file order -- the joined clock, as Ctrl+H writes them -- so
+    once the walk lands they must stand where they say: Ctrl+H writes back
+    the same numbers. Moved by the overlap at the landing, the marks past the
+    join stood that far on, and the ones past the outline's length were lost."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    src = _p3h_make(d, "ovlbig.ts", [(0, 35), (20, None)], 1280, 720, "4M")
+    home = os.path.join(cfg.work, "p4files")
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    # A name of its own each run: a seek index kept from a run before names
+    # the joins already at open, and the outline is then on the joined clock.
+    stem = f"ovf{int(time.time())}"
+    path = os.path.join(home, stem + ".ts")
+    shutil.copyfile(src, path)
+    side = os.path.join(home, stem + ".keyframe")
+    body = "".join(f"{n}\r\n" for n in (300, 1500, 1950, 2200))
+    with open(side, "w", newline="") as f:
+        f.write(body)
+    with App(cfg, "overlap_files_early_59", [{"path": path}]) as app:
+        app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+        app.to_list()
+        app.s.js("window.__ol = null; window.__TAURI__.core.invoke('open_outline', {path: arguments[0]})"
+                 ".then((r) => { window.__ol = r; }, (e) => { window.__ol = {error: String(e)}; });", path)
+        ol = wait_for("the outline", lambda: app.s.js("return window.__ol"), 60, 0.2)
+        # Info only: the list's own pass over the row can find the joins
+        # first, and the outline then reads the joined clock (no move at all).
+        t.check("59p4 files: (info) the outline before the editor", True,
+                f"joined {ol.get('joined')!r}, duration {ol.get('duration')}")
+        _p4_open_files(app, stem + ".ts")
+        got = _p4_write_back(app, side, "Control+h")
+        t.check("59p4 files: a .keyframe read before the walk is written back the same", got == body,
+                f"{got!r} (want {body!r}); status {app.state()['status']!r}")
+        app.escape(discard=True, expect_dialog=False)
+        app.gone()
+    shutil.rmtree(home, ignore_errors=True)
+
+
+SCENARIOS.append(overlap_files_early_59)
+
+
+def overlap_files_real_59(cfg, t):
+    """(59th pass, p4check; EXTRA: needs P3H_REAL with p3check's tcat.ts /
+    rcat.ts.) overlap_files_early_59 on two REAL reservations of one channel
+    joined with cat, whose outline head and walked head agree (so no other
+    rule reads the file again after the walk)."""
+    real = os.environ.get("P3H_REAL")
+    if not real or not os.path.isdir(real):
+        t.check("59p4 real files NOT REACHED: no P3H_REAL", True, "")
+        return
+    for c in ("tcat", "rcat"):
+        src = os.path.join(real, c + ".ts")
+        if not os.path.exists(src):
+            continue
+        home = os.path.join(cfg.work, "p4files_" + c)
+        shutil.rmtree(home, ignore_errors=True)
+        os.makedirs(home)
+        stem = f"{c}{int(time.time())}"
+        path = os.path.join(home, stem + ".ts")
+        shutil.copyfile(src, path)
+        side = os.path.join(home, stem + ".keyframe")
+        body = "".join(f"{n}\r\n" for n in (100, 800, 1100, 1300))
+        with open(side, "w", newline="") as f:
+            f.write(body)
+        with App(cfg, "overlap_files_real_59", [{"path": path}]) as app:
+            app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+            app.to_list()
+            app.s.js("window.__ol = null; window.__TAURI__.core.invoke('open_outline', {path: arguments[0]})"
+                     ".then((r) => { window.__ol = r; }, (e) => { window.__ol = {error: String(e)}; });", path)
+            ol = wait_for("the outline", lambda: app.s.js("return window.__ol"), 60, 0.2)
+            t.check(f"59p4 real files {c}: (info) the outline before the editor", True,
+                    f"joined {ol.get('joined')!r}")
+            _p4_open_files(app, stem + ".ts")
+            got = _p4_write_back(app, side, "Control+h")
+            t.check(f"59p4 real files {c}: a .keyframe read before the walk is written back the same",
+                    got == body, f"{got!r} (want {body!r}); status {app.state()['status']!r}")
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+EXTRA.append(overlap_files_real_59)
+
+
+def overlap_files_walk_59(cfg, t):
+    """(59th pass, p4check; EXTRA: the 1 GB recording of overlap_cat_walk_59.)
+    The same with a slow walk: (1) a .keyframe beside it and a cut made by
+    hand during the walk (the window is then edited, and the file is not read
+    again after the landing): the file's marks must not move, the cut must
+    stay on its pictures; (2) a Trim line on the next open: written back the
+    same, and the output loses exactly the 100 pictures it cuts."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    base = path[:-3]
+    side = base + ".keyframe"
+    trim = path + ".trim.avs"
+    for f_ in (side, trim):
+        if os.path.exists(f_):
+            os.remove(f_)
+    h = 360
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    try:
+        with open(side, "w", newline="") as fh:
+            fh.write("3000\r\n15000\r\n")
+        with App(cfg, "overlap_files_walk_59", [{"path": path}]) as app:
+            app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+            mid = _p4_open_files(app, "ovlwalk.ts", cut=(f, f + 29))
+            app.goto(f - 1)
+            x = _shown_number(app, h)
+            app.s.keys("Right")
+            _h58_settle(app, 1.0)
+            y = _shown_number(app, h)
+            t.check("59p4 walk files: the cut made during the walk stays on its pictures",
+                    mid and (x, y) == (m(f - 1), m(f + 30)), f"during {mid}; {x} -> {y}")
+            got = _p4_write_back(app, side, "Control+h")
+            nums = [int(v) for v in got.split()]
+            t.check("59p4 walk files: the .keyframe's own marks stay where they were read",
+                    3000 in nums and 15000 in nums and 15000 + 1800 not in nums, f"{got!r}")
+            app.escape(discard=True, expect_dialog=True)
+            app.gone()
+        os.remove(side)
+        tbody = "Trim(0,14999) ++ Trim(15100,19799)\r\n"
+        with open(trim, "w", newline="") as fh:
+            fh.write(tbody)
+        with App(cfg, "overlap_files_walk_59b", [{"path": path}]) as app:
+            app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+            _p4_open_files(app, "ovlwalk.ts")
+            got = _p4_write_back(app, trim, "Control+Shift+h")
+            t.check("59p4 walk files: a Trim line read before the walk is written back the same",
+                    got.strip() == tbody.strip(), f"{got!r} (want {tbody!r})")
+            frames = app.state()["frames"]
+            app.ok()
+            app.gone()
+            app.export(timeout=900)
+            files = [f_ for f_ in _ord_outputs(app).get(1, []) if not f_.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            steps = [(k, a, b) for k, (a, b) in enumerate(zip(got or [], (got or [])[1:])) if (b - a) % 4096 != 1]
+            # The line counts on the joined clock: its 15000 is the broadcast's
+            # 15000 less the copy dropped before it (`off` pictures), and it
+            # ends on the joined 19799.
+            off = 15000 - (steps[0][0] + 1) if len(steps) == 1 else None
+            ok = (got is not None and off is not None and 1700 < off < 1900
+                  and (steps[0][2] - steps[0][1]) % 4096 == 101
+                  and len(got) == 19799 - off + 1 - 100 and got[-1] == m(19799 - off) and got[0] == 0)
+            t.check("59p4 walk files: the output loses one run of 100 pictures, where the line cuts",
+                    ok, f"{None if got is None else len(got)} pictures, editor {frames}; dropped copy {off};"
+                        f" steps {steps[:4]}; last {got[-1] if got else None}")
+            for f_ in files:
+                os.remove(f_)
+    finally:
+        for f_ in (side, trim):
+            if os.path.exists(f_):
+                os.remove(f_)
+
+
+EXTRA.append(overlap_files_walk_59)
+
+
+def overlap_three_walk_59(cfg, t):
+    """(59th pass, p4check; EXTRA: a 1.1 GB recording.) overlap_cat_walk_59
+    with THREE reservations, each overlapping the next (0-250, 190-420,
+    360-600 s): two dropped copies. Cuts made during the walk between the
+    joins and past both must stay on their pictures once it lands, and the
+    output must be the ten minutes once less them."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk3.ts", [(0, 250), (190, 420), (360, None)], rate="12M", secs=600, cbr=True)
+    total, h = 18000, 360
+    m = lambda n: n % 4096  # noqa: E731
+    try:
+        with App(cfg, "overlap_three_walk_59", [{"path": path}]) as app:
+            app.to_list()
+            app.open_row(1, "ovlwalk3.ts", wait=False)
+            wait_for("the editor window", app.editor, 60)
+            app.to_editor()
+            wait_for("the editor", lambda: "ovlwalk3.ts" in app.state()["title"] and app.state()["frames"], 120, 0.1)
+            app.cut(16000, 16029)
+            app.cut(9000, 9029)
+            mid = "読み込んで" in (app.state()["plan"] or "")
+            _walk_landed(app, 900)
+            time.sleep(2)
+            seen = []
+            for a, b in ((9000, 9029), (16000, 16029)):
+                # 9000 lies before the later cut, so its frame is its number.
+                at = a - 1 if a < 16000 else a - 1 - 30
+                app.goto(at)
+                x = _shown_number(app, h)
+                app.s.keys("Right")
+                _h58_settle(app, 1.0)
+                seen.append((x, _shown_number(app, h), m(a - 1), m(b + 1)))
+            t.check("59p4 three: cuts made during the walk stay on their pictures",
+                    mid and all(x == p and y == q for x, y, p, q in seen), f"during {mid}; {seen}")
+            app.ok()
+            app.gone()
+            app.export(timeout=900)
+            files = [f_ for f_ in _ord_outputs(app).get(1, []) if not f_.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            want = [m(k) for k in range(total) if not (9000 <= k <= 9029 or 16000 <= k <= 16029)]
+            diff = [(k, a, b) for k, (a, b) in enumerate(zip(got or [], want)) if a != b][:4]
+            t.check("59p4 three: output = the ten minutes once less the cuts", got == want,
+                    f"got {None if got is None else len(got)} want {len(want)}; first diff {diff}")
+            for f_ in files:
+                os.remove(f_)
+    finally:
+        for f_ in (path, path + ".whole.ts"):
+            if os.path.exists(f_):
+                os.remove(f_)
+
+
+EXTRA.append(overlap_three_walk_59)
+
+
+
+def _p3h_md5s(path):
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "quiet", "-i", path, "-map", "0:v:0", "-f", "framemd5", "-"],
+                         capture_output=True, text=True).stdout
+    return [x.split(",")[5].strip() for x in raw.splitlines() if x and not x.startswith("#")]
+
+
+def overlap_real_59(cfg, t):
+    """(59th pass, p3hole; EXTRA: needs P3H_REAL, a folder with p3check's
+    tcat.ts / rcat.ts and their parts ta/tb, ra/rb.) Two real reservations
+    of one channel joined with cat. Each recording is opened twice: one row
+    left whole, the other cut in the editor at the join, a picture before
+    it, a picture after it and across it. Every output picture is named by
+    its place in the broadcast (the parts' own pictures); the cut row must
+    be the whole row less exactly the pictures at the frames the editor
+    cut."""
+    real = os.environ.get("P3H_REAL")
+    if not real or not os.path.isdir(real):
+        t.check("59h real NOT REACHED: no P3H_REAL", True, "")
+        return
+    cli = os.path.expanduser("~/smartcut/rust/target/release/smartcut")
+    cats = [c for c in ("tcat", "rcat") if os.path.exists(os.path.join(real, c + ".ts"))]
+    clips = []
+    for c in cats:
+        clips += [{"path": os.path.join(real, c + ".ts")}] * 2
+    with App(cfg, "overlap_real_59", clips) as app:
+        made = {}
+        for i, c in enumerate(cats):
+            path = os.path.join(real, c + ".ts")
+            plan = subprocess.run([cli, path, "--analyze"], capture_output=True, text=True).stdout
+            keep = [ln.split() for ln in plan.splitlines() if ln.strip().startswith("keep ")][0]
+            st = None
+            _m59_open(app, 2 * i + 2, c + ".ts")
+            st = app.state()
+            fps = 30000 / 1001
+            j = round((float(keep[3]) - float(keep[1])) * fps)
+            gone = []
+            frame = lambda n: n - sum(b - a + 1 for a, b in gone if b < n)  # noqa: E731
+            for a, b in ((j + 40, j + 45), (j - 3, j + 3), (j + 5, j + 8), (j - 9, j - 5), (j - 30, j - 20)):
+                if any(not (b < x or a > y) for x, y in gone):
+                    continue
+                app.cut(frame(a), frame(b))
+                gone.append((a, b))
+            made[c] = (j, gone, st["frames"])
+            app.ok()
+            app.gone()
+            time.sleep(0.5)
+        app.save()
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, c in enumerate(cats):
+            j, gone, frames = made[c]
+            p = c[0]
+            a = _p3h_md5s(os.path.join(real, p + "a.ts"))
+            b = _p3h_md5s(os.path.join(real, p + "b.ts"))
+            sa = {h: k for k, h in enumerate(a)}
+            j0 = next(k for k, h in enumerate(b) if h in sa)
+            base = sa[b[j0]] - j0
+            idx = {h: k for k, h in enumerate(a)}
+            for k, h in enumerate(b):
+                idx.setdefault(h, base + k)
+            w = [f for f in outs.get(2 * i + 1, []) if not f.endswith(".log")]
+            x = [f for f in outs.get(2 * i + 2, []) if not f.endswith(".log")]
+            s0 = [idx.get(h) for h in _p3h_md5s(w[0])] if len(w) == 1 else []
+            s1 = [idx.get(h) for h in _p3h_md5s(x[0])] if len(x) == 1 else []
+            want = [v for n, v in enumerate(s0) if not any(a_ <= n <= b_ for a_, b_ in gone)]
+            # Pictures the cut re-encodes are nobody's: compare where both
+            # are the broadcast's own.
+            bad = [(n, u, v) for n, (u, v) in enumerate(zip(want, s1)) if u is not None and v is not None and u != v]
+            # In broadcast order with no picture twice; a picture the same as
+            # another (a still) is named by the first of them, so only a step
+            # back counts.
+            known = [v for v in s0 if v is not None]
+            whole_ok = all(v2 >= v1 or v2 in known[:k] for k, (v1, v2) in enumerate(zip(known, known[1:]), 1))
+            whole_ok = whole_ok and len(set(known)) > 0.95 * len(known)
+            # The counter's count is the length's: the last picture or two
+            # it names are not there (a known item, every recording).
+            t.check(f"59h real {c}: the whole row holds the broadcast once",
+                    bool(s0) and whole_ok and frames - 2 <= len(s0) <= frames,
+                    f"{len(s0)} pictures, editor {frames}; in order {whole_ok}")
+            t.check(f"59h real {c}: the cut row = the whole less the frames the editor cut (join at {j})",
+                    bool(s1) and len(s1) == len(want) and not bad[:1],
+                    f"got {len(s1)} want {len(want)}; cuts {gone}; first diffs {bad[:4]}")
+            for f in w + x:
+                os.remove(f)
+
+
+EXTRA.append(overlap_real_59)
 
 
 if __name__ == "__main__":

@@ -441,6 +441,17 @@ fn pictures_afresh(
         && src.video.variable_rate
         && per_frame > 2;
     let mut fitted: Option<Option<(i64, i64)>> = None;
+    // **On a constant-rate master of stills the last frame stops where the
+    // stretch does.** Its frame is seconds and its timeline a field of it
+    // (see `Grid`), so a stretch that is not a whole number of frames -- a
+    // transition, a reel's tail -- ran up to a frame past its end, and every
+    // picture after it ran that much behind its sound: an `ffmpeg -framerate
+    // 1/5` slide show cut to 32.5 s and joined to another with a dissolve put
+    // the second's slides 2.5 s after their sound, a 12.4 s clip joined after
+    // one put the clip after it 2.6 s late. See [`crate::cut::comes_as_stills`];
+    // a master laid at its own instants already counts its crossings finer
+    // ([`crossing_step`]), and every other one is counted off as it was.
+    let stills_master = crate::cut::comes_as_stills(into.video) && !self::own_instants(into.video);
 
     // Write the held picture at every output instant up to `before`.
     macro_rules! lay {
@@ -494,6 +505,11 @@ fn pictures_afresh(
                                 let from = made * units / frames;
                                 let to = (made + 1) * units / frames;
                                 (from, (to - from).max(1))
+                            }
+                            _ if stills_master => {
+                                let from = made * per_frame;
+                                let end = ((until - a) / field).round() as i64;
+                                (from, per_frame.min(end - from).max(1))
                             }
                             _ => (made * per_frame, per_frame),
                         }

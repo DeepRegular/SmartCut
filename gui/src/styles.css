@@ -165,6 +165,23 @@ button.brand:hover, button.brand.open { background: #3a3a3a; border-color: #5c5c
   background: rgba(0, 0, 0, .55);
 }
 .modal[hidden] { display: none; }
+#walk-wait[hidden] { display: none; }
+/* The band OK, another row or the cross puts up while it waits for the walk
+   (`waitForWalk` in main.js): what it waits for over what 「このまま渡す」
+   costs, in two short lines, and its two buttons. Laid over the foot of the
+   plan just above OK rather than in the row: the row has no room left for
+   it at the window's default width, and nothing in it folds (`.export`), so
+   in the row it pushed キャンセル off the window's edge. */
+#plan-panel .export { position: relative; }
+#walk-wait {
+  position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 5;
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 4px 8px; background: var(--panel); border: 1px solid #4a4a4a;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .5);
+}
+#walk-wait .ww-text { display: flex; flex-direction: column; line-height: 1.25; white-space: nowrap; }
+#walk-wait .ww-warn { font-size: 11px; color: var(--dim); }
+.export #walk-wait .secondary { min-width: 0; padding: 7px 12px; }
 /* Never taller than the window it is laid over. The panel is centred, so a
    box that outgrew the window lost as much off the top as off the bottom --
    the title on one end and 閉じる on the other, with nothing left to shut it

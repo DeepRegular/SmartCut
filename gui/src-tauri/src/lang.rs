@@ -85,12 +85,26 @@ macro_rules! trf {
 /// `navigator.language` is the better answer and the frontend already has
 /// it, so nothing is claimed here.
 ///
-/// `LC_ALL` beats `LC_MESSAGES` beats `LANG`, which is the order the C
-/// library reads them in; the "C" and "POSIX" locales name no language and
-/// are passed over rather than answered with.
+/// `LANGUAGE` first, then `LC_ALL` beats `LC_MESSAGES` beats `LANG`, which
+/// is the order GLib reads them in -- and GLib is where WebKitGTK's
+/// `navigator.languages` comes from, which the frontend paints its first
+/// frame with and then checks against this. Without `LANGUAGE` a desktop
+/// whose menus were set to Japanese (`LANGUAGE=ja:en`) over an English
+/// `LANG` came up in Japanese and was then turned to English by this, and one
+/// set to English over a Japanese `LANG` the other way round. Only an entry
+/// of `LANGUAGE` the program has words for is taken from it, as the frontend
+/// passes over the ones it has none for. The "C" and "POSIX" locales name no
+/// language and are passed over rather than answered with.
 pub fn from_os() -> Option<String> {
     #[cfg(unix)]
     {
+        let listed = std::env::var("LANGUAGE").unwrap_or_default();
+        for tag in listed.split(':') {
+            let base = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("").to_ascii_lowercase();
+            if base == "ja" || base == "en" {
+                return Some(base);
+            }
+        }
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             let Ok(value) = std::env::var(key) else { continue };
             let tag = value.trim();

@@ -1299,13 +1299,14 @@ fn feed_from(
         // Sought again by the track where the first read began past the
         // range's start. See [`by_the_track`].
         let mut by_track = false;
+        let mut tried = false;
         'seek: loop {
             if !(by_track && by_the_track(&mut ictx, src, idx, landing)) {
                 let target = front_of(src, landing);
                 let _ = ictx.seek(target, ..target);
             }
             decoder.flush();
-            let again = !by_track;
+            let again = !tried;
             let mut met = false;
             let mut ends = crate::sound::TrackStop::default();
             // And the conversions after it: a resampler keeps the last few
@@ -1329,6 +1330,7 @@ fn feed_from(
                     if ends.picture(crate::audio::read_reached(&stream, &packet, src.start_time), b) {
                         if again && !met {
                             by_track = true;
+                            tried = true;
                             continue 'seek;
                         }
                         break;
@@ -1338,8 +1340,15 @@ fn feed_from(
                 ends.sound(packet.pts().map(|p| p as f64 * in_tb - src.start_time));
                 if !met {
                     met = true;
-                    if again && packet.pts().is_some_and(|p| p as f64 * in_tb - src.start_time > start) {
+                    let t = packet.pts().map(|p| p as f64 * in_tb - src.start_time);
+                    if again && t.is_some_and(|t| t > start) {
                         by_track = true;
+                        tried = true;
+                        continue 'seek;
+                    }
+                    // See [`far_back`].
+                    if by_track && t.is_some_and(|t| far_back(t, landing)) {
+                        by_track = false;
                         continue 'seek;
                     }
                 }
@@ -1418,6 +1427,7 @@ fn feed_from(
             }
             if again && !met {
                 by_track = true;
+                tried = true;
                 continue 'seek;
             }
             break;
@@ -1540,13 +1550,14 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
     // Sought again by the track where the first read began past the moment
     // asked about. See [`by_the_track`].
     let mut by_track = false;
+    let mut tried = false;
     'seek: loop {
         if !(by_track && by_the_track(&mut ictx, src, idx, landing)) {
             let target = front_of(src, landing);
             let _ = ictx.seek(target, ..target);
         }
         decoder.flush();
-        let again = !by_track;
+        let again = !tried;
         let mut met = false;
 
         let mut ends = crate::sound::TrackStop::default();
@@ -1556,6 +1567,7 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
                 if ends.picture(crate::audio::read_reached(&stream, &packet, src.start_time), end) {
                     if again && !met {
                         by_track = true;
+                        tried = true;
                         continue 'seek;
                     }
                     break;
@@ -1565,8 +1577,15 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
             ends.sound(packet.pts().map(|p| p as f64 * audio.time_base - src.start_time));
             if !met {
                 met = true;
-                if again && packet.pts().is_some_and(|p| p as f64 * audio.time_base - src.start_time > time) {
+                let t = packet.pts().map(|p| p as f64 * audio.time_base - src.start_time);
+                if again && t.is_some_and(|t| t > time) {
                     by_track = true;
+                    tried = true;
+                    continue 'seek;
+                }
+                // See [`far_back`].
+                if by_track && t.is_some_and(|t| far_back(t, landing)) {
+                    by_track = false;
                     continue 'seek;
                 }
             }
@@ -1618,11 +1637,23 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
         }
         if again && !met {
             by_track = true;
+            tried = true;
             continue 'seek;
         }
         break;
     }
     Ok(peaks)
+}
+
+/// Whether a read sought by the track ([`by_the_track`]) for `landing` met
+/// its first frame, at `t`, so far before it that the track has nothing
+/// near there: it ended long before the pictures do, or stops for minutes.
+/// Read on from there, a meter reading or a playback after the end of a
+/// recording's sound went through everything from its last frame on; it is
+/// read as the first time instead. Sound stored ahead of its pictures is found within a frame
+/// (or a cluster) of `landing`. As `tried` in [`crate::sound`].
+fn far_back(t: f64, landing: f64) -> bool {
+    t < landing - crate::index::OUT_OF_PLACE
 }
 
 /// Seek `ictx` by the sound track `idx` itself, to land at or before
@@ -1645,6 +1676,9 @@ fn by_the_track(ictx: &mut crate::input::Demux, src: &Source, idx: usize, landin
         return false;
     }
     let ts = ((landing + src.start_time) / tb) as i64;
+    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+        crate::say!("  playback sound sought by the track from {landing:.4}");
+    }
     // SAFETY: the context is open and nothing else is reading it.
     unsafe { ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index, ts, ff::ffi::AVSEEK_FLAG_BACKWARD) >= 0 }
 }

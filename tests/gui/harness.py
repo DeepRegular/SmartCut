@@ -76,6 +76,11 @@ class App:
             LANG=cfg.lang,
             LC_ALL=cfg.lang,
         )
+        # GLib (and so the window's navigator.languages) and lang::from_os
+        # read LANGUAGE ahead of LC_ALL: one inherited from the desktop the
+        # suite is started from would paint the scenarios in its language.
+        # A scenario that wants it sets it on `env` itself.
+        self.env.pop("LANGUAGE", None)
         self.project = os.path.join(self.dir, "p.scproj")
         body = {
             "smartcut": 1,

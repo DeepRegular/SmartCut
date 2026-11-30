@@ -1744,6 +1744,27 @@ fn assemble(
         }
     }
 
+    // **Two recordings of one channel whose reservations overlapped**, joined
+    // end to end: the one before the join stops where the one after it
+    // begins by the broadcast's clock ([`restamp::Restamp::seams`]), and the
+    // one after begins where it can be cut from, its first entry point. So
+    // the one before stops where that picture was broadcast, and the cut
+    // passes from one to the other without a picture twice or one missing.
+    if input.found_joined().is_some() {
+        for seam in joins.iter_mut().filter(|s| s.ends < s.time) {
+            if let Some(first) = points.iter().find(|p| p.time >= seam.time - fd / 2.0) {
+                let twice = seam.time - seam.ends;
+                seam.ends = (seam.ends + (first.time - seam.time)).min(seam.time);
+                note_once(format!(
+                    "note: {path}: the recording joined on at {:.3}s began {twice:.3}s before the \
+                     one in front of it ended (the same channel, by the broadcast's own clock), so \
+                     what the two both hold is kept once, from the recording after the join.",
+                    seam.time
+                ));
+            }
+        }
+    }
+
     // A map the recording did not read for itself can be about something
     // else. See [`index::mend_stretches`]: on one recorder clip of the twenty
     // measured here, one of its six stretches carries entry points six
@@ -2195,6 +2216,18 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
                 anyhow!("no video stream in {path}")
             }
         })?;
+    // **A cover and no pictures**: an audiobook (.m4b) or a music file whose
+    // only picture is the attached cover. libavformat offers the cover as
+    // the best picture track there is, and a cut then looked for entry
+    // points in one picture and said there were none -- true, and no help.
+    // Where there is a track of pictures as well, it is the one picked.
+    if stream.disposition().contains(ff::format::stream::Disposition::ATTACHED_PIC) {
+        return Err(anyhow!(
+            "{path} carries no pictures to cut: its only picture is an attached cover (an \
+             audiobook or a music file), and this program cuts recordings by their pictures. \
+             Cut its sound with a tool for sound files"
+        ));
+    }
     // The same pictures, probed as pictures of no codec it knows (HEVC):
     // see [`in_lengths`].
     if ictx.format().name().split(',').any(|n| n.trim() == "mpeg")
@@ -2338,6 +2371,19 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         // container's arithmetic, and a Matroska that states a default
         // duration of a nanosecond comes out at a billion a second.
         (None, r) if r.is_finite() && r > 0.0 && r <= 1000.0 => r,
+        // **A slide show remuxed into a transport stream** states no average,
+        // and libavformat's guess at a rate there is twice the true one or
+        // more (a picture every five seconds read as 0.4 a second): every
+        // picture spanned two frames of the editor's grid. Below two a
+        // second, measured off the pictures instead. Every ordinary transport
+        // stream has an average, or a rate of its own (MPEG-2), or is faster.
+        _ if !kept_table
+            && ictx.format().name().split(',').any(|n| n.trim() == "mpegts")
+            && base_rate > 0.0
+            && base_rate < 2.0 =>
+        {
+            slow_rate(&input.url, stream_index).filter(|r| *r < base_rate).unwrap_or(base_rate)
+        }
         _ if base_rate.is_finite() && base_rate > 0.0 && base_rate <= 1000.0 => base_rate,
         // Neither: what the first pictures come at, measured; and only where
         // even that cannot be had, the thirty a second
@@ -2882,7 +2928,8 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         // either side of that minute, the two disagreed: every seam was 26.5
         // hours away, and a file joined end to end whose first recording
         // began exactly a minute before the wrap could not be cut at all, not
-        // even inside its first part. No seam is half a turn from the start.
+        // even inside its first part. A seam a whole turn out is brought
+        // back; see [`on_one_turn`] for the ones that are left alone.
         joins: input::joins(&input)
             .into_iter()
             .map(|s| restamp::Seam {
@@ -3211,6 +3258,37 @@ fn measured_rate(url: &str, stream_index: usize) -> Option<f64> {
     shown.dedup();
     let rate = rate_of(&shown, tick)?;
     (rate.is_finite() && rate > 0.0 && rate <= 1000.0).then_some(rate)
+}
+
+/// How fast the pictures of a slow transport stream come: one over the usual
+/// gap between the first few shown. For a slide show, whose few pictures
+/// [`measured_rate`] cannot divide (it leaves out the last ones read, which
+/// may not be the last shown); a gap is a gap, wherever it falls in the
+/// order. `None` where fewer than three pictures arrive.
+fn slow_rate(url: &str, stream_index: usize) -> Option<f64> {
+    const PACKETS: usize = 20_000;
+    let mut ictx = crate::input::demux(url).ok()?;
+    crate::input::keep_only(&mut ictx, &[stream_index]);
+    let mut shown: Vec<i64> = Vec::new();
+    let mut tick = 0.0;
+    for (n, (s, p)) in ictx.read_packets().enumerate() {
+        if n >= PACKETS || shown.len() >= 64 {
+            break;
+        }
+        if s.index() == stream_index {
+            tick = f64::from(s.time_base());
+            shown.extend(p.pts());
+        }
+    }
+    shown.sort_unstable();
+    shown.dedup();
+    let mut gaps: Vec<i64> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+    if gaps.len() < 2 || !tick.is_finite() || tick <= 0.0 {
+        return None;
+    }
+    gaps.sort_unstable();
+    let rate = 1.0 / (gaps[gaps.len() / 2] as f64 * tick);
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 /// The rate of pictures shown at `shown` (sorted, in ticks of `tick`

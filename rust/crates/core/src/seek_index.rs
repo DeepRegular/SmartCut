@@ -238,10 +238,20 @@ pub struct SeekIndex {
     /// everything else, and only for such a recording, so that every other
     /// index is the bytes it always was. See [`SeekIndex::build`].
     joined: Option<String>,
+    /// Whether `joined` was found by a version that reads the overlap of two
+    /// recordings of one channel joined end to end ([`crate::restamp`]'s
+    /// `overlap_at`): a one-byte mark after the table. 0.9.2's table of such
+    /// a recording keeps the overlap twice, and where only an index names
+    /// the table it would be taken as it is (see the build below).
+    overlaps_read: bool,
 }
 
 /// What stands in front of [`SeekIndex::joined`] where it is written.
 const JOINED: u8 = 0xCA;
+
+/// What follows it where the table was found by a version that reads
+/// overlaps. See [`SeekIndex::overlaps_read`].
+const OVERLAPS_READ: u8 = 0xCB;
 
 /// How many of a recording's first bytes go into its [`identity`]: the
 /// tables a transport stream opens with, a program stream's first packs, an
@@ -342,8 +352,8 @@ impl std::fmt::Display for Unfit {
             Unfit::Clock => write!(
                 f,
                 "the seek index was made on another clock than this recording is read on now \
-                 (it holds recordings joined end to end, which are read one after another on one \
-                 clock since SmartCut 0.9.2)"
+                 (it holds recordings joined end to end, and was made by a version that read them \
+                 another way)"
             ),
             Unfit::Older => write!(
                 f,
@@ -416,7 +426,11 @@ impl index::IndexSource for SeekIndex {
         match (&self.joined, here.as_ref().and_then(|i| i.cache_salt())) {
             (None, None) => {}
             (Some(was), Some(now)) if *was == now => {}
-            (Some(was), None) if here.is_some_and(|i| i.adopt(was)) => {
+            // **Not a table 0.9.2 found**: it kept both copies of what two
+            // overlapping recordings of one channel hold, and adopted, that
+            // is what every open after it would cut. Made again instead, once
+            // -- the walk finds the join again and reads it whole.
+            (Some(was), None) if self.overlaps_read && here.is_some_and(|i| i.adopt(was)) => {
                 return Err(anyhow::Error::new(crate::Rejoined { walk: false }));
             }
             _ => return Err(Unfit::Clock.into()),
@@ -473,6 +487,7 @@ impl SeekIndex {
             sets: src.sets_restated.clone(),
             sets_written: true,
             joined: src.input.cache_salt(),
+            overlaps_read: true,
         }
     }
 
@@ -572,6 +587,9 @@ impl SeekIndex {
         if let Some(table) = &self.joined {
             w.u8(JOINED);
             w.bytes(table.as_bytes());
+            if self.overlaps_read {
+                w.u8(OVERLAPS_READ);
+            }
         }
 
         // Through a temporary and renamed into place. This runs to tens of
@@ -731,6 +749,7 @@ impl SeekIndex {
             joined: (r.u8().ok() == Some(JOINED))
                 .then(|| r.bytes().ok().and_then(|b| String::from_utf8(b.to_vec()).ok()))
                 .flatten(),
+            overlaps_read: r.u8().ok() == Some(OVERLAPS_READ),
         })
     }
 }
@@ -1165,6 +1184,7 @@ mod tests {
             sets: None,
             sets_written: true,
             joined: None,
+            overlaps_read: true,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-read-{}.scix", std::process::id()));
         ix.save(&at).unwrap();
@@ -1217,6 +1237,7 @@ mod tests {
             sets: None,
             sets_written: true,
             joined: None,
+            overlaps_read: true,
         };
         let at = dir.join("x.scix");
         ix(Some(of(&a))).save(&at).unwrap();
@@ -1254,6 +1275,7 @@ mod tests {
             sets,
             sets_written: true,
             joined: None,
+            overlaps_read: true,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-sets-{}.scix", std::process::id()));
         ix(Some(met.clone())).save(&at).unwrap();

@@ -161,11 +161,9 @@ fn detect() -> Kind {
     let Ok(exe) = std::env::current_exe() else {
         return Kind::Elsewhere("other");
     };
-    if exe.starts_with("/usr") {
-        return Kind::Elsewhere("deb");
-    }
     // <root>/app/usr/bin/smartcut, with the two launchers in <root>. Before
-    // the AppImage: the tar.gz's launcher sets `APPDIR` too.
+    // the AppImage: the tar.gz's launcher sets `APPDIR` too. And before the
+    // .deb's `/usr`: a tar.gz unpacked under `/usr/local` is still one.
     if let Some(root) = exe.ancestors().nth(4) {
         if exe.ends_with("app/usr/bin/smartcut")
             && root.join("smartcut").is_file()
@@ -173,6 +171,9 @@ fn detect() -> Kind {
         {
             return Kind::LinuxTar { root: root.to_path_buf() };
         }
+    }
+    if exe.starts_with("/usr") {
+        return Kind::Elsewhere("deb");
     }
     // Set by the AppImage runtime to the image itself, and `APPDIR` to where
     // it is mounted -- which this program runs out of only when it is that
@@ -510,8 +511,17 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
     let mut reader = resp.body_mut().with_config().limit(found.size + 1).reader();
     // Made here, not before the signature was fetched: until a file is in
     // it, the start of another SmartCut removes it as left empty.
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    // Made again once if an asking that had made it empty took it away
+    // between the two (see `writable`).
+    let mut made = Err(std::io::Error::other("not made"));
+    for _ in 0..2 {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        made = std::fs::File::create(&part);
+        if made.is_ok() || dir.is_dir() {
+            break;
+        }
+    }
+    let mut out = made.map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let failed = |e: String| {
@@ -1119,6 +1129,13 @@ pub fn tidy(app: &tauri::AppHandle) {
             let version = std::fs::read_to_string(dir.join(NEW_VERSION))
                 .ok()
                 .and_then(|v| parse_version(v.trim()));
+            // No version yet beside a `new` just put there: another SmartCut's
+            // `prepare` renames its unpacked tree to `new` and its fetch writes
+            // the version only after that. Left for an hour, as an unpack still
+            // going on is.
+            if version.is_none() && !stale(&path, 3600) {
+                continue;
+            }
             let top = only_folder(&path).ok().filter(|top| is_tree(kind(), top));
             match (version, top) {
                 (Some(v), Some(top)) if v > current() => {
@@ -1134,9 +1151,13 @@ pub fn tidy(app: &tauri::AppHandle) {
                     if let (Kind::LinuxTar { root }, Some(v), Ok(top)) = (kind(), v, only_folder(&path)) {
                         if v == current() {
                             let old = aside(&dir);
-                            if std::fs::rename(&top, &old).is_ok() {
-                                clear_aside(&old, root);
+                            if std::fs::rename(&top, &old).is_err() {
+                                // Not thrown away with `new` either: tried
+                                // again at the next start.
+                                smartcut_core::log::line(&format!("update: {} left where it is", top.display()));
+                                continue;
                             }
+                            clear_aside(&old, root);
                         }
                     }
                     let _ = std::fs::remove_dir_all(&path);

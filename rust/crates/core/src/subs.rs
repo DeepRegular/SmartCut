@@ -284,6 +284,11 @@ pub struct Reader {
     video: usize,
     /// The sound track the cut seeks the head by. See [`Reader::fill`].
     sound: Option<usize>,
+    /// Where each recording but the last stops, on the joined clock, in a
+    /// file of several put end to end ([`crate::restamp::cat_of`]); empty
+    /// for every other recording, and for every kind but ARIB captions. See
+    /// [`Reader::fill`].
+    cat_seams: Vec<f64>,
     ictx: Option<crate::input::Demux>,
     /// The stretch [`Reader::events`] answers for, which starts a little
     /// after where the read did; see [`Reader::fill`]. Empty until the first
@@ -335,6 +340,14 @@ impl Reader {
             palette,
             video: src.video.stream_index,
             sound: src.audios.first().map(|a| a.stream_index),
+            cat_seams: match track.kind {
+                // Where the recording before stops: where the one after
+                // begins, or, where the two overlap, sooner.
+                Kind::Caption | Kind::Superimpose if src.input.found_joined().is_some() => {
+                    src.joins.iter().map(|j| j.ends.min(j.time)).collect()
+                }
+                _ => Vec::new(),
+            },
             ictx: None,
             window: None,
             events: Vec::new(),
@@ -479,7 +492,22 @@ impl Reader {
             let _ = ictx.seek(target, ..target);
         }
 
-        let mut events: Vec<Event> = Vec::new();
+        // **A line of the recording before a join of recordings put end to
+        // end comes down there** ([`crate::restamp::cat_of`]): the next
+        // recording's receiver had shown nothing yet, and the cut carries
+        // nothing of the one before into a range that opens after the join
+        // (`read_caption_before` in `cut.rs`). Looked at from the second
+        // recording's head, the preview showed the first one's last caption
+        // until the second's first statement. Every join up to the window's
+        // end, a seek landing in front of one included; put in first, so a
+        // statement the next recording makes at that very instant still goes
+        // up.
+        let mut events: Vec<Event> = self
+            .cat_seams
+            .iter()
+            .filter(|&&s| s <= to)
+            .map(|&s| Event { at: s, until: None, said: Said::Clear })
+            .collect();
         let mut layout = caption::Layout::default();
         let mut decoder = match kind {
             Kind::Caption | Kind::Superimpose | Kind::Ttml => None,
@@ -555,24 +583,47 @@ impl Reader {
                         } else {
                             to
                         };
-                        // **Not on one entry point whose time alone is
-                        // damage** ([`crate::index::PastStop`], the rule the
-                        // cut's look-backs stop by): stopped there, a window
-                        // read across a damaged key of a broadcast showed
-                        // none of the captions after it, which the cut
-                        // carries where they are. Passed over once, not as
-                        // the clock.
-                        if past_stop.ends(t, past, t > past) {
-                            break;
+                        // **A picture that is not an entry point stops the
+                        // read by when it is decoded, not by when it is
+                        // shown.** The discard above is not kept by every
+                        // demuxer -- a Matroska file hands over every
+                        // picture, and so does the head a transport stream's
+                        // open has already read -- and in a slide show coded
+                        // with B pictures the decode order runs far ahead of
+                        // the screen: the picture shown at 80 s is decoded at
+                        // 30 s. Stopped on that, a window read up to 80 s
+                        // ended at 30 s, and every subtitle after it was left
+                        // up or missing for the rest of the window. One that
+                        // states no decode time does not stop it at all.
+                        let decoded = if packet.is_key() {
+                            Some(t)
+                        } else {
+                            packet.dts().map(|d| d as f64 * tb - start_time)
+                        };
+                        if let Some(d) = decoded {
+                            // **Not on one entry point whose time alone is
+                            // damage** ([`crate::index::PastStop`], the rule
+                            // the cut's look-backs stop by): stopped there, a
+                            // window read across a damaged key of a broadcast
+                            // showed none of the captions after it, which the
+                            // cut carries where they are. Passed over once,
+                            // not as the clock.
+                            if past_stop.ends(d, past, d > past) {
+                                break;
+                            }
+                            // Nor is the picture before it the clock until
+                            // one in the window comes: where the time is real
+                            // -- a recording paused, a picture held -- a crawl
+                            // sent after it was timed by the last picture
+                            // before the hold, up to the hold's length early,
+                            // where the read stopped before it up to 0.9.0.
+                            if d > past {
+                                clock = None;
+                                continue;
+                            }
                         }
-                        // Nor is the picture before it the clock until one
-                        // in the window comes: where the time is real -- a
-                        // recording paused, a picture held -- a crawl sent
-                        // after it was timed by the last picture before the
-                        // hold, up to the hold's length early, where the
-                        // read stopped before it up to 0.9.0.
+                        // Shown past the window, decoded inside it: no clock.
                         if t > past {
-                            clock = None;
                             continue;
                         }
                         clock = Some(t);

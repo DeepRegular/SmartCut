@@ -1052,7 +1052,13 @@ fn run(
     // begins after the ranges kept: the file was written with no frame in it
     // and said "wrote" as any other (an `.aac` of no bytes at all).
     if !opened && written <= 0.0 {
-        crate::say!("note: there is no sound in the ranges kept; {output} holds none");
+        let line = format!("note: there is no sound in the ranges kept; {output} holds none");
+        crate::say!("{line}");
+        // And to the window, which otherwise said 完了 beside an empty file:
+        // the notes it shows after a run (see `CutOptions::notes`).
+        if let Some(Ok(mut notes)) = opts.notes.as_deref().map(|n| n.lock()) {
+            notes.push(line);
+        }
     }
     say(ranges_in_all);
     Ok(())
@@ -1083,13 +1089,17 @@ fn on_its_pictures(
     opts: &crate::plan::PlanOptions,
 ) -> (f64, f64) {
     let (a, b) = range;
-    let Some(plan) = crate::plan::plan_on(src, &[range], opts).pop() else {
+    // **One plan per stretch where the range runs across a seam**
+    // ([`crate::plan::plan_on`] splits it there: a recorder's, or one of
+    // recordings joined end to end): its start is the first stretch's and
+    // its end the last's. The last alone answered for the start as well.
+    let mut plans = crate::plan::plan_on(src, &[range], opts);
+    plans.retain(|p| !p.segments.is_empty());
+    let (Some(head), Some(tail)) = (plans.first(), plans.last()) else {
         return range;
     };
-    if plan.segments.is_empty() {
-        return range;
-    }
-    let (from, to) = crate::cut::sound_span(src, &plan, afresh);
+    let (from, _) = crate::cut::sound_span(src, head, afresh);
+    let (_, to) = crate::cut::sound_span(src, tail, afresh);
     let slack = crate::cut::on_a_picture_slack(&src.video);
     let least = src.video.least_gap();
     let moved = |was: f64, now: f64| {
@@ -1199,7 +1209,13 @@ fn joined_lead(src: &Source, range: (f64, f64), afresh: bool, opts: &crate::plan
     if a > first + slack {
         return 0.0;
     }
-    let Some(plan) = crate::plan::plan_on(src, &[range], opts).pop() else {
+    // The first stretch's plan, where the range runs across a seam and
+    // [`crate::plan::plan_on`] plans it as several: the recording starts on
+    // the first picture of the first. Taken from the last, a recording joined
+    // on whose range ran across a seam of its own (recordings joined end to
+    // end, a recorder BD-RE clip) lost everything before its last stretch:
+    // 6 s of a sound-only join's 14 where the cut with pictures had them.
+    let Some(plan) = crate::plan::plan_on(src, &[range], opts).into_iter().next() else {
         return 0.0;
     };
     if plan.segments.is_empty() {
@@ -1837,7 +1853,16 @@ fn take_range(
     // had all its sound. Sought by the track itself it lands on the frames
     // the range needs. Every recording whose first read reaches back to the
     // range's start is read as it always was.
+    //
+    // **And once more as the first time where the track's own seek lands
+    // far before the range** (`tried`): a track that ends long before the
+    // pictures do, or stops for minutes, has its last frame before the range
+    // there, and the read by the track went through everything from that
+    // frame on to the range (the preview's read 8 minutes after the end of a
+    // transport stream's sound read those 8 minutes again). Sound stored ahead
+    // of its pictures is found within a frame (or a cluster) of the range.
     let mut by_track = false;
+    let mut tried = false;
     'read: loop {
         let mut ictx = crate::input::demux(&src.input.url)?;
         // Half a second before the range, so the frame it opens on has been
@@ -1877,7 +1902,7 @@ fn take_range(
         // Whether a frame of the track has been read yet: the first says
         // whether the read reached back far enough (see `by_track`).
         let mut met = false;
-        let again = landing > 0.0 && !by_track;
+        let again = landing > 0.0 && !tried;
         // After the seek, for the reason [`crate::input::keep_only`] gives, and
         // with the pictures, which say when the range is over where the track
         // has nothing in it. See [`crate::input::keep_with_pictures`].
@@ -1923,7 +1948,18 @@ fn take_range(
             if !met {
                 met = true;
                 if again && t > range.0.min(pick_from) {
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  sound read again by the track: first frame {t:.4} in range {:.4}-{:.4}", range.0, range.1);
+                    }
                     by_track = true;
+                    tried = true;
+                    continue 'read;
+                }
+                if by_track && t < landing - crate::index::OUT_OF_PLACE {
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  sound read as at first: the track's seek landed at {t:.4}, range {:.4}-{:.4}", range.0, range.1);
+                    }
+                    by_track = false;
                     continue 'read;
                 }
             }
@@ -2128,7 +2164,11 @@ fn take_range(
         }
         // Nothing of the track at all after the seek: past all of it.
         if again && !met {
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  sound read again by the track: none in range {:.4}-{:.4}", range.0, range.1);
+            }
             by_track = true;
+            tried = true;
             continue 'read;
         }
         packets.finished()?;

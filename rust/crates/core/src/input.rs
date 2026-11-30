@@ -223,10 +223,16 @@ impl Input {
         // to it, and an output naming the recording itself passed
         // [`Input::refuse_as_output`] and was created over it.
         if let Some(rest) = spec.strip_prefix("file:").filter(|r| Path::new(r).is_file()) {
-            return Ok(Input {
+            // Read for recordings joined end to end as the bare name is: the
+            // refusal ([`Input::tangled`]) and a join the walk confirms
+            // ([`Input::rejoin`]) are asked of it either way, and with the
+            // join left unread here the second open after a confirmed one
+            // read the file on the clock it states again and the open failed
+            // with "the recording is to be read again".
+            return Ok(cat_joined(Input {
                 file: PathBuf::from(rest),
                 ..Input::plain(spec)
-            });
+            }));
         }
         // A name that says which sectors it plays is a DVD title, and nothing
         // else in this program produces one. Asked after the file test, so
@@ -349,7 +355,17 @@ impl Input {
 fn joined(mut input: Input) -> Input {
     if let Some(table) = crate::disc::clip_restamp(&input.spec) {
         input.url = format!("{RESTAMP}{}{UNDER}{}", table.encode(), input.url);
-    } else if let crate::restamp::Cat::Joined(table) = cat(&input) {
+        input
+    } else {
+        cat_joined(input)
+    }
+}
+
+/// [`joined`]'s second half: a file of its own found to be transport streams
+/// joined end to end ([`cat`]) is read through the table that puts them on
+/// one clock. Everything else comes back as it went in.
+fn cat_joined(mut input: Input) -> Input {
+    if let crate::restamp::Cat::Joined(table) = cat(&input) {
         input.url = format!("{RESTAMP}{}{UNDER}{}", table.encode(), input.url);
     }
     input

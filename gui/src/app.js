@@ -734,7 +734,7 @@ if (listen) {
 
   // The editor as it works, not only when it is done.
   listen("editor-state", (ev) => {
-    const { shown, ...state } = ev.payload;
+    const { shown, walkOwed, ...state } = ev.payload;
     const clip = byId(state.id);
     if (!clip) return;
     // Sent for the row on screen while the next row's open has yet to put
@@ -779,6 +779,8 @@ if (listen) {
     // every detection are not edits, whichever window ran them.
     if (state.touched) clip.edited = true;
     clip.edit = state;
+    // Kept beside the edit, not in it: see `walkOwedRow`.
+    clip.walkOwed = !!walkOwed;
     // A visit that came before the list's walk and has not had its own walk
     // land: the playlist's cuts are not in what it sent, and still owed. A
     // row the window has already left -- the next row double-clicked while
@@ -1056,6 +1058,10 @@ if (listen) {
     editing = null;
     before = null;
     leftVisits.clear();
+    // Nothing is owed by a window that is not there: every row, not only
+    // the last one it was on -- a row it waited on while the list had moved
+    // on (`walkOwedRow`) may have had no word since.
+    for (const c of clips) c.walkOwed = false;
     // The playlist's cuts, where the visit ended without the editor having
     // its say (キャンセル) and the walk landed while it was up.
     if (was) takePlays(was);
@@ -3636,6 +3642,10 @@ function askDivide(rows) {
   let timer = null;
   const repaint = (now) => {
     clearTimeout(timer);
+    // An answer still on its way is about what the box held before: it must
+    // not enable 分割 in the 200 ms before this question is put (a 3 typed
+    // and pressed at once divided into the saved 2).
+    divideToken++;
     el("divide-ok").disabled = true;
     timer = setTimeout(async () => {
       const found = await paintDivide(rows);
@@ -9873,6 +9883,13 @@ async function startExport() {
   // makes it, so what the list holds is already what is on screen in there.
   const list = ready();
   if (!list.length) return;
+  // Nor while the row the editor is on was cut by hand before its walk
+  // landed: see `walkOwedRow`.
+  const owed = list.some((c) => c.walkOwed) ? await walkOwedNow(list) : null;
+  if (owed) {
+    sayNote("out.walkOwed", { name: clipLabel(owed) });
+    return;
+  }
   // The numbers in the names, held for the run. A row moved or taken out
   // while the list is being written would otherwise renumber the rows still
   // to come, and one of them could be given the name a row already written
@@ -11342,6 +11359,32 @@ function touch() {
   retitleMain();
 }
 
+/// The row the editor is on, while what it last sent was cut by hand before
+/// the walk of a transport stream landed (`owesWalk` in main.js): those cuts
+/// are on the clock the outline reads, and where the walk finds recordings
+/// joined end to end (one channel's two reservations put together with
+/// `cat`) the output took other pictures than the ones cut. The editor's OK
+/// waits for that walk; a run started, or a project or job written, from
+/// here meanwhile is refused with a word until the walk has landed and the
+/// editor has said so.
+///
+/// Any row, not only the one the list is on: a row double-clicked while the
+/// editor waits on the walk of the row before it has the list on the new
+/// row, and the window -- and the outline-clock cuts -- still on the old one
+/// (`switchAsked` in main.js). Cleared for every row when the window goes.
+function walkOwedRow(among = clips) {
+  return among.find((c) => c.walkOwed) || null;
+}
+
+/// `walkOwedRow`, given the editor a moment to say its walk has landed: the
+/// row turns ready as the walk lands, and the editor's report that it no
+/// longer owes it follows within half a second (`tellHold` in main.js). A
+/// press in between waits for it rather than being refused.
+async function walkOwedNow(among = clips) {
+  for (let i = 0; i < 40 && walkOwedRow(among); i++) await new Promise((r) => setTimeout(r, 50));
+  return walkOwedRow(among);
+}
+
 /// Put the list down as a file, and say nothing about it.
 ///
 /// The writing half of 保存, without the part that says this is now the
@@ -11349,6 +11392,13 @@ function touch() {
 /// given; see `projectForQueue`. That copy is also the one caller that asks
 /// for the output settings whether or not they have been settled.
 async function putProject(path, settled = outputSettled, forRun = false) {
+  // Nor with the row the editor is on cut by hand before its walk landed:
+  // see `walkOwedRow`.
+  const owed = await walkOwedNow();
+  if (owed) {
+    sayNote("project.walkOwed", { name: clipLabel(owed) });
+    return false;
+  }
   try {
     // Indented, and with the paths first in every row: a project is a plain
     // file about files, and someone who opens one in an editor to see which

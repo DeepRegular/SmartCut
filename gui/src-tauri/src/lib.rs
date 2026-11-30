@@ -431,6 +431,36 @@ struct SourceInfo {
     /// pictures. Empty for anything else, and until the walk has been over
     /// it. See [`smartcut_core::disc::unplayed_in`].
     unplayed: Vec<(f64, f64)>,
+    /// Whether this read found the file to be recordings joined end to end
+    /// and read it on one clock ([`smartcut_core::input::Input::found_joined`]).
+    joined: bool,
+    /// Where it did, and every join is two recordings of one channel whose
+    /// overlap is dropped ([`cat_moves`]): those holes. Empty otherwise.
+    cat_moves: Vec<(f64, f64)>,
+}
+
+/// The overlaps dropped at the joins of a file read as recordings joined end
+/// to end, where every join is one (two recordings of one channel, the copy
+/// before the join left out: `Seam::ends` ahead of its time). Read on the
+/// clock the file states -- the editor's outline, before a walk finds the
+/// joins -- such a file runs on the broadcast's own clock, and a time on it
+/// is a time on the joined clock once each hole at or before it is added.
+/// See `rejoinedOnto` in `main.js`. Empty for anything else: a join of
+/// another kind leaves the stated clock meaning nothing on the joined one.
+fn cat_moves(src: &Source) -> Vec<(f64, f64)> {
+    let eps = src.video.frame_duration() / 2.0;
+    if src.input.found_joined().is_none()
+        || src.joins.is_empty()
+        || src.joins.iter().any(|s| s.ends >= s.time - eps)
+    {
+        return Vec::new();
+    }
+    let holes: Vec<(f64, f64)> = src
+        .unwritten()
+        .into_iter()
+        .filter(|&(a, _)| src.joins.iter().any(|s| (s.ends - a).abs() < 1e-6))
+        .collect();
+    if holes.len() == src.joins.len() { holes } else { Vec::new() }
 }
 
 /// One row of the clip list, once the recording behind it has been read.
@@ -1083,6 +1113,30 @@ async fn off_thread_behind<T: Send + 'static>(
 /// Counts the editor's opens. See [`open_source`].
 static OPEN_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The recording the editor's open is walking just now, under that open's
+/// ticket: for [`unopened_source`], which waits for that walk rather than
+/// reading the whole recording a second time beside it.
+static OPENING: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// Holds [`OPENING`] for one open; let go however the open ends.
+struct Opening(u64);
+
+impl Opening {
+    fn new(ticket: u64, path: &str) -> Self {
+        *locked(&OPENING) = Some((ticket, path.to_string()));
+        Opening(ticket)
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let mut opening = locked(&OPENING);
+        if opening.as_ref().is_some_and(|(ticket, _)| *ticket == self.0) {
+            *opening = None;
+        }
+    }
+}
+
 /// Open a recording for the editor, and make it the one every later command
 /// works on.
 ///
@@ -1173,6 +1227,8 @@ async fn open_outline(path: String) -> Result<SourceInfo, String> {
             unwritten: Vec::new(),
             // And the pictures the playlist's cuts are put on.
             unplayed: Vec::new(),
+            joined: o.input.found_joined().is_some(),
+            cat_moves: Vec::new(),
         })
     })
     .await
@@ -1424,6 +1480,15 @@ fn scan_cached_reporting(
     // an index kept from before, made on the clock the file states, is no
     // answer about it -- its thumbnails are on that clock too.
     if held.as_ref().is_some_and(|ix| ix.joined().is_none()) && src.input.found_joined().is_some() {
+        // Out of the cache as well, as an index that failed is above: left,
+        // its thumbnail track kept the walk's trackless index from being
+        // written over it ([`remember_index`]), and every later session
+        // opened the file on it and walked the whole recording again.
+        if let Ok(dir) = index_dir(app) {
+            if let Ok(file) = seek_index::cache_path(&dir, path) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
         held = None;
         weighed = weigh(path);
     }
@@ -1471,6 +1536,8 @@ fn info_of(src: &Source) -> SourceInfo {
         chapters: src.chapters.clone(),
         unwritten: src.unwritten(),
         unplayed: Vec::new(),
+        joined: src.input.found_joined().is_some(),
+        cat_moves: cat_moves(src),
     }
 }
 
@@ -1534,6 +1601,7 @@ fn open_now(
     // cut short by a share that went away is shown, and must not be written
     // down as the recording's index. See [`SHORT_OPEN`].
     let reads = smartcut_core::input::stop_reads_when(|| false);
+    let opening = Opening::new(ticket, path);
     let scanned = scan_cached_reporting(app, path, None, Some(&unwanted));
     let short = smartcut_core::input::reads_failed();
     drop(reads);
@@ -1584,6 +1652,7 @@ fn open_now(
         *opened = Some(src);
         was
     };
+    drop(opening);
     // After the recording is in, not before: `subtitle_at` builds its reader
     // out of whatever `Opened` holds, and one built in between was the last
     // recording's, kept and answered from for as long as the same track
@@ -2507,8 +2576,24 @@ async fn open_editor(title: String, app: tauri::AppHandle) -> Result<bool, Strin
     // Reported from Windows as music coming from nowhere, and it was this.
     // `CloseRequested` as well as `Destroyed`, so the sound stops as the
     // window goes rather than after it.
+    EDITOR_HOLDS.store(false, Ordering::SeqCst);
     let teller = app.clone();
     window.on_window_event(move |event| {
+        // The title bar's cross while the page has asked for it to wait
+        // (`hold_editor_close`): a transport stream cut by hand before its
+        // walk landed, whose cuts reach the list on the clock the walk
+        // settles only once it has. Left up and asked to close itself, which
+        // it does through [`close_editor`] once the walk is in, or not at all
+        // where the wait is stopped. Nothing below is done for it: playback,
+        // the editor's passes and the walk itself go on as if nothing had
+        // been pressed -- stopped, the walk it waits for never came.
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if EDITOR_HOLDS.load(Ordering::SeqCst) {
+                api.prevent_close();
+                let _ = teller.emit("editor-close-asked", ());
+                return;
+            }
+        }
         if matches!(
             event,
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
@@ -3210,8 +3295,20 @@ fn retitle_editor(title: String, app: tauri::AppHandle) {
     }
 }
 
+/// Whether the editor's cross is to wait for the page (see the editor's
+/// window events in [`open_editor`]). Set and cleared by the page; cleared
+/// here too wherever the window is closed on purpose -- OK, キャンセル, the
+/// list taking the row away -- so that only the cross waits.
+static EDITOR_HOLDS: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn hold_editor_close(hold: bool) {
+    EDITOR_HOLDS.store(hold, Ordering::SeqCst);
+}
+
 #[tauri::command]
 fn close_editor(app: tauri::AppHandle) {
+    EDITOR_HOLDS.store(false, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window(EDITOR) {
         let _ = w.close();
     }
@@ -5213,11 +5310,13 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         // starts. This runs for minutes; holding [`Opened`] for that long
         // would stop the film strip and the stage, which read through the
         // same lock.
+        // The stop first: where the recording has to be walked to know its
+        // clock (see [`unopened_source`]), closing the window stops that too.
+        let _reads = stop_reads_on(&app, |s| &s.editor, mine);
         let src = match opened_clone(&app, &path) {
             Some(src) => src,
-            None => smartcut_core::outline(&path).map_err(|e| e.to_string())?.into_source(),
+            None => unopened_source(&app, &path)?,
         };
-        let _reads = stop_reads_on(&app, |s| &s.editor, mine);
         let reporter = app.clone();
         let watcher = app.clone();
         let owned = path.clone();
@@ -5413,8 +5512,8 @@ async fn detect_blank(
     // Taken as the command arrives, as [`detect_cm`] does and for its reason.
     let mine = app.state::<BatchStop>().editor.load(Ordering::SeqCst);
     off_thread_behind(move || {
-        let src = flat_source(&app, &path)?;
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        let src = flat_source(&app, &path)?;
         let reporter = app.clone();
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("blank", done));
@@ -5457,8 +5556,8 @@ async fn detect_silence(
     // Taken as the command arrives, as [`detect_cm`] does and for its reason.
     let mine = app.state::<BatchStop>().editor.load(Ordering::SeqCst);
     off_thread_behind(move || {
-        let src = flat_source(&app, &path)?;
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        let src = flat_source(&app, &path)?;
         let reporter = app.clone();
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("quiet", done));
@@ -5590,11 +5689,12 @@ async fn read_wave(path: String, app: tauri::AppHandle) -> Result<WaveOut, Strin
         if let Some(saved) = saved_wave(&app, &path) {
             return Ok(saved);
         }
+        // The stop first, as [`detect_blank`] has it: see [`unopened_source`].
+        let _reads = stop_reads_on(&app, |s| &s.editor, mine);
         let src = flat_source(&app, &path)?;
         if src.audio.is_none() {
             return Err(tr!("音声がありません", "no audio").to_string());
         }
-        let _reads = stop_reads_on(&app, |s| &s.editor, mine);
         // See [`remember_wave`].
         let before = weigh(&path);
         let reporter = app.clone();
@@ -5834,10 +5934,57 @@ fn flat_keep(
 fn flat_source(app: &tauri::AppHandle, path: &str) -> Result<Source, String> {
     match opened_clone(app, path) {
         Some(src) => Ok(src),
-        None => Ok(smartcut_core::outline(path)
-            .map_err(|e| e.to_string())?
-            .into_source()),
+        None => unopened_source(app, path),
     }
+}
+
+/// A recording nothing has open, for a pass that reads its streams: the
+/// container's own answer, worn as a [`Source`] -- unless it is a transport
+/// stream of recordings joined end to end that only a walk finds
+/// ([`smartcut_core::scan_stoppable`], `Rejoined`). The outline reads such a
+/// file on the clock it states, one recording on top of the other, and the
+/// passes found their stretches there while the editor and the cut read it on
+/// one clock: a black run of the second recording passed over, a quiet one
+/// put twenty seconds early, and the answer kept under the key of the clock
+/// it was not found on. So a transport stream of its own that the outline
+/// did not find joined is asked of its walk -- the seek index where one is
+/// kept, which is cheap -- and taken from there only where that found it
+/// joined. Every other recording is read exactly as before.
+fn unopened_source(app: &tauri::AppHandle, path: &str) -> Result<Source, String> {
+    let outline = smartcut_core::outline(path).map_err(|e| e.to_string())?;
+    if outline.on_a_ts
+        && outline.input.found_joined().is_none()
+        && smartcut_core::disc::clip_on_a_disc(path).is_none()
+    {
+        // The editor walking this very recording as the pass was asked for
+        // (Ctrl+D on a row just opened) and nothing kept yet: its walk is the
+        // answer, waited for, not read a second time beside it -- the whole
+        // file again, minutes over a share, for every ordinary broadcast.
+        // Given up when that open ends without one (stopped, failed, another
+        // row asked for), and then walked here as before.
+        let kept = index_dir(app)
+            .ok()
+            .and_then(|d| seek_index::cache_path(&d, path).ok())
+            .is_some_and(|f| f.is_file());
+        if !kept {
+            let walking = || locked(&OPENING).as_ref().is_some_and(|(_, p)| p == path);
+            if walking() {
+                eprintln!("index: waiting for the editor's walk of {path}");
+            }
+            while walking() && opened_clone(app, path).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Some(src) = opened_clone(app, path) {
+                return Ok(if src.input.found_joined().is_some() { src } else { outline.into_source() });
+            }
+        }
+        if let Ok((src, _)) = scan_cached(app, path) {
+            if src.input.found_joined().is_some() {
+                return Ok(src);
+            }
+        }
+    }
+    Ok(outline.into_source())
 }
 
 /// Run the pictures pass and write down what it found.
@@ -8278,6 +8425,24 @@ async fn play(
             elapsed_out += b - start;
         }
 
+        // The sound of the last stretch, heard to its end. The pictures run
+        // out at the last picture, and the sound behind it is that picture's
+        // own: a frame on an ordinary recording, the whole of a still's five
+        // seconds in a slide show, and all of it where the recording is one
+        // picture with sound -- which played nothing at all, ▶ coming back at
+        // once. So the run stays in force while the sound side is still
+        // playing what it was given, which it stops doing of itself once its
+        // ranges are heard out; never past the end of those ranges on the
+        // output's clock (and a second's slack), and not at all where there
+        // is no sound or the run was stopped or failed.
+        if let (Ok(()), Some(h)) = (&outcome, &audio_handle) {
+            let began = *began.get_or_insert_with(|| clock_from(&clock, hearing));
+            let end = std::time::Duration::from_secs_f64(elapsed_out.max(0.0) + 1.0);
+            let _ = pace_until(end.saturating_sub(began.elapsed()), || {
+                h.is_finished() || playing.0.load(Ordering::SeqCst) != run || !up.0.load(Ordering::SeqCst)
+            });
+        }
+
         // Only if this run is still the one in force: a newer one has its own
         // name in there, and clearing it would stop the playback that has
         // just begun.
@@ -10407,6 +10572,12 @@ pub fn run() {
     // cannot be opened, most of all -- is already in the right language.
     if let Some(tag) = lang::from_os() {
         lang::set_from_machine(&tag);
+    } else if cfg!(unix) {
+        // No language named at all: the "C" locale a container or a test
+        // runner starts in, which the frontend comes up in English for
+        // (i18n.js `FALLBACK`). Japanese here until it said so. On Windows
+        // nothing is read here and the frontend's word is waited for.
+        lang::set_from_machine("");
     }
     // And the preferences the environment can also set, which is how they
     // were reachable before 環境設定 had a row for each of them. The frontend
@@ -10654,6 +10825,7 @@ pub fn run() {
             retitle_editor,
             retitle_main,
             close_editor,
+            hold_editor_close,
             write_project,
             read_project,
             queue_temp_path,

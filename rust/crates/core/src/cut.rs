@@ -750,11 +750,28 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     // after the first picture. And its end is where the last picture stops:
     // the range's own, on whole fields of a constant rate. See
     // [`comes_as_stills`].
+    //
+    // **As the cutter has it next to a seam, too**, which reads the stretch
+    // the range opens in from the seam's byte on and has a picture on screen
+    // at the range's start wherever that stretch has an entry point before it
+    // (`still_on_screen` in [`reencode_segment`]). Left to the asked start
+    // within two frames after a seam, a 1 fps camera's `.ts` segments put
+    // together with `cat` had a range opening 0.75 s after a join laid from
+    // the picture on screen there and its sound from the asked start: the
+    // pictures 0.23 s behind their sound for the whole range. Not where a
+    // seam is just ahead, whose next picture is the next stretch's.
     let stills = comes_as_stills(video);
-    let up_at_from = stills && src.points.first().is_some_and(|k| k.time < from - slack);
+    let stretch_from = src.joins.iter().filter(|s| s.time <= from + tol).map(|s| s.time).next_back();
+    let up_at_from = stills
+        && src
+            .points
+            .iter()
+            .any(|k| k.time < from - slack && stretch_from.is_none_or(|s| k.time >= s - tol));
     let unit = (stills && !video.variable_rate).then(|| Grid::of(src).unit());
     let first_own = plan.segments.first().is_some_and(own) && !near_a_seam(from);
-    if first_own && up_at_from {
+    let seam_ahead = |t: f64| src.joins.iter().any(|s| s.time > t + tol && s.time < t + 2.25 * fd);
+    let stills_own = plan.segments.first().is_some_and(own) && !seam_ahead(from);
+    if stills_own && up_at_from {
         if let Some(p) = after(from).filter(|p| p - from > slack) {
             from = still_up_from(src, from, p).unwrap_or(p);
         }
@@ -775,7 +792,10 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
             }
         }
     }
-    if plan.segments.last().is_some_and(own) && !near_a_seam(to) && to < src.duration {
+    // A recording of stills ends its last picture on whole fields next to a
+    // seam as anywhere ([`reencode_segment`] has no seam's exception there),
+    // so its sound does.
+    if plan.segments.last().is_some_and(own) && (stills || !near_a_seam(to)) && to < src.duration {
         if !stills {
             if let Some(q) = next(to) {
                 to = q;
@@ -4526,7 +4546,7 @@ fn read_ttml_span(
         if stream.index() != caption.in_index {
             // Past one picture whose time alone is damage: see
             // [`crate::index::PastStop`].
-            if let Some(t) = crate::input::packet_time(&stream, &packet, src.start_time) {
+            if let Some(t) = look_back_clock(&stream, &packet, src.start_time) {
                 if past_stop.ends(t, stop + PAST_UNTIL, t >= stop + PAST_UNTIL) {
                     break;
                 }
@@ -4622,6 +4642,17 @@ fn read_caption_before(
     }
     crate::input::keep_with_pictures(&mut ictx, &[caption.in_index]);
     let through = through.max(until);
+    // **Nothing of the recording before a join of recordings put end to
+    // end** ([`crate::restamp::cat_of`]): its last line was on screen in
+    // another recording, and the next one's receiver had shown nothing yet.
+    // Looked back past the join, a range opening on the second recording's
+    // first picture of a `cat` of two broadcast recordings went out with the
+    // first one's last caption up until the second's first statement. A
+    // recorder's seam joins one programme, and is looked back over as always.
+    let from_byte = src
+        .input
+        .found_joined()
+        .and_then(|_| src.joins.iter().filter(|j| j.time <= until).map(|j| j.at).next_back());
     let mut sent: Sent = Vec::new();
     // One reader of the format per language, as a receiver keeps one.
     let mut layouts: std::collections::HashMap<u8, crate::caption::Layout> =
@@ -4634,7 +4665,7 @@ fn read_caption_before(
         if stream.index() != caption.in_index {
             // Past one picture whose time alone is damage: see
             // [`crate::index::PastStop`].
-            if let Some(t) = crate::input::packet_time(&stream, &packet, src.start_time) {
+            if let Some(t) = look_back_clock(&stream, &packet, src.start_time) {
                 if past_stop.ends(t, through + PAST_UNTIL, t >= through + PAST_UNTIL) {
                     break;
                 }
@@ -4650,6 +4681,9 @@ fn read_caption_before(
         }
         if t >= until {
             sent.push((t, packet));
+            continue;
+        }
+        if from_byte.is_some_and(|at| u64::try_from(packet.position()).is_ok_and(|p| p < at)) {
             continue;
         }
         let Some(data) = packet.data() else { continue };
@@ -5640,6 +5674,27 @@ impl Writer {
 /// muxed a little ahead of the pictures it goes with.
 const PAST_UNTIL: f64 = 2.0;
 
+/// Where a look back for the subtitles up at a range's opening has got to, by
+/// a packet of the pictures it reads as its clock: a key picture's own time,
+/// and any other picture's decode time -- none where it states none.
+///
+/// **A slide show coded with B pictures is decoded far ahead of the
+/// screen**: a picture shown at 80 s is decoded at 30 s. Stopped by when it
+/// is shown, a look back meant to end two seconds past a range's start
+/// ended up to tens of seconds early, and a range of such a recording with
+/// PGS beside it opened on the set from before the last one sent there. A
+/// key picture stops the read by its shown time as it always did, and on
+/// every recording whose pictures are decoded within a few frames of being
+/// shown the read ends a few pictures later at the most. The rule the
+/// preview's subtitle reader goes by ([`crate::subs`]).
+fn look_back_clock(stream: &ff::format::stream::Stream, packet: &ff::Packet, start_time: f64) -> Option<f64> {
+    if packet.is_key() {
+        crate::input::packet_time(stream, packet, start_time)
+    } else {
+        packet.dts().map(|d| d as f64 * f64::from(stream.time_base()) - start_time)
+    }
+}
+
 /// Read the subtitles of the stretch in front of a kept range, so that one
 /// already on screen when it opens can be written again at its first frame.
 ///
@@ -5699,7 +5754,7 @@ fn read_subpictures_before(src: &Source, until: f64, through: f64) -> Result<Sub
             // Past one picture whose time alone is damage: see
             // [`crate::index::PastStop`].
             if stream.index() == src.video.stream_index {
-                if let Some(t) = crate::input::packet_time(&stream, &packet, src.start_time) {
+                if let Some(t) = look_back_clock(&stream, &packet, src.start_time) {
                     if past_stop.ends(t, through + PAST_UNTIL, t >= through + PAST_UNTIL) {
                         break;
                     }
@@ -6013,7 +6068,7 @@ fn read_graphics_before(
         let Some(k) = wanted.iter().position(|i| *i == stream.index()) else {
             // Past one picture whose time alone is damage: see
             // [`crate::index::PastStop`].
-            if let Some(t) = crate::input::packet_time(&stream, &packet, src.start_time) {
+            if let Some(t) = look_back_clock(&stream, &packet, src.start_time) {
                 if past_stop.ends(t, through + PAST_UNTIL, t >= through + PAST_UNTIL) {
                     break;
                 }
@@ -7270,18 +7325,6 @@ fn taken_as(codec: &ff::codec::codec::Codec, from: i32) -> Option<ff::format::Pi
 pub const VC1_DEFAULT_QUANT: u8 = 4;
 
 impl Pictures {
-    /// Pictures the shape of the recording they are replacing, which is what
-    /// a seam in an ordinary cut is.
-    fn open(
-        src: &Source,
-        bit_rate: usize,
-        params: &ff::codec::Parameters,
-        opts: &CutOptions,
-        signalling: &Signalling,
-    ) -> Result<Self> {
-        Pictures::open_into(&src.video, bit_rate, params, opts, signalling)
-    }
-
     /// Pictures of a stated shape, whoever is being decoded into them.
     ///
     /// Two callers and two meanings. A seam passes the recording's own
@@ -10844,16 +10887,18 @@ fn reencode_segment(
     // without it the segment would claim a progressive sequence.
     // See [`held_bit_rate`].
     let bit_rate = held_bit_rate(src, seg).unwrap_or_else(|| default_bit_rate(src));
-    let open_pictures = |params: &ff::codec::Parameters| {
+    // `video` is the recording's own shape, or the one its pictures have
+    // where they are another size (see `reshaped` below).
+    let open_pictures = |params: &ff::codec::Parameters, video: &crate::VideoInfo, signalling: &Signalling| {
         if repeats && interlaced_sequence.is_some() && src.video.interlaced() && rows_fit {
-            let mut frames = src.video.clone();
+            let mut frames = video.clone();
             frames.field_order = 1; // AV_FIELD_PROGRESSIVE
-            Pictures::open_into(&frames, bit_rate, params, opts, ctx.signalling)
+            Pictures::open_into(&frames, bit_rate, params, opts, signalling)
         } else {
-            Pictures::open(src, bit_rate, params, opts, ctx.signalling)
+            Pictures::open_into(video, bit_rate, params, opts, signalling)
         }
     };
-    let mut encoder = open_pictures(&params)?;
+    let mut encoder = open_pictures(&params, &src.video, ctx.signalling)?;
     // **The pictures' own shape, where it is not the record's.** Two encodes
     // spliced into one transport stream (`ffmpeg -f concat -c copy`) can
     // differ in chroma format or depth, and the record is the first one's:
@@ -10864,6 +10909,11 @@ fn reencode_segment(
     // it is opened again for it, before anything has gone in. Everywhere
     // else the encoder is the one opened above.
     let mut reshaped = false;
+    // The MPEG-2 sequence the pictures read last were coded in, interlaced
+    // or not; and the shape the encoder was opened again for, where the
+    // pictures are not the record's size (see `reshaped`).
+    let mut sequence_read: Option<bool> = None;
+    let mut resized: Option<crate::VideoInfo> = None;
     // As the encoder was opened just above, and not merely where a field
     // repeats: with the sequence type unread the encoder is interlaced, and
     // its pictures have to be told so.
@@ -11027,7 +11077,7 @@ fn reencode_segment(
             fed += 1;
             $f.set_kind(ff::picture::Type::None);
             if !as_frames {
-                mark_interlacing(&mut $f, &src.video);
+                mark_interlacing(&mut $f, resized.as_ref().unwrap_or(&src.video));
             }
             // The VOL in force where the first picture given to the encoder
             // is, where it is not the record's (see [`mpeg4_vol_in_force`]):
@@ -11036,28 +11086,83 @@ fn reencode_segment(
                 let config = vol_fed.iter().rev().find(|(at, _)| *at <= t + tol).and_then(|(_, c)| c.as_ref());
                 if let Some(config) = config {
                     let own = with_mpeg4_config(&params, config);
-                    encoder = open_pictures(&own)?;
+                    encoder = open_pictures(&own, &src.video, ctx.signalling)?;
                     vol_params = Some(own);
                 }
             }
             if !std::mem::replace(&mut reshaped, true) {
                 let decoded = unsafe { (*$f.as_ptr()).format };
-                if matches!(encoder, Pictures::Libav(_))
-                    && decoded >= 0
-                    && decoded != unsafe { (*params.as_ptr()).format }
-                {
+                let new_format = decoded >= 0 && decoded != unsafe { (*params.as_ptr()).format };
+                // **And their own size.** A broadcast whose main service
+                // goes from 1440x1080 to 720x480 at a multi-channel switch,
+                // or two recordings of different sizes joined end to end,
+                // has the first part's size in its record: a range ending in
+                // the other part was written at that size -- an MPEG-2 SD
+                // picture's top-left corner of an HD one, an HD encoder fed
+                // SD pictures (read past their planes), x264 stopping at
+                // "Generic error in an external library". Opened again at the
+                // pictures' size and aspect, before anything has gone in.
+                let (w, h) = ($f.width(), $f.height());
+                let new_size = w > 0 && h > 0 && (w, h) != (src.video.width, src.video.height);
+                if matches!(encoder, Pictures::Libav(_)) && (new_format || new_size) {
                     // From the VOL in force where it was opened for one
                     // just above, which a reopen from the record undid.
                     let mut own = vol_params.clone().unwrap_or_else(|| params.clone());
+                    let mut sized = src.video.clone();
                     unsafe {
                         let p = own.as_mut_ptr();
-                        (*p).format = decoded;
-                        // The record's profile names the record's shape (High
-                        // 4:4:4 for a 4:4:4 part); the encoder picks the one
-                        // these pictures need.
-                        (*p).profile = -99; // AV_PROFILE_UNKNOWN
+                        if new_format {
+                            (*p).format = decoded;
+                            // The record's profile names the record's shape
+                            // (High 4:4:4 for a 4:4:4 part); the encoder picks
+                            // the one these pictures need.
+                            (*p).profile = -99; // AV_PROFILE_UNKNOWN
+                        }
+                        if new_size {
+                            (*p).width = w as i32;
+                            (*p).height = h as i32;
+                            // As the decoder reads the part these pictures
+                            // are in, which is what its sequence headers say:
+                            // stated otherwise -- the record's aspect, its
+                            // interlacing -- libavcodec starts again at the
+                            // copy's first header and drops the picture it
+                            // was holding, one at each seam of the range.
+                            let d = decoder.as_ptr();
+                            let sar = (*d).sample_aspect_ratio;
+                            let sar = if sar.num > 0 && sar.den > 0 { sar } else { (*$f.as_ptr()).sample_aspect_ratio };
+                            if sar.num > 0 && sar.den > 0 {
+                                (*p).sample_aspect_ratio = sar;
+                            }
+                            if (*d).profile >= 0 && (*d).level >= 0 {
+                                (*p).profile = (*d).profile;
+                                (*p).level = (*d).level;
+                            }
+                            sized.width = w;
+                            sized.height = h;
+                            match sequence_read {
+                                Some(false) => sized.field_order = 1, // AV_FIELD_PROGRESSIVE
+                                Some(true) if !sized.interlaced() => sized.field_order = 2, // AV_FIELD_TT
+                                _ => {}
+                            }
+                        }
                     }
-                    encoder = open_pictures(&own)?;
+                    if new_size {
+                        if !as_frames && !sized.interlaced() {
+                            unsafe { (*$f.as_mut_ptr()).flags &= !ff::ffi::AV_FRAME_FLAG_INTERLACED };
+                        }
+                        if !as_frames {
+                            mark_interlacing(&mut $f, &sized);
+                        }
+                        resized = Some(sized.clone());
+                    }
+                    // Nor the record's aspect to restate, nor its MPEG-2 rate
+                    // and buffer: those are the other part's.
+                    let mut told = ctx.signalling.clone();
+                    if new_size {
+                        told.restate_sar = None;
+                        told.mpeg2_rate = None;
+                    }
+                    encoder = open_pictures(&own, &sized, &told)?;
                 }
             }
             match &mut encoder {
@@ -11181,6 +11286,13 @@ fn reencode_segment(
         }
         if index == ist_index && packet.position() >= 0 {
             read_at = Some(packet.position() as u64);
+        }
+        // The MPEG-2 sequence in force, for pictures of another size than
+        // the record's: see `reshaped`.
+        if index == ist_index && src.video.codec == "mpeg2video" {
+            if let Some(interlaced) = packet.data().and_then(crate::bitstream::mpeg2_interlaced_sequence) {
+                sequence_read = Some(interlaced);
+            }
         }
         if index != ist_index {
             if let Some(k) = ctx.audio.iter().position(|a| a.in_index == index) {
@@ -11587,7 +11699,7 @@ fn reencode_segment(
             }
         }
     }
-    let _ = (past_end, shown_any); // only the loops above act on them
+    let _ = (past_end, shown_any, &resized); // only the loops above act on them
     let _ = fed; // the count only matters while pictures are still going in
     if let Pictures::Libav(enc) = &mut encoder {
         enc.send_eof()?;
@@ -14039,6 +14151,11 @@ fn ranges_with_transitions(
     let own_instants = reels
         .get(master)
         .is_some_and(|r| conformed::own_instants(&r.src.video));
+    // A constant-rate master of stills, whose crossings stop where they do
+    // rather than at a frame of seconds past it: see `stills_master` in
+    // `cut_conform::pictures_afresh`.
+    let stills_master = !own_instants
+        && reels.get(master).is_some_and(|r| comes_as_stills(&r.src.video));
     // How much of the clip after each overlapping crossing the crossing
     // really showed: the clip before's last pictures from where its body
     // ended, which is on a picture and so up to a frame more than was asked
@@ -14145,6 +14262,11 @@ fn ranges_with_transitions(
                         // Written afresh on the output's frames, on the one
                         // after the crossing's last: the clip resumes on the
                         // instant it would have reached with no crossing.
+                        // On a master of stills, after the stretch the crossing
+                        // really took, which its last frame stops at.
+                        Some((given, shown)) if shown > 0 && stills_master => {
+                            plan.t_in + (shown as f64 * step).min(given)
+                        }
                         Some((_, shown)) if shown > 0 => plan.t_in + shown as f64 * step,
                         Some((given, _)) => plan.t_in + given,
                         None => plan.t_in + take_head,
@@ -14229,7 +14351,26 @@ fn ranges_with_transitions(
                     // kept between two fades -- its fade-in ends inside it).
                     // Left where it was asked to end, the head is that
                     // picture, as it was before bounds were put on pictures.
-                    if moved > t_in + slack { moved } else { t_in + take_head }
+                    //
+                    // On a master of stills, a whole number of its fields
+                    // and one at the least: a head shorter than that was laid
+                    // as one field all the same, and the body after it opened
+                    // on the picture's start again, every slide of the reel
+                    // half a picture behind its sound (a slide show of 5 s a
+                    // picture faded into itself: 2.5 s). See `stills_master`
+                    // in `cut_conform::pictures_afresh`.
+                    let fields = |take: f64| {
+                        let unit = Grid::of(reel.src).unit();
+                        let at = t_in + (take / unit).round().max(1.0) * unit;
+                        if unit > 0.0 && at < plan.t_out - slack { at } else { t_in + take }
+                    };
+                    if moved > t_in + slack {
+                        moved
+                    } else if stills_master {
+                        fields(take_head)
+                    } else {
+                        t_in + take_head
+                    }
                 } else {
                     t_in
                 };

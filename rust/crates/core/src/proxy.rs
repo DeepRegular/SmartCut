@@ -284,7 +284,8 @@ pub struct Built {
 /// width and the quality are in the key too: changing either changes what
 /// the file is, and the old one must not be picked up in its place.
 pub fn cache_path(dir: &Path, src_path: &str, opts: &ProxyOptions) -> Result<PathBuf> {
-    cache_path_with(dir, src_path, opts, None)
+    let salt = crate::input::Input::parse(src_path)?.cache_salt();
+    cache_path_with(dir, src_path, opts, None, salt)
 }
 
 /// **A proxy of H.264 in a program stream is keyed apart from the others**,
@@ -300,12 +301,23 @@ const PS_H264_VERSION: u32 = 1;
 /// [`cache_path`] for the opened recording `src`, as the GUI asks it.
 pub fn cache_path_of(dir: &Path, src: &Source, opts: &ProxyOptions) -> Result<PathBuf> {
     let shape = crate::preview::Untimed::reads_back(src).then_some(PS_H264_VERSION);
-    cache_path_with(dir, &src.path, opts, shape)
+    // The clock the proxy is built on is the one `src` was opened on
+    // ([`build`] reads `src.input`), so that is what is keyed: parsed again
+    // here, a join found only by the walk or taken from an index could be
+    // gone from the process's memory of it, and the proxy built through the
+    // join was keyed as one made without.
+    cache_path_with(dir, &src.path, opts, shape, src.input.cache_salt())
 }
 
 /// [`cache_path`], with `shape` in the key where the recording's shape has
 /// its own version.
-fn cache_path_with(dir: &Path, src_path: &str, opts: &ProxyOptions, shape: Option<u32>) -> Result<PathBuf> {
+fn cache_path_with(
+    dir: &Path,
+    src_path: &str,
+    opts: &ProxyOptions,
+    shape: Option<u32>,
+    salt: Option<String>,
+) -> Result<PathBuf> {
     // What is asked about is the file the bytes are in, which for a clip
     // inside a disc image is the image: a path into an image is not a path
     // the operating system knows. What is *keyed* on is still the name the
@@ -340,7 +352,7 @@ fn cache_path_with(dir: &Path, src_path: &str, opts: &ProxyOptions, shape: Optio
     }
     // Recordings joined end to end, read on one clock since 0.9.2: what an
     // older version made of them holds one recording on top of the other.
-    if let Some(salt) = input.cache_salt() {
+    if let Some(salt) = salt {
         eat(salt.as_bytes());
     }
 

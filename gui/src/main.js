@@ -63,6 +63,163 @@ let selGone = false;
 /// on the outline's and has to be moved onto its pictures. See
 /// `pointsArrived`.
 let selArrived = null;
+
+/// The cuts and marks the row arrived with, for `rejoinedOnto`: they were
+/// saved on the clock the file is read on once walked, where what was cut or
+/// marked during the walk was put down on the clock the outline read.
+let rawKept = null;
+/// Whether the walk of this visit found the recording to be recordings joined
+/// end to end where its outline had read one (`rejoinedOnto`). A mark file
+/// read before then was clamped to the outline's length, which is the
+/// broadcast's and shorter than the joined clock its numbers count on; see
+/// `recountEarly`.
+let rejoined = false;
+
+/// Put down by `fn` what is on the clock the walk reads, while the outline
+/// is up: a mark file's numbers (counted on the walked recording, as
+/// `markNumbers` writes them -- and as anything that counts a joined file's
+/// pictures in file order does), a `.cm.json`'s seconds, a detection's answer
+/// (the backend reads the walked recording). Kept with what the row arrived
+/// with (`rawKept`), out of the move `rejoinedOnto` makes when the walk
+/// lands: moved, every one past a dropped overlap stood that far on.
+function onWalkClock(fn) {
+  const kept = rawKept;
+  if (kept === null || walked()) return fn();
+  const cutsWere = normalise(cuts);
+  const keysWere = keyframes.slice();
+  const out = fn();
+  kept.cuts = normalise(kept.cuts.concat(cutsBeyond(normalise(cuts), cutsWere)));
+  kept.keys = kept.keys.concat(keyframes.filter((t) => !keysWere.some((h) => Math.abs(h - t) < 1e-9)));
+  return out;
+}
+
+/// Whether what this window would hand the list now can still be on a clock
+/// the walk has yet to settle. A transport stream's walk can find it to be
+/// recordings joined end to end that its outline read as one (`cat` of two
+/// reservations of one channel, each overlapping the next), and what a hand
+/// put down before that landed is moved onto the joined clock only when it
+/// lands in here (`rejoinedOnto`). Handed over before then -- OK, another row,
+/// the window's cross -- every cut past the join took the pictures as far
+/// before it as the overlap was long, and kept the ones the user had cut.
+///
+/// Only with something done by hand during the arrival (`editedWhileArriving`:
+/// a cut, a mark, a cover): an untouched row has nothing on the outline's
+/// clock, and what files and detections put down is on the walk's
+/// (`onWalkClock`). Not a disc's clip (`…/STREAM/…`), whose walk is the
+/// disc's map and is read in a moment, and never another kind of file.
+function owesWalk() {
+  return (
+    !!src &&
+    editId !== null &&
+    opening === editId &&
+    shownId === editId &&
+    !walked() &&
+    walkFailed === null &&
+    editedWhileArriving &&
+    walkWaived !== editId &&
+    /\.(ts|m2ts|mts)$/i.test(src.path) &&
+    !/[\\/]STREAM[\\/][^\\/]*$/i.test(src.path)
+  );
+}
+
+/// The wait `owesWalk` asks for, while it lasts: shared by everything that
+/// waits (OK, a row double-clicked in the list, the window's cross), so that
+/// one ✕ on the band stops all of them. See `waitForWalk`.
+let walkWait = null;
+/// The row whose edits were handed over without waiting for the walk
+/// (「このまま渡す」 on the band): from then on this visit owes nothing, and
+/// what it hands the list is on the outline's clock, as 0.9.2 handed it. A
+/// walk that hangs -- a share that stopped answering without failing --
+/// otherwise held the edits for ever (OK, the cross and another row waited,
+/// and 保存 / 出力開始 were refused). Cleared at every new visit.
+let walkWaived = null;
+/// What the backend was last told about the window's cross (`tellHold`).
+let heldClose = false;
+/// Whether the last report to the list said the walk was owed.
+let walkOwedSaid = false;
+let holdTimer = null;
+
+/// Tell the backend whether the window's cross is to wait for the walk
+/// (`hold_editor_close`): the window goes at once otherwise, and with it the
+/// walk, and the list keeps what the outline's clock made of the cuts. Kept
+/// up to date while it is held, so that a walk that lands, fails or is
+/// overtaken lets go of the cross with nobody pressing anything.
+function tellHold() {
+  // And the list, which holds the row back while the last report said the
+  // walk was owed (`walkOwed` in `captureEdit`): told once it no longer is,
+  // which nothing else need report -- a walk that failed, or landed with
+  // nothing to move.
+  if (walkOwedSaid && !owesWalk() && !leaving) {
+    walkOwedSaid = false;
+    sync();
+  }
+  const want = owesWalk() || walkWait !== null;
+  if (want !== heldClose && invoke) {
+    heldClose = want;
+    invoke("hold_editor_close", { hold: want }).catch((e) => jlog(`hold_editor_close: ${e}`));
+  }
+  clearTimeout(holdTimer);
+  holdTimer = heldClose ? setTimeout(tellHold, 250) : null;
+}
+
+/// Wait for the walk `owesWalk` is about, with the band saying so and a
+/// button (and Escape) to stop waiting. True once it has landed (or the open
+/// is over); false where the wait was stopped, the walk failed or the visit
+/// was thrown away (キャンセル) -- the window then stays where it is, with
+/// every edit in it.
+function waitForWalk() {
+  if (walkWait) return walkWait.done;
+  let stop = () => {};
+  let give = () => {};
+  const done = new Promise((resolve) => {
+    let over = false;
+    const end = (go, why) => {
+      if (over) return;
+      over = true;
+      clearInterval(timer);
+      walkWait = null;
+      switchAsked = null;
+      el("walk-wait").hidden = true;
+      el("editor-ok").disabled = false;
+      if (why) el("status").textContent = tr(why);
+      tellHold();
+      resolve(go);
+    };
+    stop = () => end(false, "editor.walkWait.stopped");
+    give = () => {
+      walkWaived = editId;
+      jlog("the edit is handed over without waiting for the walk");
+      end(true);
+    };
+    const timer = setInterval(() => {
+      if (leaving) end(false);
+      else if (walkFailed !== null) end(false, "editor.walkWait.failed");
+      else if (!owesWalk()) end(true);
+    }, 50);
+  });
+  walkWait = { done, stop: () => stop(), give: () => give() };
+  el("walk-wait").hidden = false;
+  el("editor-ok").disabled = true;
+  jlog("waiting for the walk before the edit is handed over");
+  tellHold();
+  return done;
+}
+el("walk-wait-stop").addEventListener("click", () => {
+  if (walkWait) walkWait.stop();
+});
+el("walk-wait-give").addEventListener("click", () => {
+  if (walkWait) walkWait.give();
+});
+/// Counts `editor-open`s, so that a row asked for while the walk is waited
+/// for gives way to one asked for after it. See the `editor-open` handler.
+let opensAsked = 0;
+/// The row the list asked for while the window waits on the walk of the row
+/// it is on (the `editor-open` handler): the list is on that row by then, so
+/// キャンセル in the wait first sends it back to this one (`cancelEdit`).
+let switchAsked = null;
+// A page put up again in a window that is already up starts unheld: the
+// flag the page before it set would leave the cross doing nothing.
+if (invoke) invoke("hold_editor_close", { hold: false }).catch(() => {});
 /// The selection as the open put it back, and the head it was measured on
 /// where that was not a walked timeline (`selOutline` in the edit): a visit
 /// left before its walk landed set IN and OUT on its outline, and taken on
@@ -611,7 +768,7 @@ function putDetected(fn) {
     const step = snapshot();
     const sig = editSignature();
     settle(() => {
-      fn();
+      onWalkClock(fn);
       if (editSignature() === sig) return;
       past.push(step);
       if (past.length > HISTORY_DEPTH) past.shift();
@@ -668,6 +825,7 @@ function remember(state = snapshot(), hand = null) {
     const before = editSignature();
     queueMicrotask(() => {
       if (editSignature() !== before) editedWhileArriving = true;
+      tellHold();
     });
   }
   past.push(state);
@@ -2104,14 +2262,17 @@ async function showFrame(t, keepStep = false) {
     // repeat the frame holding an instant can begin up to three quarters of a
     // frame before it (`onFrame`), which is not a frame further back.
     const behind = frame() * (src.pulldown ? 0.8 : 0.5);
-    if (exact && tailSrc === null && playhead - shot.time > behind &&
+    if (exact && tailSrc === null && !stillsOnGrid() && playhead - shot.time > behind &&
         src.duration - playhead < 3 * frame()) {
       tailSrc = shot.time;
       // The frame reel cached before this has cells past the last picture
       // (`frameCellLive`), and it is reused while the playhead stays in it.
       stripCache = null;
     }
-    if (exact && srcToOut(shot.time) !== null) playhead = shot.time;
+    // Not back onto a still that began a frame or more before the instant
+    // (`stillsOnGrid`): the frame asked for is that still, held.
+    const stillHeld = stillsOnGrid() && playhead - shot.time >= frame() * 0.99;
+    if (exact && !stillHeld && srcToOut(shot.time) !== null) playhead = shot.time;
     updateReadouts();
     draw();
     el("preview").src = shot.url;
@@ -4646,6 +4807,20 @@ async function stepPicture(dir) {
 /// done; see `learnTail`.
 let tailSrc = null;
 
+/// A recording of stills on a constant rate: no two pictures closer than half
+/// a second (the cutter's `comes_as_stills`) and a declared rate the frames
+/// of the timeline keep to. There a frame with no picture of its own is the
+/// still before it, held -- and the cutter, since 0.9.2, opens and ends a
+/// range there on that still and its sound. The playhead was put back onto
+/// the still's first frame, and the last picture was taken for the end of
+/// what can be stood on: a recording of one picture and 30 s of sound had
+/// its whole timeline held at 0 -- J, the arrows, the timeline and IN/OUT all
+/// came back to the head, and only the whole file could be cut. A frame's
+/// slack below a whole frame: a .ts whose declared rate is twice its
+/// pictures' answered a step half way into a picture with that picture, and
+/// the arrows stuck on it.
+const stillsOnGrid = () => !!src && !src.variable && src.least_gap > 0.5 && walked();
+
 /// How far a step may go on the edited timeline: its end, or the last
 /// picture if that comes first.
 function lastOut() {
@@ -4667,7 +4842,7 @@ const lastStop = () =>
 /// that one is inferred from a step that came back short, and a picture held
 /// longer than a frame near the end answers a step the same way.
 async function learnTail(path) {
-  if (!src || src.path !== path) return;
+  if (!src || src.path !== path || stillsOnGrid()) return;
   try {
     const shot = await invoke("preview", { time: src.duration, width: 320 });
     if (src && src.path === path && tailSrc !== shot.time) {
@@ -6095,7 +6270,7 @@ async function readKeyframeFile(path) {
       return c ? c.b : t;
     });
   if (!times.length) return 0;
-  addKeyframes(times);
+  onWalkClock(() => addKeyframes(times));
   el("status").textContent = tr("keyframes.read", {
     n: liveKeyframes().length,
     file: leaf(path),
@@ -6255,7 +6430,7 @@ async function readCmFile(path) {
       score: num(b.score) ? b.score : 0,
     }));
   if (!good.length) return 0;
-  applyCmBlocks(good);
+  onWalkClock(() => applyCmBlocks(good));
   // The sentence again in the language that is up, where the file says how
   // the recording was read; the one it was saved with otherwise.
   cmFinding =
@@ -7006,7 +7181,7 @@ async function readTrimFile(path) {
   // where `partCuts` is empty, came back up to half a frame off them too.
   const own = partCuts.concat(unplayedCuts);
   const read = own.length ? onBounds(out, own) : out;
-  if (out.length) applyCuts(partCuts.length ? normalise(read.concat(partCuts)) : read);
+  if (out.length) onWalkClock(() => applyCuts(partCuts.length ? normalise(read.concat(partCuts)) : read));
   el("status").textContent = tr("trim.read", { n: out.length, file: leaf(path) });
   return true;
 }
@@ -7064,8 +7239,13 @@ async function loadMarkFiles() {
 /// the whole of what arrived, and are put back to what was there before them
 /// and read again on the head the rest of the window counts from. A disc's
 /// map is read in a moment, so the walk is over long before a hand gets in.
+///
+/// And where the walk found the recording to be recordings joined end to end
+/// that the outline read as one (`rejoined`): the file counts on the joined
+/// clock, and read on the outline's -- the broadcast's, as long as it lasts
+/// -- the marks and cuts past its end were dropped.
 async function recountEarly(before) {
-  if (!src || Math.abs(headTime() - before.head) < 1e-6) return;
+  if (!src || (Math.abs(headTime() - before.head) < 1e-6 && !rejoined)) return;
   if (touched()) {
     jlog(`marks read on head ${before.head}, walk says ${headTime()}: edited since, left`);
     return;
@@ -7586,6 +7766,8 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     selB = !first ? Math.min(saved.selB, outDur) : outDur;
     selGone = first || !!saved.selGone || (selA <= 0 && selB >= outDur - 1e-9);
     selArrived = { selA, selB, selGone };
+    rawKept = { cuts: normalise(cuts), keys: keyframes.slice(), at: null, poster };
+    rejoined = false;
     const measured = !first && Number.isFinite(saved.selOutline) ? saved.selOutline : null;
     selFrom = { selA, selB, selGone, outline: measured };
     // Set on an outline: moved onto its pictures when the walk lands, as a
@@ -7689,6 +7871,14 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     paintDetectFlat();
     await showFrame(!first ? saved.playhead : 0);
     if (overtaken()) return;
+    // Where the row put the playhead, which is on the walk's clock as its
+    // cuts are: not moved when the walk lands unless a hand moved it -- and
+    // then the one saved rather than its image, which the outline's end (a
+    // dropped copy sooner) can have clamped.
+    if (rawKept) {
+      rawKept.at = playhead;
+      rawKept.was = !first && Number.isFinite(saved.playhead) ? saved.playhead : playhead;
+    }
     schedulePlan();
     // And now the walk, which has been running behind all of the above.
     // Everything on screen is right without it; what it adds is exactness --
@@ -7805,6 +7995,30 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
   }
 }
 
+/// Where the walk found the recording to be recordings of one channel joined
+/// end to end, each overlapping the next, that the outline `old` read on the
+/// clock the file states: a time on that clock, on the walk's (`full`). The
+/// stated clock is the broadcast's own and holds each overlap once; the
+/// walk's lays the recordings one after another and leaves the copy before
+/// each join out (`cat_moves` in the backend), so a time at or past a hole's
+/// start is a time that far on. `null` for every other walk.
+function rejoinedOnto(old, full) {
+  if (!old || !full || old.joined !== false || full.joined !== true) return null;
+  const moves = (Array.isArray(full.cat_moves) ? full.cat_moves : [])
+    .filter((r) => Array.isArray(r) && Number.isFinite(r[0]) && Number.isFinite(r[1]) && r[1] > r[0])
+    .sort((x, y) => x[0] - y[0]);
+  if (!moves.length) return null;
+  const end = old.duration;
+  return (t) => {
+    if (!Number.isFinite(t)) return t;
+    // The end of the outline is the end of the recording.
+    if (end > 0 && t >= end - 1e-6) return Math.max(t, full.duration);
+    let at = t;
+    for (const [a, b] of moves) if (at >= a - 1e-9) at += b - a;
+    return at;
+  };
+}
+
 /// Take the walk's answer when it lands, and redraw what only it can settle.
 ///
 /// The cuts are not touched. They are times, and they were times before this;
@@ -7853,7 +8067,23 @@ async function pointsArrived(exact, picked) {
     selA === held.sel.selA &&
     selB === held.sel.selB &&
     selGone === held.sel.selGone;
-  const at = held !== null && held.playhead !== null && playhead === held.at ? held.playhead : playhead;
+  // A file the walk found to be recordings of one channel joined end to
+  // end, each overlapping the next, which the outline read on the clock it
+  // states -- the broadcast's own, the overlaps once: the walk reads it on
+  // one clock with each overlap a hole, and what was put down during the
+  // walk goes onto that clock (`rejoinedOnto`). Left on the stated clock, a
+  // cut made during the walk on a picture after a join took the picture as
+  // far before it as the overlap was long, and every mark went with it.
+  const move = rejoinedOnto(src, full);
+  const unmoved = move && rawKept && rawKept.at !== null && playhead === rawKept.at;
+  const at =
+    held !== null && held.playhead !== null && playhead === held.at
+      ? held.playhead
+      : unmoved
+        ? rawKept.was
+        : move
+          ? move(playhead)
+          : playhead;
   // IN and OUT are places on the output, which starts at the first picture
   // (`headTime`): where the walk puts that somewhere other than the outline
   // did -- a recorder's clip whose map starts half a second after its first
@@ -7881,7 +8111,8 @@ async function pointsArrived(exact, picked) {
   // Not one on the start or the end, which is the start or the end the walk
   // finds (`selEnds`), as below for OUT and in `stepsAtEnd`.
   const endsOf = (s) => {
-    const e = selEnds(s);
+    const was = selEnds(s);
+    const e = move ? { a: was.a === null ? null : move(was.a), b: was.b === null ? null : move(was.b) } : was;
     const a = kept(s, "selA") && e.a !== null;
     const b = kept(s, "selB") && e.b !== null;
     return a && b ? null : { e, a: a ? s.selA : null, b: b ? s.selB : null };
@@ -7921,6 +8152,35 @@ async function pointsArrived(exact, picked) {
     return pos < src.duration - 1e-6 ? n + src.duration - pos : n;
   };
   let stepsAtEnd = [];
+  // Before the cuts below are moved: which steps ran to their end is asked
+  // on the timeline they were made on.
+  const endSteps = past.concat(undone).filter((step) => step.selB >= keptLength(step.cuts) - 1e-9);
+  if (move) {
+    // Moved, not edited: a row nobody had worked on stays one.
+    const was = touched();
+    const kept = rawKept ? rawKept.cuts : [];
+    const had = rawKept ? rawKept.keys : [];
+    const ontoCuts = (list) => {
+      const own = cutsBeyond(list, kept);
+      return normalise(cutsBeyond(list, own).concat(own.map((c) => ({ a: move(c.a), b: move(c.b) }))));
+    };
+    const ontoKey = (t) => (t === null || had.some((h) => Math.abs(h - t) < 1e-9) ? t : move(t));
+    const ontoKeys = (list) => list.map(ontoKey).sort((x, y) => x - y);
+    cuts = ontoCuts(cuts);
+    keyframes = ontoKeys(keyframes);
+    activeKey = ontoKey(activeKey);
+    pickedKeys = pickedKeys.map(ontoKey);
+    // And the cover, where one was chosen during the walk: the one the row
+    // came back with is on the walked clock already.
+    if (poster !== null && (!rawKept || poster !== rawKept.poster)) poster = move(poster);
+    for (const step of past.concat(undone)) {
+      step.cuts = ontoCuts(step.cuts);
+      step.keyframes = ontoKeys(step.keyframes);
+      step.activeKey = ontoKey(step.activeKey);
+    }
+    playhead = at;
+    settleUnlessTouched(was);
+  }
   // A cut that ran to the end the container gave runs to the end the walk
   // found. The walk can find the recording longer -- the last packets past
   // what the header said -- and a Trim line read before it had cut the tail
@@ -7935,7 +8195,7 @@ async function pointsArrived(exact, picked) {
   // past the old end was made on a walked timeline, where it is right.
   const atOldEnd = (c) => Math.abs(c.b - src.duration) < 1e-6;
   if (src.duration > 0 && full.duration > src.duration + 1e-6) {
-    stepsAtEnd = past.concat(undone).filter((step) => step.selB >= keptLength(step.cuts) - 1e-9);
+    stepsAtEnd = endSteps;
     for (const c of cuts) if (atOldEnd(c)) c.b = full.duration;
     // And what a part of a divided row cuts away, which a Trim line read
     // below is merged with: left at the old end, it gave the tail back.
@@ -7950,11 +8210,12 @@ async function pointsArrived(exact, picked) {
     // The same cut, not an edit -- for the reason `openPath` gives above.
     settleMark();
   }
+  rejoined = src.joined === false && full.joined === true;
   src = full;
   // Mark files read on another head are read again once this is over
   // (`recountEarly`); written before that, they were counted on the wrong
-  // one. Refused until then, as before a first read.
-  if (recountHead !== null && Math.abs(headTime() - recountHead) >= 1e-6) marksDue = true;
+  // one. Refused until then, as before a first read. And on another clock.
+  if (recountHead !== null && (Math.abs(headTime() - recountHead) >= 1e-6 || rejoined)) marksDue = true;
   for (const step of stepsAtEnd) step.selB = keptLength(step.cuts);
   tailSrc = null;
   // The marks that came up with the row, onto the frames they show now that
@@ -8519,6 +8780,13 @@ window.addEventListener("keydown", (ev) => {
   // made in here are dropped. It asks first where there is anything to drop;
   // see `askCancelEdit`. Nothing is lost that was not made in this window:
   // the list keeps what it had before.
+  // Except while OK, another row or the cross waits for the walk
+  // (`waitForWalk`): Escape stops the wait, and the window stays as it is.
+  if (ev.key === "Escape" && walkWait) {
+    ev.preventDefault();
+    walkWait.stop();
+    return;
+  }
   if (ev.key === "Escape") {
     ev.preventDefault();
     askCancelEdit();
@@ -9002,6 +9270,7 @@ function setPoster(at) {
   // in place, and a P in that wait is on the new row. One pressed before it
   // is replaced, and only makes Escape ask.
   if ((opening !== null || settling) && !showingLeft()) editedWhileArriving = true;
+  tellHold();
   el("status").textContent =
     at === null ? tr("poster.cleared") : tr("poster.set", { t: fmt(srcToOutSeam(at)) });
   sync();
@@ -9855,6 +10124,11 @@ function captureEdit(waited = false) {
     // there: this goes false again when a detection moves the mark on, and
     // what the row remembers is that it was true once.
     touched: touched(),
+    // Whether what this says was cut by hand before the walk of a transport
+    // stream landed (`owesWalk`), on a clock the walk can still move: the
+    // list will not run or write the row until a report says it no longer
+    // is (`walkOwedRow` in app.js). Not part of the edit; see `tellHold`.
+    walkOwed: !left && owesWalk(),
     // Streams the track menu switched off, by source stream index. Part of
     // the edit because it is about this clip and nothing else: the same
     // recording can be in the list twice, one copy with the dub and one
@@ -9874,6 +10148,7 @@ function captureEdit(waited = false) {
   // back together since the window left it (see `editor-state` in app.js).
   // Not kept with the edit.
   if (left) state.shown = true;
+  if (state.walkOwed) walkOwedSaid = true;
   return state;
 }
 
@@ -9898,6 +10173,8 @@ let leaving = false;
 function sync() {
   clearTimeout(syncTimer);
   if (leaving) return;
+  // And the window's cross, which waits for the walk once this is owed one.
+  tellHold();
   syncTimer = setTimeout(() => {
     syncTimer = null;
     if (leaving) return;
@@ -9946,6 +10223,11 @@ el("editor-ok").addEventListener("click", async () => {
   } finally {
     okWaiting = null;
   }
+  // And a transport stream cut by hand before its walk has landed: handed
+  // over now, the cuts were on the outline's clock and the output took other
+  // pictures where the walk finds recordings joined end to end (`owesWalk`).
+  // Waited for, for as long as the walk takes; stopped, the window stays.
+  if (editId === about && owesWalk() && !(await waitForWalk())) return;
   // Nor where キャンセル was taken in that wait: the visit has been thrown
   // away, and the state said below would have put its cut back on the row.
   // Nor before the question that キャンセル put up in that wait is answered:
@@ -10016,6 +10298,13 @@ function cancelEdit(shown = showingLeft() ? shownId : null) {
   // -- a `sync` asked for in the moment before the window goes -- would hand
   // it the edit that was just dropped.
   leaving = true;
+  // In the wait a row double-clicked in the list makes (`switchAsked`), the
+  // list is on that row already: told first that the window is back on this
+  // one, as for an open that failed, or the cancel named a row the list was
+  // not editing and nothing was put back -- the cut dropped here was written.
+  if (emit && walkWait && switchAsked !== null && editId !== null && editId !== switchAsked) {
+    emit("editor-back", { id: editId, failed: switchAsked });
+  }
   if (emit) emit("editor-cancel", { id: editId, shown });
   setTimeout(() => invoke("close_editor"), 80);
 }
@@ -10073,9 +10362,22 @@ if (listen) {
   hear("editor-fold", () => {
     if (!playing) scheduleMeterAt();
   });
+  // The window's cross, held by the backend while `tellHold` says so: the
+  // window goes once the walk has landed and what it moved is handed over,
+  // and stays where the wait is stopped. See `owesWalk`.
+  hear("editor-close-asked", async () => {
+    if (owesWalk() && !(await waitForWalk())) return;
+    if (leaving || okClosing !== null) return;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    const state = captureEdit();
+    if (state && emit) emit("editor-state", state);
+    invoke("close_editor");
+  });
   hear("editor-open", async (ev) => {
     const { id, path, name, side, saved, chapters, dropPids, plays } = ev.payload;
     let { cm } = ev.payload;
+    const asked = ++opensAsked;
     // A row sent while the window waits to close after OK: somebody wants
     // to edit, so it stays. On the row OK was pressed on, what OK handed over
     // is what this visit arrives with now (the list has it as the point
@@ -10112,6 +10414,34 @@ if (listen) {
     // Reloaded when the *row* changes, not merely the recording: two rows can
     // be the same file cut two different ways, and coming from one to the
     // other has to bring the other one's cuts with it.
+    // The row being left, where it is a transport stream cut by hand before
+    // its walk landed (`owesWalk`): this open stops that walk, and its cuts
+    // went to the list on the outline's clock -- past a join of recordings
+    // the walk would have found, other pictures. Left once the walk lands.
+    // Stopped waiting, the window stays on it, and the list is told so
+    // (`editor-back`, as for an open that failed). A row asked for after
+    // this one, in that wait, is the one wanted (`opensAsked`).
+    let walkedOut = false;
+    if (arriving && owesWalk()) {
+      switchAsked = id;
+      const go = await waitForWalk();
+      if (asked !== opensAsked) return;
+      switchAsked = null;
+      if (!go) {
+        // Not after キャンセル, which has said so itself (`cancelEdit`).
+        if (emit && !leaving && editId !== null && editId !== id) emit("editor-back", { id: editId, failed: id });
+        return;
+      }
+      // OK pressed in that wait has handed the row over and set the window
+      // to close: a row somebody asked for keeps it, as above.
+      if (okClosing !== null) {
+        if (!ev.payload.pressed) return;
+        clearTimeout(okTimer);
+        okTimer = null;
+        okClosing = null;
+      }
+      walkedOut = true;
+    }
     if (arriving) {
       // The row being left is owed what it was last told it would get: a
       // change made in the last moment before the switch is sent now, under
@@ -10127,7 +10457,11 @@ if (listen) {
       // timeline (`remember`), so an untouched arrival still sends nothing.
       const reading = swapping && editedWhileArriving && shownId !== null && shownId === editId;
       const waited = (okWaiting !== null && okWaiting === editId) || reading;
-      if (syncTimer || waited) {
+      // And a row whose last report said its walk was owed (`walkOwed`)
+      // where nothing has said otherwise yet -- the walk landed in the
+      // moment before this open, ahead of the `tellHold` that would have
+      // said so: the list holds a row back while that stands.
+      if (syncTimer || waited || walkedOut || walkOwedSaid) {
         clearTimeout(syncTimer);
         syncTimer = null;
         const state = captureEdit(waited);
@@ -10135,6 +10469,7 @@ if (listen) {
         // after `editor-cancel`, the report put the dropped cut back.
         if (state && emit && !leaving) emit("editor-state", state);
       }
+      walkOwedSaid = false;
       opening = id;
       lateOpen = null;
       lateFlat = [];
@@ -10145,6 +10480,7 @@ if (listen) {
       failedId = null;
       stalledId = null;
       editedWhileArriving = false;
+      walkWaived = null;
       try {
         await openPath(path, saved, side, name, chapters, dropPids, ev.payload.detected, plays);
       } catch (e) {

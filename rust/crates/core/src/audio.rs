@@ -2711,9 +2711,10 @@ fn frame_shape(
 ///
 /// `one_shape` is whether the file describes its track once (an MP4, a
 /// Matroska file), so that frames of another channel count past what is
-/// patched here are written again by the copy ([`Mender`]); only the notes
-/// read it. `own_kept` is set where a frame of the track's own shape is
-/// found inside a range, which is what the [`Mender`] asks before it writes
+/// patched here are written again by the copy ([`Mender`]); where it is not,
+/// an edge in another channel count is left as the recording has it.
+/// `own_kept` is set where a frame of the track's own shape is found inside a
+/// range, which is what the [`Mender`] asks before it writes
 /// anything again -- where the count of every kept frame's header
 /// ([`kept_shapes`]) found none to go by.
 #[allow(clippy::too_many_arguments)]
@@ -2983,6 +2984,26 @@ pub fn boundary_patches(
             let Some(emit) = run_range(&frames, edge, is_head, reach) else {
                 continue;
             };
+            // **Not written in the track's shape over frames of another**,
+            // into a file that keeps every frame's own shape (a .ts, an
+            // .aac: nothing mends there). A range ending -- or opening more
+            // than [`FOREIGN_CAP`] -- inside the 5.1 stretch of a recording
+            // whose track is stereo had its edge frames folded to stereo,
+            // two frames each side among the 5.1 ones the copy keeps: the
+            // track went 5.1, stereo, 5.1 inside 43 ms, which a receiver
+            // decoding the bitstream hears as a relock. They are the
+            // recording's own instead, as the note above says the run is;
+            // the edge lands on whole frames there. A damaged frame read as
+            // some other count is not one of them (it is written again as
+            // silence, as before), nor is a run put into the track's shape
+            // on purpose (`reach > fade_reach`). Where a mender writes the
+            // file's one shape, it decides (see [`Mender::fits_patch`]).
+            if !one_shape
+                && reach <= fade_reach
+                && frames[emit.0..=emit.1].iter().any(|f| !f.unread && f.shape.0 != audio.channels)
+            {
+                continue;
+            }
             // Where the fade should land. A range that runs to the end of a
             // recording has a tail the sound does not reach: a broadcast's
             // audio stops a little before its pictures do, and the range was

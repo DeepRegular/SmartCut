@@ -495,6 +495,23 @@
                      value="100" data-i18n-aria="t.volume.aria" />
             </div>
             <span class="spacer"></span>
+            <!-- Up while OK, another row or the window's cross waits for the
+                 walk of a transport stream cut by hand before it landed
+                 (`waitForWalk` in main.js). -->
+            <span id="walk-wait" hidden>
+              <!-- Two lines: the wait, and what 「このまま渡す」 costs. -->
+              <span class="ww-text">
+                <span data-i18n="editor.walkWait">録画を最後まで読み込むのを待っています…</span>
+                <span class="ww-warn" data-i18n="editor.walkWait.warn">つないだ録画では、このまま渡すとカットがずれることがあります</span>
+              </span>
+              <!-- Ends the wait and hands the edits over as they are, on the
+                   outline's clock (`walkWaived` in main.js). -->
+              <button id="walk-wait-give" type="button" class="secondary"
+                      data-i18n="editor.walkWait.give"
+                      data-i18n-title="editor.walkWait.giveTitle">このまま渡す</button>
+              <button id="walk-wait-stop" type="button" class="secondary"
+                      data-i18n="editor.walkWait.stop">待つのをやめる</button>
+            </span>
             <button id="editor-ok" class="primary wide" data-i18n="editor.ok">OK</button>
             <button id="editor-cancel" class="secondary" data-i18n="editor.cancel">キャンセル</button>
           </div>

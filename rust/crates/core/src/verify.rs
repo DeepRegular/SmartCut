@@ -2115,10 +2115,11 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         };
         // A last picture held past the range is kept to the range's end.
         let mut end = last_end.min(b.max(last_at + least));
-        // **On a constant-rate recording of stills, where the cut puts the
-        // range**: from where the picture on screen goes in, on whole fields
-        // before the next, to where its last picture stops, a whole number of
-        // fields on -- where its sound is laid ([`crate::cut::sound_span`]).
+        // **On a recording of stills, where the cut puts the range**: from
+        // where the picture on screen goes in, on whole fields of a constant
+        // rate before the next, to where its last picture stops, a whole
+        // number of fields on (a variable one: where the range opens and
+        // ends) -- where its sound is laid ([`crate::cut::sound_span`]).
         // Counted from the first picture of the range to the end of the one
         // after its last, eight ranges of a 1 fps recording, each opening
         // and closing inside a picture, were "40.354s of pictures, 48.000s in
@@ -2174,12 +2175,20 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         }
         // Where the sound begins and ends against the pictures, for
         // [`Sound::step`]: the first range's head, the last range's tail.
+        //
+        // **Not ahead of the picture on screen on a recording of stills**,
+        // where the range opens on it: the cut lays the sound from there
+        // ([`crate::cut::sound_span`]), and a frame of one is a second or
+        // more. Allowed a frame ahead, a 1 fps slide show's correct `.mp4`
+        // remuxed with its sound 0.3 s early passed.
+        let on_screen = first <= a + crate::cut::on_a_picture_slack(&src.video);
+        let early = if crate::cut::comes_as_stills(&src.video) && on_screen { first } else { a - fd };
         if held.ranges == 0 {
             for (k, spans) in sound.iter().enumerate() {
                 let from = |t: f64| {
                     spans.iter().filter(|s| s.1 > t && s.0 < end).map(|s| s.0.max(t)).reduce(f64::min)
                 };
-                held.head[k] = from(first).map(|hi| (from(a - fd).unwrap_or(hi).min(first) - first, hi - first));
+                held.head[k] = from(first).map(|hi| (from(early).unwrap_or(hi).min(first) - first, hi - first));
                 if a < entered {
                     held.lead[k] += from(a).map_or(0.0, |s| (first - s).max(0.0));
                 }
@@ -2196,20 +2205,32 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
     Some(held)
 }
 
-/// Where the cut lays a range `a`..`b` of a constant-rate recording of
-/// stills, as its sound ([`crate::cut::sound_span`]); `None` for any other
-/// recording, and for a range to the end of the file. See [`held_in`].
+/// Where the cut lays a range `a`..`b` of a recording of stills, as its
+/// sound ([`crate::cut::sound_span`]); `None` for any other recording, and
+/// for a range to the end of the file. See [`held_in`].
+///
+/// **Of a variable one as well**, whose range the cut keeps from where it
+/// opens to where it ends: a slide show `ffmpeg` wrote into `.mp4` at a
+/// picture every 10 s (its average 0.109 a second, so read as variable),
+/// cut `--sound-only --keep 5-55 --keep 65-115`, wrote its 100 s of sound
+/// and was called "100.011s against 99.203s OFF" -- the first range counted
+/// on to where a picture of the average's length from 50 s would stop, the
+/// second only to the stated end of the file's last picture.
 fn cut_span(src: &Source, a: f64, b: f64) -> Option<(f64, f64)> {
     let video = &src.video;
     let before_the_end = b.partial_cmp(&src.duration) == Some(std::cmp::Ordering::Less);
-    if !crate::cut::comes_as_stills(video) || video.variable_rate || !before_the_end {
+    if !crate::cut::comes_as_stills(video) || !before_the_end {
         return None;
     }
-    let plan = crate::plan::plan_on(src, &[(a, b)], &crate::plan::PlanOptions::default()).pop()?;
-    if plan.segments.is_empty() {
-        return None;
-    }
-    Some(crate::cut::sound_span(src, &plan, false))
+    // One plan per stretch where the range runs across a seam (recordings
+    // of stills joined end to end): its start is the first stretch's and
+    // its end the last's, as [`crate::sound`] reads them. The last alone put
+    // the start at the seam, and the range was counted from the first
+    // picture as if it were not a recording of stills at all.
+    let mut plans = crate::plan::plan_on(src, &[(a, b)], &crate::plan::PlanOptions::default());
+    plans.retain(|p| !p.segments.is_empty());
+    let (head, tail) = (plans.first()?, plans.last()?);
+    Some((crate::cut::sound_span(src, head, false).0, crate::cut::sound_span(src, tail, false).1))
 }
 
 /// How far a track may have been last heard behind where [`held_in`]'s read

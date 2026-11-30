@@ -61,6 +61,8 @@ const CATALOG = {
     "project.refused":
       "プロジェクトを開きました: {name}（クリップ {n} 本、{bad} 本はファイル名ではないので外しました）",
     "project.nothingToSave": "一覧が空です。保存するものがありません",
+    "project.walkOwed":
+      "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わるまで保存できません。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
     "project.cannotOpen": "プロジェクトを開けません: {name}（{e}）",
     "project.wrongFormat":
       "{name} は SmartCut のプロジェクトではないか、より新しいバージョンで作られています",
@@ -925,6 +927,8 @@ const CATALOG = {
 
     // --- 出力画面 --------------------------------------------------------
     "out.idle": "出力するクリップを一覧に追加してください",
+    "out.walkOwed":
+      "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから出力を始めてください。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
     "out.needDiscFolder":
       "BDAV 出力にはディスクを作成する場所が必要です。出力先フォルダーを選んでください",
     "out.madeUnreadable":
@@ -1310,6 +1314,15 @@ const CATALOG = {
     "t.clearAll.title": "カットとキーフレームをすべて消す",
     "editor.ok": "OK",
     "editor.cancel": "キャンセル",
+    "editor.walkWait": "録画を最後まで読み込むのを待っています…",
+    "editor.walkWait.stop": "待つのをやめる",
+    "editor.walkWait.give": "このまま渡す",
+    "editor.walkWait.warn": "つないだ録画では、このまま渡すとカットがずれることがあります",
+    "editor.walkWait.giveTitle":
+      "読み込みを待たずに、いまの編集内容を一覧に渡します。録画を後ろにつなぎ合わせたファイルでは、つなぎ目より後のカットが別の場所になることがあります",
+    "editor.walkWait.stopped": "待つのをやめました。編集した内容はこのウィンドウに残っています。",
+    "editor.walkWait.failed":
+      "録画を最後まで読み込めませんでした。編集した内容はこのウィンドウに残っています。OK を押すと、読み込みが終わる前の時刻のまま一覧に渡します。",
 
     // --- プレビューの字幕 -----------------------------------------------
     "subs.label": "字幕",
@@ -1487,6 +1500,16 @@ const CATALOG = {
     "engine.catTangled":
       "{path}: 複数の録画をつないだファイルで、つなぎ目の前後を見分けられません（{why}）。" +
       "1 本の録画としてはカットできません。つなぐ前のファイルを 1 本ずつ開いてください。",
+    "engine.catTangledDisc":
+      "{path}: 複数の録画をつないだファイルで、つなぎ目の前後を見分けられません（{why}）。" +
+      "1 本の録画としてはカットできません。つなぐ前のファイルを 1 本ずつ開いてください。" +
+      "レコーダーのディスクからコピーしたクリップなら、そのディスクの BDAV フォルダーかイメージを開いてください。",
+    "engine.catOverlap":
+      "注意: {path}: {at} 秒からつないだ録画は、前の録画が終わる {twice} 秒前に始まっています" +
+      "（同じチャンネルで、放送の時刻から判断しました）。重なった部分は、つないだあとの録画のものを 1 回だけ残します。",
+    "engine.coverOnly":
+      "{path} には、カットの対象になる映像がありません。映像はカバー画像 1 枚だけです（オーディオブックや音楽ファイル）。" +
+      "SmartCut は映像をもとにカットするので、音声は音声ファイル用のツールでカットしてください",
     "engine.restampLeft":
       "注意: {path} の到着時刻（.m2ts の各パケットの時刻）は書き直せなかったので、書き出したときのままです（{why}）",
     "engine.vc1Matroska":
@@ -1545,6 +1568,8 @@ const CATALOG = {
     "project.refused":
       "Project opened: {name} ({n} clip{n?s}; {bad} left out, being names of something other than a file)",
     "project.nothingToSave": "The list is empty — there is nothing to save",
+    "project.walkOwed":
+      "\"{name}\" is still being read in the editor, so nothing can be saved until it has been read to the end. OK in the editor hands your edits over once it has (or press \"Hand over now\" there not to wait)",
     "project.cannotOpen": "Cannot open the project: {name} ({e})",
     "project.wrongFormat":
       "{name} is not a SmartCut project, or was written by a later version",
@@ -2371,6 +2396,8 @@ const CATALOG = {
 
     // --- export screen ---------------------------------------------------
     "out.idle": "Add clips to the list to export them",
+    "out.walkOwed":
+      "\"{name}\" is still being read in the editor. Start the output once it has been read to the end; OK in the editor hands your edits over once it has (or press \"Hand over now\" there not to wait)",
     "out.needDiscFolder": "A BDAV disc needs somewhere to be built: choose an output folder",
     "out.madeUnreadable":
       "{name}: that is not a moment a playlist can carry. Write it as YYYY-MM-DD HH:MM:SS",
@@ -2738,6 +2765,15 @@ const CATALOG = {
     "t.clearAll.title": "Remove every cut and every keyframe",
     "editor.ok": "OK",
     "editor.cancel": "Cancel",
+    "editor.walkWait": "Waiting for the recording to be read to the end…",
+    "editor.walkWait.stop": "Stop waiting",
+    "editor.walkWait.give": "Hand over now",
+    "editor.walkWait.warn": "Handed over now, cuts after a join of recordings may move",
+    "editor.walkWait.giveTitle":
+      "Hand your edits to the list without waiting for the read. On a file of recordings joined end to end, cuts after a join may land elsewhere",
+    "editor.walkWait.stopped": "Stopped waiting. Your edits are still in this window.",
+    "editor.walkWait.failed":
+      "The recording could not be read to the end. Your edits are still in this window; OK hands them to the list on the times they were made on before the read.",
 
     // --- subtitles over the preview --------------------------------------
     "subs.label": "Subtitles",
@@ -2916,6 +2952,17 @@ const CATALOG = {
       "{path}: {why}. It holds more than one recording one after another -- files joined end to end " +
       "(cat, copy /b) -- and cannot be cut as one. Open each recording on its own: the files as they were " +
       "before they were joined.",
+    "engine.catTangledDisc":
+      "{path}: {why}. It holds more than one recording one after another -- files joined end to end " +
+      "(cat, copy /b) -- and cannot be cut as one. Open each recording on its own: the files as they were " +
+      "before they were joined, or, for a clip copied off a recorder's disc, the disc's BDAV folder or image.",
+    "engine.catOverlap":
+      "note: {path}: the recording joined on at {at}s began {twice}s before the one in front of it ended " +
+      "(the same channel, by the broadcast's own clock), so what the two both hold is kept once, from the " +
+      "recording after the join.",
+    "engine.coverOnly":
+      "{path} carries no pictures to cut: its only picture is an attached cover (an audiobook or a music " +
+      "file), and this program cuts recordings by their pictures. Cut its sound with a tool for sound files",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
@@ -3062,9 +3109,28 @@ const ENGINE = [
     "engine.catTangled",
     (m) => ({ path: m[1], why: m[2] }),
   ],
+  // ...and the same where the engine also names a recorder disc's own folder
+  // (a clip copied off a recorder's BD-RE steps its clock back as a cat does).
+  [
+    /^([\s\S]*): (the clock of the pictures goes back[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined, or, for a clip copied off a recorder's disc, the disc's BDAV folder or image\.$/,
+    "engine.catTangledDisc",
+    (m) => ({ path: m[1], why: m[2] }),
+  ],
   [
     /^([\s\S]*): VC-1 in a Matroska file carries no presentation times [\s\S]*-c copy out\.m2ts$/,
     "engine.vc1Matroska",
+    (m) => ({ path: m[1] }),
+  ],
+  // Two recordings of the same channel joined with their overlap kept once
+  // (`assemble` in lib.rs), and a file whose only picture is its cover.
+  [
+    /^note: ([\s\S]*): the recording joined on at (-?[\d.]+)s began (-?[\d.]+)s before the one in front of it ended \(the same channel, by the broadcast's own clock\), so what the two both hold is kept once, from the recording after the join\.$/,
+    "engine.catOverlap",
+    (m) => ({ path: m[1], at: m[2], twice: m[3] }),
+  ],
+  [
+    /^([\s\S]*) carries no pictures to cut: its only picture is an attached cover \(an audiobook or a music file\), and this program cuts recordings by their pictures\. Cut its sound with a tool for sound files$/,
+    "engine.coverOnly",
     (m) => ({ path: m[1] }),
   ],
   [/^no random access points found in ([\s\S]+)$/, "engine.noEntry", (m) => ({ path: m[1] })],
