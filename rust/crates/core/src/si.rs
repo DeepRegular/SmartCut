@@ -1722,7 +1722,7 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
 /// input read through the table that says so. `None` for every other
 /// recording -- a disc's clip whose clocks are put back together included:
 /// it is one recording, and read as it always was.
-fn next_seam(input: &crate::input::Input, pos: i64) -> Option<u64> {
+pub(crate) fn next_seam(input: &crate::input::Input, pos: i64) -> Option<u64> {
     // The URL [`crate::input::Input::parse`] gives such a file.
     let (table, _) = input.url.strip_prefix("restamp:")?.split_once('|')?;
     let table = crate::restamp::Restamp::decode(table)?;

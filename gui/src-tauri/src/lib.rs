@@ -4892,7 +4892,12 @@ async fn save_frame(
             let open_here = locked(&app.state::<OpenPath>().0).as_deref() == Some(path.as_str());
             if open_here { opened.clone() } else { None }
         };
-        let src = match held {
+        // Pressed while the editor is still walking this very recording (a
+        // first visit, nothing kept): its walk is waited for, as
+        // [`unopened_source`] waits for it, rather than read a second time
+        // beside it -- the whole file again, which over a share made the
+        // still take as long as the walk and the walk twice as long.
+        let src = match held.or_else(|| editor_walk_of(&app, &path)) {
             Some(src) => src,
             None => scan_cached(&app, &path)?.0,
         };
@@ -4901,6 +4906,23 @@ async fn save_frame(
         smartcut_core::save_still(&src, at, std::path::Path::new(&output)).map_err(|e| e.to_string())
     })
     .await
+}
+
+/// The recording the editor's open is walking just now, once that walk has
+/// landed: the recording itself, never its proxy. `None` where the editor is
+/// not walking `path`, or where its open ended without it (stopped, failed,
+/// another row asked for) -- the caller then reads it as it did before.
+fn editor_walk_of(app: &tauri::AppHandle, path: &str) -> Option<Source> {
+    let walking = || locked(&OPENING).as_ref().is_some_and(|(_, p)| p == path);
+    let landed = || locked(&app.state::<Opened>().0).as_ref().filter(|s| s.path == path).cloned();
+    if !walking() {
+        return None;
+    }
+    eprintln!("still: waiting for the editor's walk of {path}");
+    while walking() && landed().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    landed()
 }
 
 /// Where a long pass reports the phase it is in and how far through it is.
@@ -5040,7 +5062,10 @@ fn detect_now(
     // callers below make that check themselves.
     let pictures = pictures();
     let mut blocks = match (&resets, &logo) {
-        (Some(r), _) => smartcut_core::cm_blocks_from_resets(r, late.duration),
+        // On the clock the kept pictures run on where two overlapping
+        // recordings of one channel are joined (`cm::blocks_in`), as the
+        // CLI's --detect-cm reads them; as before everywhere else.
+        (Some(r), _) => smartcut_core::cm::blocks_from_resets_in(late, r, late.duration),
         (None, Some(l)) if !l.absent.is_empty() || (opts.find_inserts && !l.brief.is_empty()) => smartcut_core::cm_blocks_from_logo(
             &cands,
             &l.absent,
@@ -5051,7 +5076,7 @@ fn detect_now(
             pictures.as_ref(),
         ),
         (None, Some(_)) => Vec::new(),
-        _ => smartcut_core::cm_blocks(&cands, &opts, 0.6),
+        _ => smartcut_core::cm::blocks_in(late, &silences, &opts, 0.6),
     };
     // The times a block arrives with are estimates -- the middle of a
     // silence, or the moment a logo's rolling average crossed a threshold.

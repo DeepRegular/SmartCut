@@ -2603,7 +2603,10 @@ fn run() -> Result<()> {
         // would not have offered.
         let (blocks, how) = match (&resets, &logo) {
             (Some(r), _) => (
-                smartcut_core::cm_blocks_from_resets(r, src.duration),
+                // On the clock the kept pictures run on where two
+                // overlapping recordings of one channel are joined (see
+                // `cm::blocks_from_resets_in`); as before everywhere else.
+                smartcut_core::cm::blocks_from_resets_in(&src, r, src.duration),
                 "（字幕リセット）",
             ),
             (None, Some(l)) if !l.absent.is_empty() || (opts.find_inserts && !l.brief.is_empty()) => (
@@ -2619,7 +2622,7 @@ fn run() -> Result<()> {
                 "（ロゴ＋無音）",
             ),
             (None, Some(_)) => (Vec::new(), "（ロゴが一度も消えない）"),
-            _ => (smartcut_core::cm_blocks(&cands, &opts, 0.6), "（無音のみ）"),
+            _ => (smartcut_core::cm::blocks_in(&src, &silences, &opts, 0.6), "（無音のみ）"),
         };
         // Same treatment the window gives them, so what is printed here is
         // what would be marked there.
@@ -2823,6 +2826,8 @@ fn run() -> Result<()> {
     // Whether every cut in front of a range is the playlist's: those are
     // not chapters (see the marks below).
     let cut_by_the_playlist = cuts.is_empty() && keeps.is_empty() && !unplayed.is_empty();
+    // Whether the ranges are the ones `--keep` named, for the note below.
+    let named_ranges = !keeps.is_empty();
     let ranges = if !cuts.is_empty() {
         complement(&mut cuts, src.duration)
     } else if !keeps.is_empty() {
@@ -2854,6 +2859,27 @@ fn run() -> Result<()> {
             fmt_hms(end),
             fmt_hms(src.duration)
         );
+    }
+    // A range named with `--keep` that lies wholly where the recording keeps
+    // no picture is planned to nothing (`plan_on`): the tail of a recording
+    // that the same channel's recording joined on after it holds again (the
+    // overlap is kept once, from the later one), or the clock between two of
+    // a recorder's stretches. Left out without a word, `--keep 2-5 --keep
+    // 17-20` on such a file wrote the first range alone and said "1 range(s)".
+    if named_ranges {
+        let holes = src.unwritten();
+        for &(start, end) in &ranges {
+            if let Some(&(from, to)) = holes.iter().find(|&&(from, to)| start >= from && end <= to) {
+                smartcut_core::say!(
+                    "note: range {}-{} lies where the recording keeps no picture ({} to {}, where \
+                     one recording gives way to the next), and keeps nothing",
+                    fmt_hms(start),
+                    fmt_hms(end),
+                    fmt_hms(from),
+                    fmt_hms(to)
+                );
+            }
+        }
     }
     // Planned as asked on its own, a range past the end is only a copy that
     // stops where the packets do. Followed by another recording it is more:

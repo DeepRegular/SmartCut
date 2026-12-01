@@ -2884,6 +2884,11 @@ pub fn boundary_patches(
             // seconds rather than frames and nearly every edge of nearly
             // every recording is the programme's own sound.
             let mut reach = fade_reach;
+            // Whether the run opens on the programme before this one (or on
+            // damaged frames), measured and put into the track's shape on
+            // purpose below -- however long a fade asked for at the same
+            // edge is.
+            let mut foreign = false;
             let shape = (audio.channels, audio.sample_rate);
             let opens_on = frames
                 .iter()
@@ -2905,6 +2910,7 @@ pub fn boundary_patches(
                 match foreign_reach(&frames, edge, shape, cap) {
                     Some(n) if n > 0 && damaged => {
                         reach = reach.max(n);
+                        foreign = true;
                         crate::note_once(format!(
                             "note: this range opens on {:.2}s of damaged sound -- frames the decoder \
                              read as {said} channel(s) where this track is {}. They are written \
@@ -2915,6 +2921,7 @@ pub fn boundary_patches(
                     }
                     Some(n) if n > 0 => {
                         reach = reach.max(n);
+                        foreign = true;
                         // The programme before's own count, not a damaged
                         // frame's 53 where one opens the run.
                         let said = frames
@@ -2996,11 +3003,30 @@ pub fn boundary_patches(
             // the edge lands on whole frames there. A damaged frame read as
             // some other count is not one of them (it is written again as
             // silence, as before), nor is a run put into the track's shape
-            // on purpose (`reach > fade_reach`). Where a mender writes the
-            // file's one shape, it decides (see [`Mender::fits_patch`]).
+            // on purpose (`foreign`). Where a mender writes the file's one
+            // shape, it decides (see [`Mender::fits_patch`]).
+            //
+            // **Asked of the edge's own frames, not of the whole run a fade
+            // makes.** A fade of a second at a seam whose edge is in the
+            // track's shape, reaching a few frames into a stretch of another
+            // -- a 5.1 film's stereo break a moment after the edge -- was
+            // left off altogether, and the seam cut hard; and a range opening
+            // a moment before its programme, inside such a fade, had the
+            // programme before copied in its own shape under a note saying it
+            // was written again in the track's. The frames past the edge's
+            // own are rewritten in the track's shape with the fade on them,
+            // as they were before this test.
+            // An edge on a frame's own boundary has no frame of its own to
+            // patch (`run_range` with no reach answers nothing there): the
+            // frames either side of it are asked instead, as a reach of one
+            // sample finds them. Unasked, such an edge with a fade had its
+            // frames of the other shape rewritten in the track's after all.
+            let at_edge = run_range(&frames, edge, is_head, 0).or_else(|| run_range(&frames, edge, is_head, 1));
             if !one_shape
-                && reach <= fade_reach
-                && frames[emit.0..=emit.1].iter().any(|f| !f.unread && f.shape.0 != audio.channels)
+                && !foreign
+                && at_edge.is_some_and(|(a, b)| {
+                    frames[a..=b].iter().any(|f| !f.unread && f.shape.0 != audio.channels)
+                })
             {
                 continue;
             }

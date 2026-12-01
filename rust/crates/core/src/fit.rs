@@ -588,7 +588,41 @@ fn file_rate(src: &Source) -> f64 {
 /// they take -- 0.7% on that title, most of [`MARGIN`]. 1 for every
 /// recording without seams.
 pub(crate) fn written_scale(src: &Source) -> f64 {
-    clock_per_written(src.duration, &src.unwritten())
+    clock_per_written(src.duration, &thin_stretches(src))
+}
+
+/// [`Source::unwritten`], less what of it the file holds at its full rate.
+///
+/// **A recorder's unwritten clock is nearly empty; the tail of a recording
+/// joined onto an overlapping one is not.** Two reservations of one channel
+/// whose margins overlapped, joined end to end, carry the minutes they share
+/// twice, and the one before the join is cut short by them (`ends` ahead of
+/// `time`, see [`crate::restamp::Restamp::seams`]): that tail is on the clock
+/// and in the bytes at the rate of everything round it, so the bytes over the
+/// clock are already the rate of what is written. Counted as a recorder's
+/// stretch it put the price up by the whole clock over the rest -- a real
+/// 8.6 s overlap in two minutes, 8% -- and `--fit` / 収める left that much of
+/// the disc empty. What lies after `time`, up to the first picture the
+/// recording after the join can be cut from, is counted as it always was.
+fn thin_stretches(src: &Source) -> Vec<(f64, f64)> {
+    let holes = src.unwritten();
+    if src.input.found_joined().is_none() || !src.joins.iter().any(|s| s.ends < s.time) {
+        return holes;
+    }
+    let eps = src.video.frame_duration() / 2.0;
+    holes
+        .into_iter()
+        .filter_map(|(from, to)| {
+            // The seam this stretch belongs to: the one whose overlap it opens
+            // with. A stretch of no seam's overlap is kept whole.
+            let from = src
+                .joins
+                .iter()
+                .find(|s| s.ends < s.time && (s.ends.min(s.time) - from).abs() <= 1e-9)
+                .map_or(from, |s| from.max(s.time));
+            (to - from > eps).then_some((from, to))
+        })
+        .collect()
 }
 
 /// [`written_scale`] from the length of the clock and its unwritten

@@ -306,7 +306,15 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
     if file.seek(SeekFrom::Start(pos.max(0) as u64)).is_err() {
         return 0.0;
     }
-    let mut buf = vec![0u8; WINDOW];
+    // Not past the end of the recording `pos` is in, where the file is
+    // several joined end to end: the clock after the seam is another
+    // recording's, and read as this one's it went back (or on) by however far
+    // apart the two were -- a day's worth of seconds, and a rate of nothing.
+    // See [`crate::si::next_seam`], which the snapshot stops at as well.
+    let window = crate::si::next_seam(input, pos).map_or(WINDOW, |at| {
+        usize::try_from(at - pos.max(0) as u64).map_or(WINDOW, |len| len.min(WINDOW))
+    });
+    let mut buf = vec![0u8; window];
     let Ok(n) = read_fully(&mut file, &mut buf) else {
         return 0.0;
     };
@@ -524,6 +532,41 @@ mod tests {
             (got - want).abs() < want * 0.05,
             "{got} bits per second against {want}"
         );
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// Not across the seam of two recordings joined end to end, where the
+    /// clock goes back: read as one clock, that was a day of it and a rate of
+    /// next to nothing.
+    #[test]
+    fn the_rate_is_not_measured_across_a_seam() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        let mut seam = 0;
+        for tick in 0..10 * PER_SECOND {
+            if tick == 5 * PER_SECOND {
+                seam = out.len();
+            }
+            // The second recording began twenty seconds before the first
+            // ended: further back than the window runs on.
+            let back = if tick >= 5 * PER_SECOND { 20 * 90_000 } else { 0 };
+            let at = 100 * 90_000 + tick as i64 * 90_000 / PER_SECOND as i64 - back;
+            out.extend_from_slice(&clock_packet(at));
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-seam.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let path = at.to_string_lossy().to_string();
+        let want = (PER_SECOND * BETWEEN * PACKET * 8) as f64;
+        let plain = crate::input::Input::plain(&path);
+        assert!(rate(&plain, &[DATA], CLOCK, 0) < want * 0.01);
+        let mut joined = plain.clone();
+        joined.url = format!("restamp:cat188;0:0:0,{seam}:{}:{}|{path}", 25 * 90_000, 5 * 90_000);
+        let got = rate(&joined, &[DATA], CLOCK, 0);
+        assert!((got - want).abs() < want * 0.05, "{got} bits per second against {want}");
         let _ = std::fs::remove_file(&at);
     }
 }

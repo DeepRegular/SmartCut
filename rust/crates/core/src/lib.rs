@@ -1122,6 +1122,17 @@ pub(crate) fn video_context(
     let xvid = cut::xvid_mpeg_quant(&params);
     let fields_and_b = cut::mpeg4_interlaced_with_b(&params);
     let mut ctx = ff::codec::context::Context::from_parameters(params)?;
+    // **The crop the stream states, to the pixel.** Without this flag
+    // libavcodec rounds a crop on the LEFT down to what keeps the planes
+    // aligned -- an H.264 SPS or an HEVC conformance window cropping 8 pixels
+    // off the left came out 8 pixels wider than the stream says, so every
+    // re-encoded seam picture was shifted 8 pixels against the copies and,
+    // since the size re-open, a different size too. A crop of the top,
+    // right and bottom only -- every 1080-line H.264 -- is applied exactly
+    // as without it.
+    unsafe {
+        (*ctx.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_UNALIGNED as i32;
+    }
     if xvid {
         unsafe {
             (*ctx.as_mut_ptr()).idct_algo = ff::ffi::FF_IDCT_XVID;
@@ -1755,6 +1766,14 @@ fn assemble(
             if let Some(first) = points.iter().find(|p| p.time >= seam.time - fd / 2.0) {
                 let twice = seam.time - seam.ends;
                 seam.ends = (seam.ends + (first.time - seam.time)).min(seam.time);
+                // **Not where the recording after can first be cut from
+                // where the one before has already ended** (an overlap
+                // shorter than a GOP): nothing is left out, and both copies
+                // of what lies before that picture are kept, as 0.9.2 kept
+                // every overlap.
+                if seam.ends >= seam.time {
+                    continue;
+                }
                 note_once(format!(
                     "note: {path}: the recording joined on at {:.3}s began {twice:.3}s before the \
                      one in front of it ended (the same channel, by the broadcast's own clock), so \

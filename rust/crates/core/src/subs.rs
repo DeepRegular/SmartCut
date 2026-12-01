@@ -287,8 +287,12 @@ pub struct Reader {
     /// Where each recording but the last stops, on the joined clock, in a
     /// file of several put end to end ([`crate::restamp::cat_of`]); empty
     /// for every other recording, and for every kind but ARIB captions. See
-    /// [`Reader::fill`].
-    cat_seams: Vec<f64>,
+    /// [`Reader::fill`]. With each, the first byte of the recording after
+    /// it ([`crate::restamp::Seam::at`]), and, where the two are one
+    /// channel's overlapping recordings, how far the later one's clock is
+    /// ahead of the earlier's for one instant of the broadcast (0 for every
+    /// other join).
+    cat_seams: Vec<(f64, u64, f64)>,
     ictx: Option<crate::input::Demux>,
     /// The stretch [`Reader::events`] answers for, which starts a little
     /// after where the read did; see [`Reader::fill`]. Empty until the first
@@ -343,9 +347,11 @@ impl Reader {
             cat_seams: match track.kind {
                 // Where the recording before stops: where the one after
                 // begins, or, where the two overlap, sooner.
-                Kind::Caption | Kind::Superimpose if src.input.found_joined().is_some() => {
-                    src.joins.iter().map(|j| j.ends.min(j.time)).collect()
-                }
+                Kind::Caption | Kind::Superimpose if src.input.found_joined().is_some() => src
+                    .joins
+                    .iter()
+                    .map(|j| (j.ends.min(j.time), j.at, overlap_shift(src, j)))
+                    .collect(),
                 _ => Vec::new(),
             },
             ictx: None,
@@ -488,7 +494,19 @@ impl Reader {
         // subtitle up in the opening second of the recording was not there.
         // There the open is read on, or sought as the cut seeks it (above).
         if from > 0.0 {
-            let target = ((from + self.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64;
+            // As far back into the recording before an overlap join as into
+            // the broadcast (`read_caption_before` in `cut.rs` reads it so):
+            // aimed on the joined clock, the read landed in the stretch the
+            // later recording holds again, after every line the earlier one
+            // put up before it.
+            let back = self
+                .cat_seams
+                .iter()
+                .filter(|&&(s, _, shift)| shift > 0.0 && s + shift <= t && from < s + shift)
+                .map(|&(_, _, shift)| shift)
+                .next_back()
+                .unwrap_or(0.0);
+            let target = (((from - back).max(0.0) + self.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64;
             let _ = ictx.seek(target, ..target);
         }
 
@@ -502,12 +520,21 @@ impl Reader {
         // end, a seek landing in front of one included; put in first, so a
         // statement the next recording makes at that very instant still goes
         // up.
+        //
+        // **Not where the two are one channel whose recordings overlapped**:
+        // there the later recording begins at the instant of the broadcast
+        // the earlier one stops at, and the line up then is still up -- the
+        // cut carries it into a range opening there (`read_caption_before`
+        // in `cut.rs`). The earlier recording's lines stand on over the
+        // stretch no cut writes, and one that takes itself down does so that
+        // much later, on the later recording's clock.
         let mut events: Vec<Event> = self
             .cat_seams
             .iter()
-            .filter(|&&s| s <= to)
-            .map(|&s| Event { at: s, until: None, said: Said::Clear })
+            .filter(|&&(s, _, shift)| s <= to && shift <= 0.0)
+            .map(|&(s, _, _)| Event { at: s, until: None, said: Said::Clear })
             .collect();
+        let cat_seams = self.cat_seams.clone();
         let mut layout = caption::Layout::default();
         let mut decoder = match kind {
             Kind::Caption | Kind::Superimpose | Kind::Ttml => None,
@@ -695,6 +722,36 @@ impl Reader {
             if at > to {
                 break;
             }
+            // **Nor is anything the recording before a join says after it
+            // stops** -- the tail of two overlapping reservations of one
+            // channel, which the later recording holds again and no cut
+            // writes (`Source::unwritten`). The editor closes over that
+            // stretch, so a line sent there, put up after the join's Clear,
+            // stood over the later recording until its first statement.
+            // Told apart by where its bytes lie, as the cut's look-back tells
+            // them (`read_caption_before` in `cut.rs`).
+            let pos = u64::try_from(packet.position()).ok();
+            if cat_seams
+                .iter()
+                .any(|&(s, first, _)| at >= s && pos.is_some_and(|p| p < first))
+            {
+                continue;
+            }
+            // The overlap seam that ends this packet's recording, if it is
+            // one: what it puts up that is timed past where the recording
+            // stops is moved onto the later recording's clock (see above).
+            let moved = pos.and_then(|p| {
+                cat_seams
+                    .iter()
+                    .filter(|&&(_, first, _)| p < first)
+                    .min_by_key(|&&(_, first, _)| first)
+                    .filter(|&&(_, _, shift)| shift > 0.0)
+                    .map(|&(s, _, shift)| (s, shift))
+            });
+            let past = |t: f64| match moved {
+                Some((s, shift)) if t >= s => t + shift,
+                _ => t,
+            };
             match decoder.as_mut() {
                 None => {
                     // A caption's PES payload can carry several data groups
@@ -728,8 +785,8 @@ impl Reader {
                         // [`caption::Page`].
                         for page in written.pages {
                             events.push(Event {
-                                at: at + f64::from(page.at),
-                                until: page.until.map(|u| at + f64::from(u)),
+                                at: past(at + f64::from(page.at)),
+                                until: page.until.map(|u| past(at + f64::from(u))),
                                 said: Said::Shown(Shown::Text {
                                     plane: written.plane,
                                     runs: page.runs,
@@ -829,6 +886,21 @@ impl Reader {
         Ok(())
     }
 
+}
+
+/// How far the recording after a join of two overlapping recordings of one
+/// channel is ahead of the one before it, for one instant of the broadcast:
+/// from where the earlier one stops (`ends`) to the later one's first entry
+/// point, as `read_caption_before` in `cut.rs` measures it. 0 for every other
+/// join.
+fn overlap_shift(src: &crate::Source, j: &crate::restamp::Seam) -> f64 {
+    if j.ends >= j.time {
+        return 0.0;
+    }
+    let fd = src.video.frame_duration();
+    let first = src.points.iter().find(|p| p.time >= j.time - fd / 2.0).map(|p| p.time);
+    let shift = first.map_or(j.time - j.ends, |f| f - j.ends);
+    if shift.is_finite() && shift > 0.0 { shift } else { 0.0 }
 }
 
 /// The part of a decoded subtitle that lies on the screen, or `None` where

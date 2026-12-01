@@ -599,7 +599,32 @@ pub fn find_runs_with(
     if let Some(f) = progress.as_mut() {
         f(1.0);
     }
-    Ok(runs_from(&walk.looks, tail_of(&walk), opts))
+    // Not the earlier copy of an overlap two joined recordings both hold,
+    // which no cut writes and the editor does not show: its stretches were
+    // found a second time there, and one that ran on into the recording after
+    // the join was two, with a mark at the join. Read on the clock the kept
+    // pictures run on end to end and put back. See [`crate::logo::dropped`].
+    let holes = crate::logo::dropped(src);
+    if holes.is_empty() {
+        return Ok(runs_from(&walk.looks, tail_of(&walk), opts));
+    }
+    let looks: Vec<Look> = walk
+        .looks
+        .iter()
+        .filter_map(|l| {
+            crate::logo::folded(&holes, l.time).map(|time| Look { time, shade: l.shade })
+        })
+        .collect();
+    let tail = crate::logo::folded(&holes, tail_of(&walk)).unwrap_or_else(|| {
+        looks.last().map_or(0.0, |l| l.time)
+    });
+    let mut runs = runs_from(&looks, tail, opts);
+    for r in &mut runs {
+        r.start = crate::logo::unfolded(&holes, r.start);
+        r.end = crate::logo::unfolded(&holes, r.end);
+        r.last = crate::logo::unfolded(&holes, r.last);
+    }
+    Ok(runs)
 }
 
 /// Where the last picture read stops being on screen.
@@ -772,7 +797,7 @@ mod tests {
             fd: 0.5,
         };
         // As `take` does with each picture's time.
-        let mut admit = |walk: &mut Walk, t: f64| {
+        let admit = |walk: &mut Walk, t: f64| {
             if t <= walk.last && !walk.after_a_stray(t) {
                 return;
             }

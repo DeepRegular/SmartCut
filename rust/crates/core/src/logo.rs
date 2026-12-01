@@ -536,6 +536,72 @@ fn template_reach(src: &Source) -> Reach {
     Reach::Stretches { from, each }
 }
 
+/// The stretches of the joined clock that hold the earlier copy of what two
+/// overlapping recordings of one channel both caught: from where the
+/// recording after the join begins, by the broadcast's own clock, to the join
+/// ([`crate::restamp::Restamp::seams`], `ends` ahead of `time`) and on to the
+/// first picture after it a cut can start from. No cut writes
+/// them and the editor does not show them -- the same minutes are kept from
+/// the recording after the join -- so the passes that read the pictures for
+/// the commercials do not read them either. In order; empty for every
+/// recording but such a join.
+///
+/// Read there, a break the overlap cut in two was two: the earlier copy saw
+/// the logo come back inside the stretch no cut keeps, the later copy opened
+/// on the last seconds of the same break, and those seconds -- a mid-recording
+/// absence far under [`LogoOptions::min_absent`] -- were kept as programme.
+pub(crate) fn dropped(src: &Source) -> Vec<(f64, f64)> {
+    if src.input.found_joined().is_none() {
+        return Vec::new();
+    }
+    let eps = src.video.frame_duration() / 2.0;
+    // To the first entry point of the recording after the join, as
+    // [`Source::unwritten`] has it: the pictures in front of that one are the
+    // later copy of what the earlier one kept up to `ends` (moved on to it by
+    // [`crate::assemble`]).
+    src.joins
+        .iter()
+        .filter(|seam| seam.time - seam.ends > eps)
+        .map(|seam| {
+            let to = src
+                .points
+                .iter()
+                .find(|p| p.time >= seam.time - eps)
+                .map_or(seam.time, |p| p.time);
+            (seam.ends, to.max(seam.time))
+        })
+        .collect()
+}
+
+/// `t` with the [`dropped`] stretches before it taken out, the clock the
+/// pictures that are kept run on end to end. `None` inside one.
+pub(crate) fn folded(holes: &[(f64, f64)], t: f64) -> Option<f64> {
+    let mut less = 0.0;
+    for &(a, b) in holes {
+        if t >= b {
+            less += b - a;
+        } else if t >= a {
+            return None;
+        }
+    }
+    Some(t - less)
+}
+
+/// Back from [`folded`]: an instant on the clock with the stretches taken out,
+/// on the joined clock. One that falls where a stretch was taken out is the
+/// first instant after it, which is where the pictures that are kept resume.
+pub(crate) fn unfolded(holes: &[(f64, f64)], c: f64) -> f64 {
+    let mut more = 0.0;
+    for &(a, b) in holes {
+        if c + more >= a {
+            more += b - a;
+        } else {
+            break;
+        }
+    }
+    c + more
+}
+
 pub fn detect(src: &Source, opts: &LogoOptions) -> Result<Logo> {
     detect_with(src, opts, None)
 }
@@ -565,6 +631,9 @@ pub fn detect_with(
     }
     let region = Region { w: cw, h: ch };
     let n = cw * ch;
+    // The earlier copy of an overlap two joined recordings both hold: read by
+    // neither pass. See [`dropped`].
+    let holes = dropped(src);
 
     // First pass: what is always there, in each corner?
     let mut sums: Vec<Vec<f64>> = (0..4).map(|_| vec![0.0; n]).collect();
@@ -596,6 +665,9 @@ pub fn detect_with(
             move |frame| corners_of(frame, cw, ch),
             Some(&mut on),
             |t, corners| {
+                if !holes.is_empty() && folded(&holes, t).is_none() {
+                    return;
+                }
                 for (k, buf) in corners.iter().enumerate() {
                     for (i, &v) in buf.iter().enumerate() {
                         sums[k][i] += v as f64;
@@ -734,6 +806,17 @@ pub fn detect_with(
             move |frame| wanted_of(frame, cw, ch, &wanted),
             Some(&mut on),
             |t, corners| {
+                // On the clock the kept pictures run on end to end, so that a
+                // break the overlap cut in two is read as the one break the
+                // cut keeps; put back on the joined clock below.
+                let t = if holes.is_empty() {
+                    t
+                } else {
+                    match folded(&holes, t) {
+                        Some(c) => c,
+                        None => return,
+                    }
+                };
                 times.push(t);
                 for k in 0..4 {
                     // The window average, kept rather than worked out afresh:
@@ -804,10 +887,11 @@ pub fn detect_with(
         brief: Vec<(f64, f64)>,
     }
     let mut chosen: Option<Pick> = None;
+    let length = src.duration - holes.iter().map(|&(a, b)| b - a).sum::<f64>();
     for k in 0..4 {
         let (present_t, absent_t) = thresholds[k];
         let (intervals, brief, transitions) =
-            intervals_from(&times, &scores[k], present_t, absent_t, src.duration, opts);
+            intervals_from(&times, &scores[k], present_t, absent_t, length, opts);
         let present: usize = scores[k].iter().filter(|&&s| s >= present_t).count();
         let frac = present as f64 / scores[k].len().max(1) as f64;
         if std::env::var("SMARTCUT_DEBUG").is_ok() {
@@ -858,7 +942,13 @@ pub fn detect_with(
         }
     }
     let pick = chosen.ok_or(NoLogo)?;
-    let (absent, brief, k) = (pick.absent, pick.brief, pick.corner_index);
+    let (mut absent, mut brief, k) = (pick.absent, pick.brief, pick.corner_index);
+    if !holes.is_empty() {
+        for (a, b) in absent.iter_mut().chain(brief.iter_mut()) {
+            *a = unfolded(&holes, *a);
+            *b = unfolded(&holes, *b);
+        }
+    }
     let corner = cands[k].corner;
     let strength = cands[k].strength;
 
@@ -1179,6 +1269,35 @@ mod tests {
             assert_eq!(kept.len(), times.len() - 1);
             assert!(!kept.contains(&times[80]));
         }
+    }
+
+    /// The stretch an overlap leaves out is taken out of the clock and put
+    /// back: a break the overlap cut in two reads as one, on the joined clock.
+    #[test]
+    fn the_earlier_copy_of_an_overlap_is_folded_away() {
+        let holes = [(68.0, 76.4), (150.0, 160.0)];
+        assert_eq!(folded(&holes, 10.0), Some(10.0));
+        assert_eq!(folded(&holes, 70.0), None);
+        assert_eq!(folded(&holes, 155.0), None);
+        let back = |t: f64| unfolded(&holes, folded(&holes, t).unwrap());
+        for t in [0.0, 67.9, 76.4, 80.0, 149.9, 160.0, 170.0] {
+            assert!((back(t) - t).abs() < 1e-9, "{t} came back as {}", back(t));
+        }
+        // An absence the later copy opens on, read on the folded clock, is
+        // the one that ran into the stretch taken out.
+        let opts = LogoOptions::default();
+        let times: Vec<f64> = (0..400).map(|i| i as f64 * 0.5).filter(|&t| folded(&holes, t).is_some()).collect();
+        // A break from 32 s to 72.7 s of broadcast: the earlier copy sees the
+        // logo back at 72.7, inside the stretch; the later copy (8.4 s on)
+        // carries the break to 81.1 on the joined clock.
+        let gone = |t: f64| (32.0..72.7).contains(&t) || (76.4..81.1).contains(&t);
+        let scores: Vec<f64> = times.iter().map(|&t| if gone(t) { 0.0 } else { 0.5 }).collect();
+        let folded_times: Vec<f64> = times.iter().map(|&t| folded(&holes, t).unwrap()).collect();
+        let (absent, _, _) = intervals_from(&folded_times, &scores, 0.2, 0.1, 199.5 - 18.4, &opts);
+        let absent: Vec<(f64, f64)> =
+            absent.iter().map(|&(a, b)| (unfolded(&holes, a), unfolded(&holes, b))).collect();
+        assert_eq!(absent.len(), 1);
+        assert!((absent[0].0 - 32.0).abs() < 1e-9 && (absent[0].1 - 81.5).abs() < 1e-9, "{absent:?}");
     }
 
     /// Two recordings joined with `cat`, the clock going back at the join:

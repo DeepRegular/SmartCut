@@ -9508,7 +9508,7 @@ def _still_hook(app):
     pass
 
 
-def _still_number(app, to, height):
+def _still_number(app, to, height, timeout=30):
     """フレーム画像保存 at the playhead, the native save dialog answered with
     `to` by xdotool; the number on the picture written."""
     if os.path.exists(to):
@@ -9524,7 +9524,7 @@ def _still_number(app, to, height):
         time.sleep(0.3)
         sh("xdotool key --clearmodifiers Return", app.env)
         wait_for("the still", lambda: os.path.exists(to) and os.path.getsize(to) > 0
-                 and "保存" in (app.state()["status"] or ""), 30, 0.2)
+                 and "保存" in (app.state()["status"] or ""), timeout, 0.2)
     except Failure:
         print(f"        still: status {app.state()['status']!r} exists {os.path.exists(to)} "
               f"dialogs {app.dialogs()}", flush=True)
@@ -17762,7 +17762,11 @@ def overlap_ok_during_walk_59(cfg, t):
                     f"(want {frames}), status {st['status']!r}")
             app.ok()
             seen2, _ = _p5_saw_wait(app)
-            t.check("59p5 ok: OK again waits again (or the walk had landed)", seen2 or not _p5_walking(app), "")
+            try:
+                landed = app.editor() is None or not _p5_walking(app)
+            except Exception:  # noqa: BLE001 -- (60th, p3check) the window went once the walk landed
+                landed = True
+            t.check("59p5 ok: OK again waits again (or the walk had landed)", seen2 or landed, "")
         app.gone(900)
         app.export(timeout=900)
         want = [m(k) for k in range(total) if not f <= k <= f + 29]
@@ -18136,14 +18140,14 @@ def switch_wait_cancel_59(cfg, t):
                 "p6slow.ts" in on and _p5_walking(app) if app.editor() else "p6slow.ts" in on, f"title {on!r}")
         app.gone(30)
         os.remove(flag)
-        app.export(timeout=600)
+        wrote = app.export(timeout=600)
         got = _p5_output(app, 1)
         t.check("59p6 cancel: the row cancelled in the wait is written whole",
                 got == [m(k) for k in range(1800)],
                 f"asked {asked}, got {None if got is None else len(got)} pictures (want 1800)")
         got2 = _p5_output(app, 2)
         t.check("59p6 cancel: the other row is written whole", got2 is not None and len(got2) == 240,
-                f"got {None if got2 is None else len(got2)}")
+                f"got {None if got2 is None else len(got2)}; written {[os.path.basename(x) for x in wrote]}")
     for x in (path, path + ".whole.ts"):
         if os.path.exists(x):
             os.remove(x)
@@ -18675,6 +18679,921 @@ def overlap_real_59(cfg, t):
 
 
 EXTRA.append(overlap_real_59)
+
+
+def dup_during_walk_60(cfg, t):
+    """(60th pass, appjs; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s until just after the cut.) An overlap cat only the walk
+    finds, cut by hand during the walk, and the row duplicated in the list
+    (複製) while the editor is still up on it. The copy took the list's copy
+    of the edit, which the editor sends on the outline's clock until the walk
+    lands, and nothing moved it when the walk did: on the 0.9.3 build the
+    copy's output left out 30 pictures 1800 pictures before the ones cut.
+    Now 複製 is refused with a word while the row owes its walk; once the
+    walk has landed and OK, it is duplicated, and both rows are written: each
+    must leave out the pictures the editor cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    app = App(cfg, "dup_during_walk_60", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("複製", lambda: not app.s.js(
+            "return document.getElementById('duplicate-clip').disabled"), 15)
+        app.s.click("#duplicate-clip")
+        time.sleep(1)
+        rows = app.rows()
+        note = app.s.js("return document.getElementById('out-note').textContent") or ""
+        app.to_editor()
+        still = _p5_walking(app)
+        t.check("60 dup: the cut and the 複製 were made during the (slow) walk", mid and still,
+                f"walking at the cut {mid}, at the copy {still}")
+        t.check("60 dup: 複製 during the walk is refused, saying so",
+                rows == 1 and ("copyWalkOwed" in note or "読み込んで" in note), f"rows {rows}, note {note!r}")
+        os.remove(flag)
+        _walk_landed(app, 900)
+        time.sleep(1.5)
+        app.ok()
+        app.gone(60)
+        if rows == 1:
+            app.to_list()
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("複製", lambda: not app.s.js(
+                "return document.getElementById('duplicate-clip').disabled"), 15)
+            app.s.click("#duplicate-clip")
+            wait_for("two rows", lambda: app.rows() == 2, 10)
+            # The copy read too (it is read again where the row it came
+            # from had not been by the list), so that the run takes it.
+            app.s.click("#cliplist > li:nth-child(2) .nm")
+            wait_for("the copy read", lambda: app.s.js(
+                "return !document.getElementById('divide-clip').disabled"), 600)
+        app.export(timeout=1200)
+        want = [m(k) for k in range(total) if not f <= k <= f + 29]
+        _p5_cmp(t, "60 dup: the row cut during the walk leaves out the cut", _p5_output(app, 1), want)
+        _p5_cmp(t, "60 dup: its copy leaves out the same pictures", _p5_output(app, 2), want)
+
+
+EXTRA.append(dup_during_walk_60)
+
+
+def remove_undo_owed_60(cfg, t):
+    """(60th pass, appjs; EXTRA: as dup_during_walk_60.) A transport stream
+    cut by hand during its (slow) walk, the row taken out of the list (which
+    closes the editor) and put back with 削除を元に戻す. No editor is up and
+    nothing is owed any more: Ctrl+S must write the project and 出力開始 must
+    start. Before the 60th the row came back still marked as owing its walk
+    (`walkOwed`), and both were refused until an editor was opened and closed
+    again."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    f = 14400
+    app = App(cfg, "remove_undo_owed_60", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        # (60th, p2gui) Asked first since the maintainer's decision: the row
+        # owes the editor its walk.
+        asked = app.answer(True)
+        wait_for("no rows", lambda: app.rows() == 0, 10)
+        app.gone(30)
+        os.remove(flag)
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("the row again", lambda: app.rows() == 1, 10)
+        time.sleep(0.5)
+        t.check("60 remove: asked before taking out a row that owes its walk", asked, f"asked {asked}")
+        was = os.stat(app.project).st_mtime_ns
+        app.s.keys("Control+s")
+        wrote = False
+        end = time.time() + 8
+        while time.time() < end and not wrote:
+            wrote = os.stat(app.project).st_mtime_ns != was
+            time.sleep(0.2)
+        note = app.s.js("return document.getElementById('out-note').textContent")
+        t.check("60 remove: the cut was made during the walk", mid, f"walking {mid}")
+        t.check("60 remove: put back with no editor up, Ctrl+S writes the project",
+                wrote and "まだ読み込んでいます" not in note, f"written {wrote}, note {note!r}")
+
+
+EXTRA.append(remove_undo_owed_60)
+
+
+def overlap_rows_60(cfg, t):
+    """(60th pass, appjs.) cat_rows_59 on an OVERLAP cat (ovl.ts of
+    overlap_cat_59: 0-35 s and 20-60 s of one numbered minute, the copy before
+    the join dropped, a hole in the walk's clock): the row's length is the
+    minute once; 分割 into three, the middle part duplicated and the copy cut,
+    part 1 removed and put back; the parts read back as the minute once, in
+    order, and the copy as its part less what was cut."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovl.ts", [(0, 35), (20, None)])
+    want_src = list(range(1800))
+    with App(cfg, "overlap_rows_60", [{"path": path}]) as app:
+        app.to_list()
+        sub = lambda n: app.s.js(  # noqa: E731
+            f"const e = document.querySelector('#cliplist > li:nth-child({n}) .sub'); return e ? e.innerText : '';")
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("分割 to be offered", lambda: app.s.js(
+            "return !document.getElementById('divide-clip').disabled"), 120)
+        # Once the walk has landed (分割 waits for it), not the outline's.
+        time.sleep(1)
+        said = sub(1)
+        m = re.search(r"\((\d+) フレーム\)", said)
+        t.check("60o the row of an overlap cat counts the minute once (not the overlap twice)",
+                m is not None and int(m.group(1)) in (1799, 1800, 1801), repr(said))
+        app.s.click("#divide-clip")
+        wait_for("the divide box", lambda: app.s.js(
+            "return !document.getElementById('divide').hidden"), 5)
+        app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                 "f.dispatchEvent(new Event('change'));"
+                 "const v = document.getElementById('divide-value'); v.value = '3';"
+                 "v.dispatchEvent(new Event('input'));")
+        wait_for("分割 to be pressable", lambda: app.s.js(
+            "return !document.getElementById('divide-ok').disabled"), 60)
+        app.s.click("#divide-ok")
+        wait_for("three rows", lambda: app.rows() == 3, 10)
+        parts = []
+        for n in (1, 2, 3):
+            app.open_row(n, "ovl.ts")
+            parts.append(app.state()["frames"])
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(2) .nm")
+        wait_for("複製", lambda: not app.s.js(
+            "return document.getElementById('duplicate-clip').disabled"), 15)
+        app.s.click("#duplicate-clip")
+        wait_for("four rows", lambda: app.rows() == 4, 10)
+        app.open_row(3, "ovl.ts")
+        copied = app.state()["frames"]
+        # Output pictures 40..120 of the middle part: across the join when
+        # the part starts within 40 pictures before it.
+        left = app.cut(40, 120)
+        app.ok()
+        app.gone()
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        wait_for("three rows", lambda: app.rows() == 3, 10)
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("four rows again", lambda: app.rows() == 4, 10)
+        subs = [sub(n) for n in (1, 2, 3, 4)]
+        t.check("60o the parts of a cat-joined row add up to it",
+                sum(parts) in (1800, 1801) and copied == parts[1], f"parts {parts}, copy {copied}; rows {subs}")
+        files = app.export()
+        by = {}
+        for f in files:
+            m = re.search(r"_(\d+)\.ts$", f)
+            by[f] = _numbers(f)
+        got = sorted(len(v) for v in by.values())
+        t.check("60o four outputs, each with its row's pictures",
+                len(files) == 4 and got == sorted(parts + [left]),
+                f"outputs {[(os.path.basename(f), len(v)) for f, v in by.items()]} (want {sorted(parts + [left])})")
+        whole = [v for v in by.values() if len(v) != left]
+        whole.sort(key=lambda v: v[0] if v else -1)
+        joined = [n for v in whole for n in v]
+        t.check("60o the three parts read back as the source, in order",
+                joined == want_src[:len(joined)] and len(joined) == 1800,
+                f"{len(joined)} pictures; first bad at "
+                f"{next((i for i, (a, b) in enumerate(zip(joined, want_src)) if a != b), None)}")
+        cutv = [v for v in by.values() if len(v) == left]
+        mid = [v for v in whole if v and v[0] != 0 and v[-1] != 1799]
+        if cutv and mid:
+            exp = mid[0][:40] + mid[0][121:]
+            t.check("60o the copy cut across the join keeps the rest of the part",
+                    cutv[0] == exp, f"copy {cutv[0][:3]}..{cutv[0][-3:]} ({len(cutv[0])}), want {len(exp)}; "
+                    f"part spans {mid[0][0]}..{mid[0][-1]}")
+        else:
+            t.check("60o the copy cut across the join keeps the rest of the part", False,
+                    f"no cut output or no middle part: {[len(v) for v in by.values()]}")
+        for f in files:
+            os.remove(f)
+
+
+SCENARIOS.append(overlap_rows_60)
+
+
+def switch_back_cancel_60(cfg, t):
+    """(60th pass, waits; EXTRA: makes a 23 MB ordinary .ts read slowly.) A
+    transport stream cut by hand during its walk (as from a share), another
+    row double-clicked -- the window waits on the first row (p5fix) -- then
+    the FIRST row double-clicked again (changed one's mind: the window never
+    left it), and キャンセル answered yes. What キャンセル drops is the visit of
+    the row on screen, which began before the cut: the first row must be
+    written whole. The list took the second press of the first row as a NEW
+    visit beginning with the cut the window had reported, so キャンセル put
+    the cut back. An ordinary (not cat) .ts: 0.9.2 never waited here."""
+    d = os.path.join(cfg.work, "w60")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "w60slow.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "w60other.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "switch_back_cancel_60", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "w60slow.ts", 250_000)
+    with app:
+        _p5_open_walking(app, 1, "w60slow.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        app.to_list()
+        time.sleep(0.4)
+        app.s.double_click("#cliplist > li:nth-child(1) .nm")
+        time.sleep(0.8)
+        app.to_editor()
+        on = app.state()["title"]
+        t.check("60w back: the cut made during the walk, the switch waited, back on the first row",
+                mid and now and "w60slow.ts" in on, f"walking {mid}, seen {seen}, waiting {now}, title {on!r}")
+        app.s.click("#editor-cancel")
+        asked = app.answer(True, timeout=5)
+        app.gone(30)
+        os.remove(flag)
+        app.export(timeout=600)
+        got = _p5_output(app, 1)
+        t.check("60w back: the row whose visit キャンセル threw away is written whole",
+                got == [m(k) for k in range(1800)],
+                f"asked {asked}, got {None if got is None else len(got)} pictures (want 1800)")
+        got2 = _p5_output(app, 2)
+        t.check("60w back: the other row is written whole", got2 is not None and len(got2) == 240,
+                f"got {None if got2 is None else len(got2)}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(switch_back_cancel_60)
+
+
+def remove_left_owed_60(cfg, t):
+    """(60th pass, p3check; EXTRA: makes a 23 MB ordinary .ts read slowly.)
+    The maintainer's remove question on a row the LIST has moved on from: a
+    transport stream cut by hand during its walk, another row double-clicked
+    (the window waits on the first row), then the first row taken out of the
+    list (asked, answered yes), キャンセル answered yes in the window, and the
+    row put back with 削除を元に戻す. The question promises the row comes back
+    as the visit found it: written whole. Only the row the window was on was
+    put back so; this one kept its last report (the cut, on the outline's
+    clock on an overlap cat), which キャンセル in the window no longer found."""
+    d = os.path.join(cfg.work, "w60")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "w60lslow.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "w60lother.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "remove_left_owed_60", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "w60lslow.ts", 250_000)
+    with app:
+        _p5_open_walking(app, 1, "w60lslow.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        app.to_list()
+        time.sleep(0.4)
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        asked = app.answer(True)
+        wait_for("one row", lambda: app.rows() == 1, 10)
+        left = app.s.js("return [...document.querySelectorAll('#cliplist > li .nm')].map(e => e.textContent).join('|')"
+                        " + ' undo ' + document.getElementById('undo-remove').disabled")
+        t.check("60r left: the cut made during the walk, the switch waited, the remove asked",
+                mid and now and asked, f"walking {mid}, seen {seen}, waiting {now}, asked {asked}, left {left}")
+        if app.editor():
+            app.to_editor()
+            app.s.click("#editor-cancel")
+            app.answer(True, timeout=5)
+        app.gone(30)
+        os.remove(flag)
+        app.to_list()
+        t.check("60r left: 削除を元に戻す offered after the window went", not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), app.s.js(
+            "return [...document.querySelectorAll('#cliplist > li .nm')].map(e => e.textContent).join('|')"))
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("the row again", lambda: app.rows() == 2, 10)
+        time.sleep(0.5)
+        wrote = app.export(timeout=600)
+        got = _p5_output(app, 1)
+        t.check("60r left: the row taken out and put back is as the visit found it (written whole)",
+                got == [m(k) for k in range(1800)],
+                f"got {None if got is None else len(got)} pictures (want 1800); "
+                f"written {[os.path.basename(x) for x in wrote]}")
+        got2 = _p5_output(app, 2)
+        t.check("60r left: the other row is written whole", got2 is not None and len(got2) == 240,
+                f"got {None if got2 is None else len(got2)}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(remove_left_owed_60)
+
+
+def _p4c_mp4(d, name, secs=60):
+    """An ordinary numbered .mp4 (30 a second, sound): a phone's or an
+    editor's file, which the walk-owed rules must never touch."""
+    out = os.path.join(d, name)
+    if not os.path.exists(out):
+        part = out + ".part.mp4"
+        _m50_ff(["-f", "lavfi", "-i", f"sine=frequency=440:duration={secs}:sample_rate=48000",
+                 "-filter_complex", _num_graph(640, 360, 30, secs), "-map", "[v]", "-map", "0:a"]
+                + M59_X264 + ["-c:a", "aac", "-b:a", "96k", "-shortest", part])
+        os.replace(part, out)
+    return out
+
+
+def _p4c_ready(app, n, timeout=300):
+    """Until row `n` has been read by the list (分割 offered on it)."""
+    app.to_list()
+    app.s.click(f"#cliplist > li:nth-child({n}) .nm")
+    wait_for(f"row {n} read", lambda: app.s.js(
+        "return !document.getElementById('divide-clip').disabled"), timeout)
+
+
+def _p4c_remove_all(app):
+    """Ctrl+A and クリップ削除 in the list; whether a question came (answered
+    yes)."""
+    app.to_list()
+    app.s.click("#cliplist > li:nth-child(1) .nm")
+    app.s.keys("Control+a")
+    wait_for("クリップ削除", lambda: not app.s.js(
+        "return document.getElementById('remove-clip').disabled"), 15)
+    app.s.click("#remove-clip")
+    asked = app.answer(True, timeout=3)
+    wait_for("no rows", lambda: app.rows() == 0, 10)
+    return asked
+
+
+def _p4c_undo(app, n):
+    app.to_list()
+    wait_for("削除を元に戻す", lambda: not app.s.js(
+        "return document.getElementById('undo-remove').disabled"), 15)
+    app.s.click("#undo-remove")
+    wait_for("the rows again", lambda: app.rows() == n, 10)
+    time.sleep(0.5)
+
+
+def remove_undo_plain_60(cfg, t):
+    """(60th pass, p4check.) The remove question must never touch a row that
+    does not owe a walk: an ordinary .mp4 cut and handed over with OK, and an
+    ordinary .ts the list had already read, opened, its walk landed, cut with
+    the editor still up. Both rows taken out together (Ctrl+A, クリップ削除):
+    nothing is asked, the editor goes, and 削除を元に戻す puts both back with
+    their cuts, as 0.9.3 did -- each written without the pictures cut."""
+    d = os.path.join(cfg.work, "w60")
+    os.makedirs(d, exist_ok=True)
+    mp4 = _p4c_mp4(d, "rp60.mp4")
+    ts = _p3h_make(d, "rp60.ts", [(0, None)], secs=60)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "remove_undo_plain_60", [{"path": mp4}, {"path": ts}])
+    with app:
+        _p4c_ready(app, 1)
+        _p4c_ready(app, 2)
+        app.open_row(1, "rp60.mp4")
+        _walk_landed(app, 300)
+        app.cut(600, 629)
+        time.sleep(0.6)
+        app.ok()
+        app.gone(30)
+        app.open_row(2, "rp60.ts")
+        _walk_landed(app, 300)
+        app.cut(900, 929)
+        time.sleep(0.6)
+        plan = app.state()["plan"]
+        asked = _p4c_remove_all(app)
+        app.gone(30)
+        _p4c_undo(app, 2)
+        t.check("60p plain: no question for rows that owe no walk (.mp4, walked .ts)",
+                not asked, f"asked {asked}; plan line at the remove {plan!r}")
+        app.export(timeout=600)
+        _p5_cmp(t, "60p plain: the .mp4 put back keeps its cut", _p5_output(app, 1),
+                [m(k) for k in range(1800) if not 600 <= k <= 629])
+        _p5_cmp(t, "60p plain: the walked .ts put back keeps the cut made with the editor up",
+                _p5_output(app, 2), [m(k) for k in range(1800) if not 900 <= k <= 929])
+
+
+EXTRA.append(remove_undo_plain_60)
+
+
+def remove_mixed_owed_60(cfg, t):
+    """(60th pass, p4check; EXTRA: makes a 23 MB ordinary .ts read slowly.)
+    One removal of two rows, only one of which owes its walk: an ordinary
+    .mp4 cut and handed over with OK, and a transport stream cut by hand
+    during its (slow) walk with the editor still up on it. Asked (the .ts
+    owes it), answered yes, 削除を元に戻す: the .ts comes back as its visit
+    found it (written whole), the .mp4 with its cut exactly as 0.9.3 put it
+    back -- the reset must not reach a row that owes nothing."""
+    d = os.path.join(cfg.work, "w60")
+    os.makedirs(d, exist_ok=True)
+    mp4 = _p4c_mp4(d, "rp60.mp4")
+    path = _p3h_make(d, "w60mslow.ts", [(0, None)], rate="3M", secs=60)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "remove_mixed_owed_60", [{"path": mp4}, {"path": path}])
+    flag = _p6_slow(cfg, app, "w60mslow.ts", 250_000)
+    with app:
+        _p4c_ready(app, 1)
+        app.open_row(1, "rp60.mp4")
+        _walk_landed(app, 300)
+        app.cut(600, 629)
+        time.sleep(0.6)
+        app.ok()
+        app.gone(30)
+        _p5_open_walking(app, 2, "w60mslow.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        asked = _p4c_remove_all(app)
+        app.gone(30)
+        os.remove(flag)
+        _p4c_undo(app, 2)
+        t.check("60m mixed: the cut made during the walk, the removal asked", mid and asked,
+                f"walking {mid}, asked {asked}")
+        # Taken out while the list's own walk read it, it comes back to be
+        # read again (解析待ち), and a run writes only rows that are read.
+        _p4c_ready(app, 2)
+        rows = app.s.js("return [...document.querySelectorAll('#cliplist > li')].map(e => e.innerText"
+                        ".replace(/\\s+/g, ' ')).join(' | ')")
+        wrote = app.export(timeout=600)
+        note = app.s.js("return document.getElementById('out-note').textContent")
+        _p5_cmp(t, "60m mixed: the .mp4 put back keeps its cut", _p5_output(app, 1),
+                [m(k) for k in range(1800) if not 600 <= k <= 629])
+        got = _p5_output(app, 2)
+        t.check("60m mixed: the .ts that owed its walk comes back as its visit found it (whole)",
+                got == [m(k) for k in range(1800)],
+                f"got {None if got is None else len(got)} (want 1800); written "
+                f"{[os.path.basename(x) for x in wrote]}; rows {rows!r}; note {note!r}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(remove_mixed_owed_60)
+
+
+def remove_switch_target_60(cfg, t):
+    """(60th pass, p4check; EXTRA: the 1 GB overlap cat of
+    overlap_cat_walk_59, read at 3 MB/s until the removal.) An overlap cat
+    only the walk finds, cut by hand during the walk, another row
+    double-clicked (the window waits on the cat), and then THAT other row --
+    the one the list now calls the editor's -- taken out of the list. The
+    cat owes its walk; the output must leave out the pictures the editor
+    cut (or the cut must be gone the way the window's own questions put it),
+    never other pictures."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    small = _p3h_make(d, "p5small.ts", [(0, None)], secs=8)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    app = App(cfg, "remove_switch_target_60", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        app.to_list()
+        time.sleep(0.4)
+        app.s.click("#cliplist > li:nth-child(2) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        asked = app.answer(True, timeout=3)
+        wait_for("one row", lambda: app.rows() == 1, 10)
+        time.sleep(3)
+        up = app.editor() is not None
+        on = ""
+        if up:
+            app.to_editor()
+            on = app.state()["title"]
+        t.check("60s target: cut during the walk, the switch waited, the target removed",
+                mid and now, f"walking {mid}, seen {seen}, waiting {now}, asked {asked}, editor up after {up}")
+        t.check("60s target: the window stays on the row it waits on", up and "ovlwalk.ts" in on,
+                f"up {up}, title {on!r}")
+        os.remove(flag)
+        if app.editor():
+            app.to_editor()
+            _walk_landed(app, 900)
+            time.sleep(1.5)
+            if app.editor():
+                app.ok()
+                app.gone(60)
+        _p4c_ready(app, 1, 900)
+        app.export(timeout=1200)
+        got = _p5_output(app, 1)
+        cut = [m(k) for k in range(total) if not f <= k <= f + 29]
+        whole = [m(k) for k in range(total)]
+        t.check("60s target: the cat is written without the pictures cut (or whole), never others",
+                got in (cut, whole),
+                f"got {None if got is None else len(got)}; = cut {got == cut}, = whole {got == whole}; "
+                f"first diff from cut {[(k, a, b) for k, (a, b) in enumerate(zip(got or [], cut)) if a != b][:3]}")
+
+
+EXTRA.append(remove_switch_target_60)
+
+
+def remove_switch_target_cancel_60(cfg, t):
+    """(60th pass, p4check; EXTRA: makes a 23 MB ordinary .ts read slowly.)
+    As remove_switch_target_60, then キャンセル (yes) in the window that
+    stayed: what it throws away is the visit of the row it waits on, which
+    began before the cut -- that row is written whole, the other row is gone."""
+    d = os.path.join(cfg.work, "w60")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "w60tslow.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "w60tother.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    app = App(cfg, "remove_switch_target_cancel_60", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "w60tslow.ts", 250_000)
+    with app:
+        _p5_open_walking(app, 1, "w60tslow.ts")
+        app.cut(600, 629)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        app.to_list()
+        time.sleep(0.4)
+        app.s.click("#cliplist > li:nth-child(2) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        asked = app.answer(True, timeout=3)
+        wait_for("one row", lambda: app.rows() == 1, 10)
+        time.sleep(1.5)
+        up = app.editor() is not None
+        t.check("60sc target: cut during the walk, the switch waited, the target removed, the window stays",
+                mid and now and up, f"walking {mid}, seen {seen}, waiting {now}, asked {asked}, up {up}")
+        if up:
+            app.to_editor()
+            app.s.click("#editor-cancel")
+            app.answer(True, timeout=5)
+        app.gone(30)
+        os.remove(flag)
+        _p4c_ready(app, 1)
+        wrote = app.export(timeout=600)
+        got = _p5_output(app, 1)
+        t.check("60sc target: キャンセル puts the row it waited on back as the visit found it (whole)",
+                got == [m(k) for k in range(1800)],
+                f"got {None if got is None else len(got)} (want 1800); written {[os.path.basename(x) for x in wrote]}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(remove_switch_target_cancel_60)
+
+
+def stale_hold_60(cfg, t):
+    """(60th pass, tauri.) The editor's cross held for the walk
+    (EDITOR_HOLDS, set by the page through hold_editor_close) must never be
+    left holding a window nobody answers for. Set behind the page's back on
+    an ordinary row whose walk has landed (nothing owed): the cross still
+    closes the window, the page answering editor-close-asked itself. Set and
+    then the page put up again (location.reload): the new page lets go of it
+    as it loads, and the cross closes the window."""
+    for name, reload in (("live", False), ("reload", True)):
+        with App(cfg, f"stale_hold_60_{name}", clips(cfg)) as app:
+            app.open_row(1, "a.ts")
+            _walk_done(app)
+            app.to_editor()
+            app.s.js("return window.__TAURI__.core.invoke('hold_editor_close', {hold: true})")
+            if reload:
+                app.s.js("location.reload()")
+                time.sleep(1.0)
+                app.editor_ready("a.ts")
+            time.sleep(0.5)
+            close_by_cross(app)
+            try:
+                wait_for("the editor to go", lambda: app.editor() is None, 15, 0.2)
+                gone = True
+            except Failure:
+                gone = False
+            t.check(f"60t a stale cross hold ({name}): the cross still closes the editor", gone,
+                    f"editor {'gone' if gone else 'still up'}")
+
+
+SCENARIOS.append(stale_hold_60)
+
+
+def flat_lane_cost_60(cfg, t):
+    """(60th pass, tauri.) What the 59th's unopened_source adds to the list's
+    quiet lane on an ORDINARY broadcast .ts the walk lane has been over (its
+    seek index kept): one scan_cached from that index. Measured as the time of
+    the same index_clip on the ready row, beside the quiet pass itself and the
+    bytes the GUI read for it. Informational: the check passes unless the
+    lane fails or reads more than twice the file."""
+    long = os.path.expanduser("~/media/terrestrial_nhke.ts")
+    if not os.path.exists(long):
+        t.check("60t flat lane cost NOT REACHED: no terrestrial_nhke.ts", True, "")
+        return
+
+    def rchar(pid):
+        try:
+            with open(f"/proc/{pid}/io") as f:
+                return int(next(l for l in f if l.startswith("rchar")).split()[1])
+        except (OSError, StopIteration, ValueError):
+            return 0
+
+    with App(cfg, "flat_lane_cost_60", [{"path": long}]) as app:
+        _p7_row_ready(app, 1, 600)
+        pid = app.gui_pid()
+        timed = ("const t0 = performance.now(); window.__c60 = null;"
+                 " window.__TAURI__.core.invoke(arguments[0], arguments[1])"
+                 ".then((r) => { window.__c60 = [performance.now() - t0, r && r.runs ? r.runs.length : -1]; },"
+                 " (e) => { window.__c60 = [performance.now() - t0, String(e)]; });")
+        got = {}
+        for what, cmd, args in (
+                ("index", "index_clip", {"path": long, "keeps": [], "plays": []}),
+                ("outline", "clip_outline", {"path": long}),
+                ("quiet", "detect_quiet_at", {"path": long, "thresholdDb": -50, "minSeconds": 0.5}),
+                ("quiet again (cached answer)", "detect_quiet_at",
+                 {"path": long, "thresholdDb": -50, "minSeconds": 0.5})):
+            before = rchar(pid)
+            app.s.js(timed, cmd, args)
+            r = wait_for(what, lambda: app.s.js("return window.__c60"), 900, 0.2)
+            got[what] = (r[0] / 1000.0, r[1], (rchar(pid) - before) / os.path.getsize(long))
+        say = "; ".join(f"{k} {v[0]:.2f} s ({v[1]}) read {v[2]:.2f} x" for k, v in got.items())
+        q = got["quiet"]
+        t.check("60t the quiet lane on an ordinary indexed .ts (cost of the index read beside it)",
+                isinstance(q[1], int) and q[2] < 2.0, say)
+
+
+EXTRA.append(flat_lane_cost_60)
+
+
+def marks_save_during_walk_60(cfg, t):
+    """(60th pass, waits; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s until the files are written.) An overlap cat only the walk
+    finds, cut and marked by hand during the walk, and its Trim line
+    (Ctrl+Shift+H) and .keyframe (Ctrl+H) written while the walk is still
+    reading: both count pictures in file order, as they do once the walk has
+    landed (`trimBody` / `markNumbers`), so what is written during the walk
+    must be what is written again after it lands with nothing done between.
+    Written during the walk they counted on the outline's clock, and every
+    number past the join named the picture as far before it as the dropped
+    copy was long."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    side = path[:-3] + ".keyframe"
+    trim = path + ".trim.avs"
+    for f_ in (side, trim):
+        if os.path.exists(f_):
+            os.remove(f_)
+    f = 14400
+
+    def written(keys, to):
+        try:
+            return _p4_write_back(app, to, keys)
+        except OSError as e:
+            return f"<{e}>"
+
+    app = App(cfg, "marks_save_during_walk_60", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    try:
+        with app:
+            app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+            _p5_open_walking(app, 1, "ovlwalk.ts", path)
+            app.cut(f, f + 29)
+            app.goto(f + 600)
+            app.s.keys("k")
+            time.sleep(0.5)
+            mid = _p5_walking(app)
+            trim1 = written("Control+Shift+h", trim)
+            said1 = app.state()["status"] or ""
+            key1 = written("Control+h", side)
+            said2 = app.state()["status"] or ""
+            still = _p5_walking(app)
+            # Refused during the walk (60th pass, mainjs: `saveMarks` while
+            # `owesWalk`) is right too: nothing written, and said.
+            refused = "解析が終わるまで保存できません"
+            if trim1.startswith("<") and refused in said1:
+                trim1 = None
+            if key1.startswith("<") and refused in said2:
+                key1 = None
+            os.remove(flag)
+            _walk_landed(app, 900)
+            time.sleep(1.5)
+            trim2 = written("Control+Shift+h", trim)
+            key2 = written("Control+h", side)
+            t.check("60w marks: cut, marked and both files written during the (slow) walk", mid and still,
+                    f"walking at the cut {mid}, after the writes {still}")
+            t.check("60w marks: the Trim line written during the walk is the one written after it lands"
+                    " (or refused, saying so)",
+                    trim1 is None or trim1 == trim2, f"during {trim1!r}, after {trim2!r}")
+            t.check("60w marks: the .keyframe written during the walk is the one written after it lands"
+                    " (or refused, saying so)",
+                    key1 is None or key1 == key2, f"during {key1!r}, after {key2.split()!r}")
+            app.escape(discard=True, expect_dialog=True)
+            app.gone()
+    finally:
+        for f_ in (side, trim):
+            if os.path.exists(f_):
+                os.remove(f_)
+
+
+EXTRA.append(marks_save_during_walk_60)
+
+
+def remove_undo_clock_60(cfg, t):
+    """(60th pass, waits; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s until the row is taken out.) remove_undo_owed_60 judged by
+    the pictures: an overlap cat only the walk finds, cut by hand during the
+    walk, the row taken out of the list (which closes the editor without
+    waiting: the list's own close is never held) and put back with
+    削除を元に戻す. Its cut came to the list on the outline's clock, which past
+    the join names the pictures as far before as the dropped copy is long.
+    Opened again, walked to the end, OK, and written: the output must leave
+    out the pictures the editor cut, nothing else."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    f = 14400
+    app = App(cfg, "remove_undo_clock_60", [{"path": path}])
+    flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+    with app:
+        _p5_open_walking(app, 1, "ovlwalk.ts", path)
+        app.cut(f, f + 29)
+        time.sleep(0.5)
+        mid = _p5_walking(app)
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        # (60th, p2gui; the maintainer's decision) Asked first: answered no,
+        # the row and the editor stay; answered yes, the row goes, and what
+        # 削除を元に戻す puts back is the row as the visit found it (no cut),
+        # never the cut on the outline's clock.
+        no = app.answer(False)
+        time.sleep(1.0)
+        kept = app.rows() == 1 and app.editor()
+        t.check("60w remove clock: asked, and No keeps the row and the editor", no and kept,
+                f"asked {no}, rows {app.rows()}, editor {bool(app.editor())}")
+        app.s.click("#remove-clip")
+        yes = app.answer(True)
+        wait_for("no rows", lambda: app.rows() == 0, 10)
+        app.gone(30)
+        os.remove(flag)
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("the row again", lambda: app.rows() == 1, 10)
+        time.sleep(0.5)
+        t.check("60w remove clock: asked again, Yes took the row out", yes, f"asked {yes}")
+        t.check("60w remove clock: the cut was made during the walk", mid, f"walking {mid}")
+        app.open_row(1, "ovlwalk.ts", wait=False)
+        wait_for("the editor window", app.editor, 60)
+        app.to_editor()
+        _walk_landed(app, 900)
+        time.sleep(1.5)
+        app.ok()
+        app.gone(60)
+        app.export(timeout=1200)
+        got = _p5_output(app, 1)
+        want = [m(k) for k in range(total)]
+        _p5_cmp(t, "60w remove clock: the row put back is as the visit found it (whole, nothing on the outline's clock)", got, want)
+
+
+EXTRA.append(remove_undo_clock_60)
+
+
+def still_during_walk_60(cfg, t):
+    """(60th pass, tauri.) フレーム画像保存 (Shift+P / ≡) pressed while the
+    editor walks an overlap cat only the walk finds (two reservations of one
+    channel, 0-70 s and 50-120 s of one numbered broadcast, read slowly as
+    from a share). The stage shows broadcast picture n at frame n during the
+    walk and after it; the still written must be the picture on the stage.
+    save_frame reads the time it is handed on the walk's joined clock
+    (scan_cached, or the open once it lands), while the window hands the
+    playhead on the outline's -- the broadcast's -- clock, which differs by
+    the dropped overlap after the join. Then the same once the walk has
+    landed, which must agree."""
+    d = os.path.join(cfg.work, "p60tauri")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "p60still.ts", [(0, 70), (50, None)], secs=120)
+    h, f = 360, 3000
+    app = App(cfg, "still_during_walk_60", [{"path": path}])
+    flag = _p6_slow(cfg, app, "p60still.ts", 250_000)
+    to = os.path.join(app.dir, "still60.png")
+    with app:
+        _p5_open_walking(app, 1, "p60still.ts", path)
+        app.goto(f)
+        shown = _shown_number(app, h)
+        mid = _p5_walking(app)
+        pid = app.gui_pid()
+        rc = lambda: int(next(l for l in open(f"/proc/{pid}/io") if l.startswith("rchar")).split()[1])  # noqa: E731
+        r0, t0 = rc(), time.time()
+        still = _still_number(app, to, h, 600)
+        took, read = time.time() - t0, (rc() - r0) / os.path.getsize(path)
+        late = _p5_walking(app)
+        t.check("60t a still saved during the walk of an overlap cat is the picture on the stage",
+                still == shown == f,
+                f"stage {shown}, still {still} (want {f}); walking at the press {mid}, after the save {late};"
+                f" the save took {took:.1f} s, the GUI read {read:.2f} x the file meanwhile")
+        os.remove(flag)
+        _walk_landed(app, 600)
+        app.goto(f)
+        shown2 = _shown_number(app, h)
+        still2 = _still_number(app, to, h)
+        t.check("60t ...and once the walk has landed", still2 == shown2 == f,
+                f"stage {shown2}, still {still2} (want {f})")
+
+
+EXTRA.append(still_during_walk_60)
+
+
+def cross_at_landing_60(cfg, t):
+    """(60th pass, mainjs; EXTRA: the 1 GB overlap cat of overlap_cat_walk_59,
+    read at 3 MB/s until just after the cut.) An overlap cat only the walk
+    finds, cut by hand during the walk -- the list's copy of the edit says the
+    walk is owed (`walkOwed`) -- and the title bar's cross pressed the moment
+    the walk lands, not before it. The cross is held only while the walk is
+    owed (`tellHold`); on the 0.9.3 build the hold was let go at the landing
+    while the report that moves the cut onto the joined clock still waited on
+    `sync`'s 150 ms debounce, the window went without it, and the run left out
+    the pictures 1804 pictures before the ones cut. The run must leave out
+    the pictures the editor cut. Tried `M60_TRIES` times (default 3)."""
+    d = os.path.join(cfg.work, "p3hole")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "ovlwalk.ts", [(0, 350), (290, None)], rate="12M", secs=600, cbr=True)
+    total = 18000
+    m = lambda n: n % 4096  # noqa: E731
+    tries = int(os.environ.get("M60_TRIES", "3"))
+    for k in range(tries):
+        f = 14400 + 300 * k
+        app = App(cfg, f"cross_at_landing_60_{k}", [{"path": path}])
+        flag = _p6_slow(cfg, app, "ovlwalk.ts", 3_000_000)
+        with app:
+            _p5_open_walking(app, 1, "ovlwalk.ts", path)
+            app.cut(f, f + 29)
+            # Past the report's debounce: the list holds the owed report.
+            time.sleep(0.5)
+            mid = _p5_walking(app)
+            os.remove(flag)
+            # The landing: the info line counts the access points.
+            end, landed = time.time() + 900, False
+            while time.time() < end and not landed:
+                landed = app.s.js(
+                    "const e = document.getElementById('info'); return !!e && /^[^:]+:\\s*\\d/.test(e.innerText);")
+            gap = time.time()
+            close_by_cross(app)
+            gap = time.time() - gap
+            app.gone(60)
+            t.check(f"60 cross {k}: cut during the walk, cross at its landing", mid and landed,
+                    f"walking {mid}, landed {landed}, the cross took {gap * 1000:.0f} ms")
+            # The row is ready once the list's own pass has been over it.
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 900, 0.2)
+            app.export(timeout=1200)
+            want = [m(n) for n in range(total) if not f <= n <= f + 29]
+            _p5_cmp(t, f"60 cross {k}: the run leaves out the pictures the editor cut", _p5_output(app, 1), want)
+
+
+EXTRA.append(cross_at_landing_60)
 
 
 if __name__ == "__main__":

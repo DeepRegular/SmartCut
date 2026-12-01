@@ -149,9 +149,17 @@ function tellHold() {
   // walk was owed (`walkOwed` in `captureEdit`): told once it no longer is,
   // which nothing else need report -- a walk that failed, or landed with
   // nothing to move.
+  //
+  // Sent now rather than on `sync`'s debounce: the hold is let go below in
+  // the same breath, and a cross pressed in the 150 ms after the landing
+  // closed the window before the report went -- the list kept the one on the
+  // outline's clock, and the run took other pictures past each join.
   if (walkOwedSaid && !owesWalk() && !leaving) {
     walkOwedSaid = false;
-    sync();
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    const state = captureEdit();
+    if (state && emit) emit("editor-state", state);
   }
   const want = owesWalk() || walkWait !== null;
   if (want !== heldClose && invoke) {
@@ -6594,6 +6602,16 @@ async function saveMarks(kind, ask) {
     el("status").textContent = marksDue && !walkFailed ? tr("marks.notRead") : owedSaid(false);
     return;
   }
+  // Nor a Trim line or a `.keyframe` of a transport stream cut by hand
+  // before its walk landed (`owesWalk`): its numbers count pictures on the
+  // outline's clock, and where the walk finds recordings joined end to end
+  // every one past a join named a picture as far before it as the overlap
+  // was long. Asked here, after the questions above, which the walk can land
+  // under. A `.cm.json` is a detection's, on the walk's clock already.
+  if (kind !== "cm" && owesWalk()) {
+    el("status").textContent = tr("marks.walkOwed");
+    return;
+  }
   // The backend refuses the recording it has open, and until the walk lands
   // that is the recording before this one, or nothing: a name typed over
   // this one's in that wait was written over it. The name as it stands is
@@ -9319,9 +9337,16 @@ async function saveStill() {
   // left's and the name offered the new one's. See `saveMarks`.
   if (!src || swapping || !dialog || savingStill) return;
   if (playing) stopPlay();
-  const at = playhead;
+  let at = playhead;
   const gen = openGen;
   const path = src.path;
+  // The recording as the outline read it, where the walk has not landed:
+  // the playhead is on the clock the file states, and the frame is read on
+  // the walk's (`save_frame` waits for it). Where the walk finds recordings
+  // of one channel joined end to end, the picture on the stage is as far on
+  // as the overlap before it was long (`rejoinedOnto`); taken as it was, the
+  // still saved during the walk was another picture.
+  const outline = walked() ? null : src;
   let ext = "png";
   let dir = null;
   try {
@@ -9357,6 +9382,14 @@ async function saveStill() {
     const appended = !isStillExt(stillExt(picked));
     const to = appended ? `${picked}.${ext}` : picked;
     el("status").textContent = tr("still.saving");
+    if (outline) {
+      while (gen === openGen && src === outline && walkFailed === null) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (gen !== openGen) return;
+      const move = src !== outline && src.path === path ? rejoinedOnto(outline, src) : null;
+      if (move) at = move(at);
+    }
     let size;
     try {
       size = await invoke("save_frame", { path, time: at, output: to, fresh: appended });
@@ -10406,6 +10439,17 @@ if (listen) {
       // only this once: dropped here, the band and the marks stayed away
       // until the row was opened again.
       if (cm) lateOpen = ev.payload;
+      // And where this row is the one the window waits on while another row
+      // asked for in that wait is pending (`switchAsked`): that switch is
+      // dropped (`opensAsked`), and the window never left this row. The list
+      // took the press as a new visit, starting from this row's last report
+      // -- キャンセル then kept the cut it threw away. Told it is the same
+      // visit (`editor-stay`), and nothing is left for `cancelEdit` to send
+      // back about the dropped row.
+      if (walkWait && switchAsked !== null && switchAsked !== id && editId === id) {
+        switchAsked = null;
+        if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+      }
       return;
     }
     // Whether this open is what put the recording up, which decides whether

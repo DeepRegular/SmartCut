@@ -935,6 +935,8 @@ pub fn differences_near(src: &Source, at: f64, window: f64) -> Result<Vec<(f64, 
         .find(|p| p.time <= from + 1e-9)
         .map(|p| p.time)
         .unwrap_or(0.0);
+    // Not from inside a stretch no cut writes: see [`before_the_hole`].
+    let entry = before_the_hole(src, entry);
     let until = at + window;
 
     let mut ictx = crate::input::demux(&src.input.url)?;
@@ -1161,6 +1163,35 @@ fn decode_on(
     }
 }
 
+/// The entry point a read that wants the pictures up to `entry` and on
+/// starts from: `entry` itself, unless it lies in a stretch no cut writes
+/// ([`Source::unwritten`]), and then the last one before that stretch.
+///
+/// **Two recordings of one channel whose reservations overlapped**, joined:
+/// the stretch the later one holds again is left in the file, entry points
+/// and all, and the read leaves every picture of it out (it is outside its
+/// stretch, see [`crate::preview::Stretches`]). Started on one of those
+/// points, a read met nothing before the hole: a window opening in it
+/// ([`differences_near`]) lost the picture the cut writes before the join,
+/// which the window was built to pair with the first one after it, and a
+/// scene the thumbnails found on the first entry picture after the join was
+/// searched for in the pictures after the join alone ([`refine`]) -- the
+/// change, on the pictures before it, was never seen, and the scene search
+/// stood on the join instead. A recorder's seam leaves no entry point in its
+/// hole, so nothing changes there.
+fn before_the_hole(src: &Source, entry: f64) -> f64 {
+    let tol = src.video.frame_duration() * 1e-3;
+    match src.unwritten().into_iter().find(|&(a, b)| entry >= a - tol && entry < b - tol) {
+        Some((a, _)) => src
+            .points
+            .iter()
+            .rev()
+            .find(|p| p.time < a - tol)
+            .map_or(entry, |p| p.time),
+        None => entry,
+    }
+}
+
 /// The timestamp a seek aims at to land at or before `landing`, in rebased
 /// seconds.
 ///
@@ -1222,6 +1253,8 @@ pub fn refine(src: &Source, at: f64) -> Result<f64> {
         .find(|p| p.time < at - fd / 2.0)
         .map(|p| p.time)
         .unwrap_or(0.0);
+    // Not from inside a stretch no cut writes: see [`before_the_hole`].
+    let from = before_the_hole(src, from);
     if from >= at - fd / 2.0 {
         return Ok(at);
     }

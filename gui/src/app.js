@@ -736,7 +736,22 @@ if (listen) {
   listen("editor-state", (ev) => {
     const { shown, walkOwed, ...state } = ev.payload;
     const clip = byId(state.id);
-    if (!clip) return;
+    if (!clip) {
+      // A row taken out of the list while the editor waited on its walk
+      // (the list had moved on to another row, `walkOwedRow`), whose report
+      // that the walk has landed comes while it is out: taken by the row,
+      // which 削除を元に戻す puts back as it went -- but with its cuts on
+      // the clock the walk settled, and owing nothing. Dropped, it came back
+      // owing the walk (保存 and 出力開始 refused until an editor window
+      // was opened and closed again) and with the cuts on the outline's
+      // clock, which the output then took other pictures for.
+      const gone = removedRow(state.id);
+      if (gone && gone.walkOwed && !walkOwed) {
+        gone.edit = state;
+        gone.walkOwed = false;
+      }
+      return;
+    }
     // Sent for the row on screen while the next row's open has yet to put
     // its own recording up (`showingLeft` in main.js) -- one that hangs
     // leaves the window there to be worked in. Not onto a row divided or put
@@ -967,6 +982,9 @@ if (listen) {
     if (clip !== editing && !visit) return;
     const now = JSON.parse(JSON.stringify(state));
     delete now.shown;
+    // Kept beside the edit, not in it, as `editor-state` keeps it: put back
+    // by キャンセル, it went into the row's edit and the project file.
+    delete now.walkOwed;
     const was = clip === editing ? before : visit.before;
     let next = was;
     if (!state.touched) next = now;
@@ -1061,7 +1079,10 @@ if (listen) {
     // Nothing is owed by a window that is not there: every row, not only
     // the last one it was on -- a row it waited on while the list had moved
     // on (`walkOwedRow`) may have had no word since.
+    // And the rows taken out of the list meanwhile, which 削除を元に戻す
+    // would otherwise put back owing a walk no window is left to report on.
     for (const c of clips) c.walkOwed = false;
+    for (const c of removedRows()) c.walkOwed = false;
     // The playlist's cuts, where the visit ended without the editor having
     // its say (キャンセル) and the walk landed while it was up.
     if (was) takePlays(was);
@@ -1082,6 +1103,22 @@ if (listen) {
   // reports as it goes -- it was written over the first part of the
   // division, which then held the whole recording again. The window goes
   // instead, as it does when the row it is on is taken out (`remove`).
+  // The row the window is waiting on (the walk of a transport stream cut by
+  // hand while it was walked, `walkOwedRow`), pressed again while the list
+  // had moved on to another row: the window never left it, and drops the
+  // switch it was waiting to make. The press took the row as a new visit
+  // that began from its last report -- with the cut in it -- and キャンセル
+  // then kept that cut. The visit is the one the window never left, as
+  // `editor-back` puts it back.
+  listen("editor-stay", (ev) => {
+    const { id } = ev.payload || {};
+    if (!editing || editing.id !== id) return;
+    const visit = leftVisits.get(id);
+    if (!visit) return;
+    ({ before, editedBefore, owedBack } = visit);
+    if (visit.playsOwed) editing.playsOwed = true;
+  });
+
   listen("editor-back", async (ev) => {
     const { id, failed } = ev.payload || {};
     if (!editing || editing.id !== failed) return;
@@ -2683,7 +2720,8 @@ function paintRow(clip) {
   // minutes and a count of the frames the file holds would be two different
   // clips described in one line.
   const cut = cutLength(clip);
-  const runs = cut === null ? (i ? i.duration : 0) : cut;
+  const holed = holedLength(clip);
+  const runs = cut === null ? (holed !== null ? holed : i ? i.duration : 0) : cut;
   setLine(
     li.querySelector(".sub"),
     wrong
@@ -2691,9 +2729,9 @@ function paintRow(clip) {
       : i
         ? t(cut === null ? "row.sub" : "row.subCut", {
             len: coarse(runs),
-            frames: cut === null ? i.frames : Math.round(runs * i.fps),
+            frames: cut === null && holed === null ? i.frames : Math.round(runs * i.fps),
             full: coarse(i.duration),
-            end: fmt(runs),
+            end: fmt(cut === null ? i.duration : runs),
             w: i.width,
             h: i.height,
             fps: i.fps.toFixed(2),
@@ -2874,7 +2912,7 @@ function paintTotals() {
   // total is still worth having beside it -- it is what was recorded, and the
   // difference between the two is the evening's work -- so it follows in
   // brackets, and only where something has actually been cut.
-  const total = known.reduce((n, c) => n + (cutLength(c) ?? factsOf(c).duration), 0);
+  const total = known.reduce((n, c) => n + (cutLength(c) ?? holedLength(c) ?? factsOf(c).duration), 0);
   const full = known.reduce((n, c) => n + factsOf(c).duration, 0);
   const pending = clips.length - known.length;
   el("clip-total").textContent =
@@ -3415,6 +3453,16 @@ el("droptarget").addEventListener("dblclick", (ev) => {
 /// comes along, so a duplicate costs no pass over the disc.
 function duplicate(sources) {
   const made = [];
+  // Not a row whose edit is still on the outline's clock, waiting for its
+  // walk to land in the editor (`walkOwedRow`): the walk landing moves the
+  // editor's row onto the joined clock and nothing moves the copy, which
+  // was written with its cuts as far before the pictures cut as the overlap
+  // of a cat of two reservations is long.
+  const owed = sources.find((c) => c.walkOwed);
+  if (owed) {
+    sayNote("list.copyWalkOwed", { name: clipLabel(owed) });
+    sources = sources.filter((c) => !c.walkOwed);
+  }
   for (const src of sources) {
     const copy = copyRow(src);
     // Beside the one it came from, not at the end: a duplicate is read as
@@ -3487,7 +3535,10 @@ function copyRow(src) {
 /// Whether a row can be divided now. Read through, because the divisions are
 /// put on its access points and only the walk finds those; and not the one
 /// the editor is open on, whose cuts are that window's until it closes.
-const divisible = (c) => c.state === "ready" && c !== editing;
+/// Nor one the window still waits on while the list has moved on to another
+/// row (`walkOwedRow`): its cuts are on the outline's clock until the walk
+/// lands there, and every part would have been given them (see `duplicate`).
+const divisible = (c) => c.state === "ready" && c !== editing && !c.walkOwed;
 
 /// The last way a row was divided, so that a folder of recordings is
 /// divided alike without the box being filled in each time.
@@ -3904,6 +3955,34 @@ const lanesOn = (rows) =>
     .map(([lane]) => lane);
 
 async function remove(doomed, { undoable = true } = {}) {
+  // Asked first where a row still owes the editor its walk (`walkOwedRow`):
+  // the one the window is on goes with the window, whose walk stops, so its
+  // cuts never reach the clock the walk settles -- and 削除を元に戻す put
+  // them back on the outline's, past every join as far before the pictures
+  // cut as the overlap was long. Taken out anyway, it is kept for that as
+  // the visit found it (what キャンセル gives back), which the question says.
+  const owedOut = undoable ? walkOwedRow(doomed) : null;
+  if (owedOut) {
+    const go = await dialog.ask(t("list.removeWalkOwed", { name: clipLabel(owedOut) }), {
+      title: t("list.removeWalkOwedTitle"),
+      kind: "warning",
+    });
+    if (!go) return;
+    doomed = doomed.filter((c) => clips.includes(c));
+    // Every row of these that still owes it, not only the one the window
+    // is on: a row the list has moved on from while the window waits on its
+    // walk (`switchAsked` in main.js) holds its last report, cut on the
+    // outline's clock, and its visit's start is in `leftVisits`. Kept as it
+    // was, キャンセル in the window -- which no longer finds the row --
+    // left that cut on the row, and 削除を元に戻す put it back on that clock.
+    for (const c of doomed) {
+      if (!c.walkOwed) continue;
+      const visit = c === editing ? { before, editedBefore } : leftVisits.get(c.id);
+      if (!visit) continue;
+      c.edit = visit.before;
+      c.edited = visit.editedBefore;
+    }
+  }
   const gone = new Set(doomed.map((c) => c.id));
   // Which passes to stop and whether the editor goes, settled now, before the
   // first round trip. Asked after one, a Ctrl+Z that landed in the meantime
@@ -3996,9 +4075,21 @@ async function remove(doomed, { undoable = true } = {}) {
   // window it is in has nothing left to be about -- unless it is back in the
   // list by now, or the window is on another row.
   if (leaving && editing === leaving && !clips.includes(leaving)) {
-    editing = null;
-    before = null;
-    await invoke("close_editor");
+    // Except where the window never got there: it still waits on the walk
+    // of the row before (cut by hand while walked, `walkOwedRow`), and this
+    // row was only the one asked for next. Closed, the window took that
+    // walk with it, and the row it waited on kept its cuts on the outline's
+    // clock owing nothing -- an overlap cat was written without other
+    // pictures than the ones cut. The window stays on that row instead, as
+    // when it is double-clicked again in the wait (`editor-stay`).
+    const stay = clips.find((c) => c.walkOwed && leftVisits.has(c.id));
+    if (stay) {
+      await edit(stay);
+    } else {
+      editing = null;
+      before = null;
+      await invoke("close_editor");
+    }
   }
   pump();
 }
@@ -4985,6 +5076,17 @@ function selOnPictures(clip, sel, frame) {
 function cutLength(clip) {
   if (!clip.edit || !clip.edit.cuts.length) return null;
   if (!factsOf(clip)) return null;
+  return keepsOf(clip).reduce((n, k) => n + (k.b - k.a), 0);
+}
+
+/// What a row with no cuts writes, where that is less than the file's clock:
+/// a clock no cut writes (`unwritten` -- a recorder's seam, or the copy before
+/// the join of a cat of two overlapping reservations of one channel, which
+/// the walk leaves out). Null for every other row, whose length is the
+/// file's. The row of such a cat said the overlap twice over: 1分 15秒
+/// (2260 フレーム) for a minute of 1800 pictures, written as the minute.
+function holedLength(clip) {
+  if (cutLength(clip) !== null || !factsOf(clip) || !unwrittenOf(clip).length) return null;
   return keepsOf(clip).reduce((n, k) => n + (k.b - k.a), 0);
 }
 
@@ -11376,6 +11478,17 @@ function walkOwedRow(among = clips) {
   return among.find((c) => c.walkOwed) || null;
 }
 
+/// The rows 削除を元に戻す can still put back (not a division's parts,
+/// which its own undo takes out rather than puts back).
+function removedRows() {
+  return removed.flatMap((r) => (Array.isArray(r.rows) ? r.rows.map((e) => e.clip) : []));
+}
+
+/// The row of `id` among `removedRows`, or null.
+function removedRow(id) {
+  return removedRows().find((c) => c.id === id) || null;
+}
+
 /// `walkOwedRow`, given the editor a moment to say its walk has landed: the
 /// row turns ready as the walk lands, and the editor's report that it no
 /// longer owes it follows within half a second (`tellHold` in main.js). A
@@ -11391,7 +11504,7 @@ async function walkOwedNow(among = clips) {
 /// project the window is about -- which is not true of the copy the queue is
 /// given; see `projectForQueue`. That copy is also the one caller that asks
 /// for the output settings whether or not they have been settled.
-async function putProject(path, settled = outputSettled, forRun = false) {
+async function putProject(path, settled = outputSettled, forRun = false, took = null) {
   // Nor with the row the editor is on cut by hand before its walk landed:
   // see `walkOwedRow`.
   const owed = await walkOwedNow();
@@ -11399,6 +11512,12 @@ async function putProject(path, settled = outputSettled, forRun = false) {
     sayNote("project.walkOwed", { name: clipLabel(owed) });
     return false;
   }
+  // The shape of what is written, for a caller that puts it down as saved:
+  // taken in the tick the body is, after the wait above. Taken by the
+  // caller before it, the edit the editor sent as its walk landed in that
+  // wait was in the file and not in the shape, and a `*` stood over a list
+  // that was saved.
+  if (took) took.shape = shapeOf();
   try {
     // Indented, and with the paths first in every row: a project is a plain
     // file about files, and someone who opens one in an editor to see which
@@ -11419,8 +11538,9 @@ async function writeProject(path) {
   // A cut the editor reports while the file is on its way (a share can take
   // seconds) is not in the file, and taking the shape only after the write
   // put no `*` up over it: closing the window then lost it without asking.
-  const sent = shapeOf();
-  if (!(await putProject(path))) return false;
+  const took = {};
+  if (!(await putProject(path, outputSettled, false, took))) return false;
+  const sent = took.shape;
   const moved = shapeOf() !== sent;
   projectPath = path;
   // The folder of its own is named after the project, and the project has
@@ -12778,8 +12898,8 @@ async function projectForQueue() {
     }
   }
   // What the copy holds, in the tick it is captured: see `writeProject`.
-  const sent = shapeOf();
-  if (!(await putProject(path, true, true))) {
+  const took = {};
+  if (!(await putProject(path, true, true, took))) {
     // A name just taken (`queue_temp_path` makes the file to take it) goes
     // back: an empty project in the queue's folder is nobody's.
     if (path !== tempProject) await dropQueuedCopies([{ path }]);
@@ -12803,7 +12923,7 @@ async function projectForQueue() {
   // copy is what it now has instead. Where there was a project, `writeProject`
   // has already said as much.
   if (!projectPath) {
-    savedShape = sent;
+    savedShape = took.shape;
     retitleMain();
   }
   return path;
@@ -12894,8 +13014,9 @@ async function enlistList() {
 async function overwriteQueuedJob() {
   trustListShares();
   // What the file holds, in the tick it is captured: see `writeProject`.
-  const sent = shapeOf();
-  if (!(await putProject(queuedJob, true))) return;
+  const took = {};
+  if (!(await putProject(queuedJob, true, false, took))) return;
+  const sent = took.shape;
   await touchQueuedJob(queuedJob);
   // This list is now what is on disc, wherever the title bar is pointed.
   if (projectPath === queuedJob) {

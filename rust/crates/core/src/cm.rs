@@ -258,7 +258,127 @@ pub fn find_silences_with(
     opts: &DetectOptions,
     progress: Option<Box<dyn FnMut(f64) + Send>>,
 ) -> Result<Vec<Silence>> {
-    Ok(read_sound(src, opts, false, progress)?.0)
+    let found = read_sound(src, opts, false, progress)?.0;
+    let holes = crate::logo::dropped(src);
+    if holes.is_empty() {
+        return Ok(found);
+    }
+    Ok(without_dropped(found, &holes, opts))
+}
+
+/// The silences less the earlier copy of an overlap two joined recordings
+/// both hold, which no cut writes and the editor does not show (see
+/// [`crate::logo::dropped`]): one found there was found again after the join,
+/// and one that ran on into the recording after the join was two, with a mark
+/// at the join. Taken out of the clock and put back, as the pictures' pass
+/// does.
+fn without_dropped(found: Vec<Silence>, holes: &[(f64, f64)], opts: &DetectOptions) -> Vec<Silence> {
+    folded_silences(&found, holes)
+        .into_iter()
+        .filter(|s| s.duration() + 1e-9 >= opts.min_silence)
+        .map(|s| Silence {
+            start: crate::logo::unfolded(holes, s.start),
+            end: crate::logo::unfolded(holes, s.end),
+        })
+        .collect()
+}
+
+/// The silences on the clock the kept pictures run on end to end
+/// ([`crate::logo::folded`]): what lies in a dropped stretch left out, and a
+/// silence that runs across one joined up.
+fn folded_silences(found: &[Silence], holes: &[(f64, f64)]) -> Vec<Silence> {
+    use crate::logo::folded;
+    // Each silence cut by the stretches, on the folded clock: a piece that
+    // stops where one begins ends where the pictures after it resume.
+    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    for s in found {
+        let mut from = s.start;
+        for &(a, b) in holes.iter().chain(std::iter::once(&(f64::INFINITY, f64::INFINITY))) {
+            if from >= s.end {
+                break;
+            }
+            let upto = s.end.min(a);
+            if upto > from {
+                if let (Some(x), Some(y)) = (folded(holes, from), folded(holes, upto).or_else(|| folded(holes, b))) {
+                    pieces.push((x, y));
+                }
+            }
+            from = from.max(b);
+        }
+    }
+    pieces.sort_by(|p, q| p.0.total_cmp(&q.0));
+    // Where each stretch was taken out, on the folded clock. The sound of the
+    // recording after a join can begin a few hundredths after its pictures,
+    // so a silence that runs across one is joined over that much.
+    let at: Vec<f64> = holes.iter().filter_map(|&(_, b)| folded(holes, b)).collect();
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (x, y) in pieces {
+        match out.last_mut() {
+            Some(last)
+                if x <= last.1 + 1e-6
+                    || (x - last.1 <= 0.1 && at.iter().any(|&p| p >= last.1 - 1e-6 && p <= x + 1e-6)) =>
+            {
+                last.1 = last.1.max(y)
+            }
+            _ => out.push((x, y)),
+        }
+    }
+    out.into_iter().map(|(start, end)| Silence { start, end }).collect()
+}
+
+/// [`blocks`] from the silences themselves, on a recording whose joined clock
+/// holds the earlier copy of an overlap ([`crate::logo::dropped`]): read on
+/// the clock the kept pictures run on, so that a break the overlap cut in two
+/// is one chain of junctions rather than two that the overlap's length puts
+/// off the grid -- and the seconds of it the later copy carries are not left
+/// as programme. Every other recording is read exactly as [`blocks`] reads it.
+pub fn blocks_in(
+    src: &crate::Source,
+    silences: &[Silence],
+    opts: &DetectOptions,
+    min_score: f64,
+) -> Vec<Block> {
+    let holes = crate::logo::dropped(src);
+    if holes.is_empty() {
+        return blocks(&candidates(silences, opts), opts, min_score);
+    }
+    let folded: Vec<Silence> = folded_silences(silences, &holes)
+        .into_iter()
+        .filter(|s| s.duration() + 1e-9 >= opts.min_silence)
+        .collect();
+    let mut out = blocks(&candidates(&folded, opts), opts, min_score);
+    for b in &mut out {
+        b.start = crate::logo::unfolded(&holes, b.start);
+        b.end = crate::logo::unfolded(&holes, b.end);
+    }
+    out
+}
+
+/// [`blocks_from_resets`] on a recording whose joined clock holds the earlier
+/// copy of an overlap, for the reason [`blocks_in`] gives: the marks in the
+/// dropped stretch are left out and the rest read on the clock the kept
+/// pictures run on, so the marks either side of the join stand their
+/// broadcast's own 15 seconds apart.
+pub fn blocks_from_resets_in(src: &crate::Source, resets: &[f64], duration: f64) -> Vec<Block> {
+    resets_over(&crate::logo::dropped(src), resets, duration)
+}
+
+/// [`blocks_from_resets_in`], given the stretches.
+fn resets_over(holes: &[(f64, f64)], resets: &[f64], duration: f64) -> Vec<Block> {
+    if holes.is_empty() {
+        return blocks_from_resets(resets, duration);
+    }
+    let folded: Vec<f64> = resets
+        .iter()
+        .filter_map(|&t| crate::logo::folded(holes, t))
+        .collect();
+    let less: f64 = holes.iter().map(|&(a, b)| b - a).sum();
+    let mut out = blocks_from_resets(&folded, duration - less);
+    for b in &mut out {
+        b.start = crate::logo::unfolded(holes, b.start);
+        b.end = crate::logo::unfolded(holes, b.end);
+    }
+    out
 }
 
 /// The sound and the caption marks, out of one read of the recording.
@@ -655,6 +775,67 @@ pub fn blocks_from_logo(
     duration: f64,
     pictures: Option<&crate::Source>,
 ) -> Vec<Block> {
+    // **Two recordings of one channel whose reservations overlapped**, joined
+    // end to end: the earlier copy of what both hold is read by none of the
+    // passes ([`crate::logo::dropped`]), and the break is read on the clock
+    // the kept pictures run on and put back. Read on the joined clock, a
+    // break the overlap cut in two ended on a silence in that copy, or on the
+    // grid continued from its junctions, which the overlap's length put off
+    // the later copy's: the seconds of the break the later copy carries were
+    // kept as programme.
+    let dropped = pictures.map(crate::logo::dropped).unwrap_or_default();
+    if !dropped.is_empty() {
+        let mut heard: Vec<Silence> =
+            candidates.iter().map(|c| Silence { start: c.start, end: c.end }).collect();
+        heard.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let heard: Vec<Silence> = folded_silences(&heard, &dropped)
+            .into_iter()
+            .filter(|s| s.duration() + 1e-9 >= opts.min_silence)
+            .collect();
+        let cands = self::candidates(&heard, opts);
+        // An instant inside a dropped stretch is where the kept pictures
+        // resume after it.
+        let fold = |t: f64| {
+            crate::logo::folded(&dropped, t).unwrap_or_else(|| {
+                let (_, b) = dropped.iter().find(|&&(a, b)| t >= a && t < b).copied().unwrap_or((t, t));
+                crate::logo::folded(&dropped, b).unwrap_or(t)
+            })
+        };
+        let span = |v: &[(f64, f64)]| -> Vec<(f64, f64)> { v.iter().map(|&(a, b)| (fold(a), fold(b))).collect() };
+        let less: f64 = dropped.iter().map(|&(a, b)| b - a).sum();
+        let back = |t: f64| crate::logo::unfolded(&dropped, t);
+        let mut out = logo_blocks(
+            &cands,
+            &span(logo_absent),
+            &span(logo_brief),
+            opts,
+            snap,
+            duration - less,
+            pictures,
+            &back,
+        );
+        for b in &mut out {
+            b.start = back(b.start);
+            b.end = back(b.end);
+        }
+        return out;
+    }
+    logo_blocks(candidates, logo_absent, logo_brief, opts, snap, duration, pictures, &|t| t)
+}
+
+/// [`blocks_from_logo`] on one clock: `joined` puts an instant of it on the
+/// recording's, for asking the pictures.
+#[allow(clippy::too_many_arguments)]
+fn logo_blocks(
+    candidates: &[Candidate],
+    logo_absent: &[(f64, f64)],
+    logo_brief: &[(f64, f64)],
+    opts: &DetectOptions,
+    snap: f64,
+    duration: f64,
+    pictures: Option<&crate::Source>,
+    joined: &dyn Fn(f64) -> f64,
+) -> Vec<Block> {
     let mut junctions: Vec<f64> = candidates
         .iter()
         .filter(|c| c.score >= 0.6)
@@ -690,7 +871,7 @@ pub fn blocks_from_logo(
             .iter()
             .copied()
             .filter(|&t| in_reach(t))
-            .filter(|&t| crate::thumbs::cut_within(src, t, CUT_WINDOW, CUT_FLOOR).unwrap_or(true))
+            .filter(|&t| crate::thumbs::cut_within(src, joined(t), CUT_WINDOW, CUT_FLOOR).unwrap_or(true))
             .collect(),
         _ => Vec::new(),
     };
@@ -982,6 +1163,46 @@ pub fn blocks_from_resets(resets: &[f64], duration: f64) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A break the overlap cut in two, marked at every junction, is one block
+    /// that runs over the stretch no cut keeps to the last mark of the later
+    /// copy; the earlier copy's marks in that stretch are not read.
+    #[test]
+    fn resets_either_side_of_an_overlap_are_one_break() {
+        // Broadcast marks every 15 s from 600 to 750; the earlier recording
+        // stops at 752 and the later one began at 740 (12 s held twice): on
+        // the joined clock the later copy is 12 s on, from 752.
+        let broadcast: Vec<f64> = (0..11).map(|k| 600.0 + 15.0 * k as f64).collect();
+        let holes = [(740.0, 752.0)];
+        let mut joined: Vec<f64> = broadcast.iter().copied().filter(|&t| t < 752.0).collect();
+        joined.extend(broadcast.iter().filter(|&&t| t >= 740.0).map(|t| t + 12.0));
+        joined.sort_by(f64::total_cmp);
+        let plain = blocks_from_resets(&joined, 1812.0);
+        // Read as it stands the later copy's mark at 762 is a lone one.
+        assert!(plain.iter().all(|b| b.end < 752.0), "{plain:?}");
+        let out = resets_over(&holes, &joined, 1812.0);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!((out[0].start - 600.0).abs() < 1e-9 && (out[0].end - 762.0).abs() < 1e-9, "{out:?}");
+    }
+
+    /// The quiet lane leaves out what the earlier copy of an overlap holds,
+    /// and a silence running across the join is one.
+    #[test]
+    fn the_earlier_copy_of_an_overlap_is_not_quiet_twice() {
+        let opts = DetectOptions::default();
+        let holes = [(68.0, 76.4)];
+        let s = |start: f64, end: f64| Silence { start, end };
+        let out = without_dropped(
+            vec![s(10.0, 11.0), s(67.5, 69.0), s(70.0, 71.0), s(76.42, 77.0), s(90.0, 91.0)],
+            &holes,
+            &opts,
+        );
+        let got: Vec<(f64, f64)> = out.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], (10.0, 11.0));
+        assert!((got[1].0 - 67.5).abs() < 1e-9 && (got[1].1 - 77.0).abs() < 1e-9, "{got:?}");
+        assert_eq!(got[2], (90.0, 91.0));
+    }
 
     /// A planar frame of `samples` per channel, with the named positions
     /// carrying full scale on the channel given.

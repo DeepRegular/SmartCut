@@ -1138,6 +1138,7 @@ fn at_the_seams(
         return ranges.to_vec();
     }
     let eps = video.frame_duration() / 2.0;
+    let near = seam_slack(video);
     let mut out = Vec::new();
     for &(a, b) in ranges {
         let mut at = a;
@@ -1208,14 +1209,39 @@ fn at_the_seams(
         let decodes = || {
             points
                 .iter()
-                .find(|p| p.time >= at - eps)
-                .is_some_and(|p| p.time < b - eps)
+                .find(|p| p.time >= at - near)
+                .is_some_and(|p| p.time < b - near)
         };
         if !stopped && (at == a || decodes()) {
             out.push((at, b));
         }
     }
     out
+}
+
+/// How near a seam a bound counts as on it, for [`at_the_seams`]' piece
+/// behind a seam and [`past_the_seam`]'s range that begins in front of one:
+/// half a picture, which on any ordinary rate is well under a picture's
+/// worth of anything a person draws.
+///
+/// **Not on a recording of stills** ([`crate::cut::comes_as_stills`]), where
+/// half a picture is half a still: half a second at one picture a second,
+/// two and a half at a fifth. Recordings of stills joined end to end (a
+/// camera's split files, two timelapses, `cat`) lost the next recording's
+/// first picture and its sound to an OUT within half a still after the
+/// join, the earlier recording's last picture to an IN within half a still
+/// before it, and a range wholly within that of the join was refused as
+/// keeping nothing; the same pictures as one file kept them. There a bound
+/// is on a picture within the cutter's own slack, as everywhere else on
+/// such a recording ([`crate::cut::on_a_picture_slack`]): the piece behind a
+/// seam opens on its entry picture, and the piece in front of one holds the
+/// earlier recording's last picture up to the seam.
+fn seam_slack(video: &VideoInfo) -> f64 {
+    if crate::cut::comes_as_stills(video) {
+        crate::cut::on_a_picture_slack(video)
+    } else {
+        video.frame_duration() / 2.0
+    }
 }
 
 /// The seams, as the times the planner works in.
@@ -1252,7 +1278,7 @@ fn past_the_seam(
     if joins.is_empty() {
         return ranges.to_vec();
     }
-    let eps = video.frame_duration() / 2.0;
+    let eps = seam_slack(video);
     ranges
         .iter()
         .map(|&(a, b)| {
@@ -1836,6 +1862,49 @@ mod tests {
             at_the_seams(&[(5.0, 10.06)], &joins),
             vec![(5.0, 10.0), (10.0, 10.06)]
         );
+    }
+
+    /// Recordings of stills joined end to end: a bound half a still from a
+    /// join is not on it. A 1 fps camera's split files, `cat`: an OUT 0.4 s
+    /// after the join keeps the next recording's first picture, an IN 0.3 s
+    /// before it keeps the earlier one's last, and a range within half a
+    /// still either side of it keeps both -- as the same pictures in one
+    /// file do. An ordinary rate is planned as before.
+    #[test]
+    fn a_still_beside_a_join_is_kept() {
+        let broadcast = video();
+        let video = VideoInfo {
+            codec: "h264".into(),
+            frame_rate: 1.0,
+            has_b_frames: 0,
+            ..broadcast.clone()
+        };
+        assert!(crate::cut::comes_as_stills(&video));
+        let pt = |time: f64| AccessPoint {
+            time,
+            lead_start: time,
+            lead_indices: Vec::new(),
+            droppable: true,
+            pos: -1,
+            measured: true,
+        };
+        let points: Vec<AccessPoint> = (0..80).map(|i| pt(i as f64)).collect();
+        let joins = [Seam {
+            at: 1000,
+            time: 40.0,
+            ends: 40.0,
+        }];
+        let both = |r: (f64, f64)| {
+            let cut = at_the_seams(&[r], &joins, &points, &video);
+            past_the_seam(&cut, &[40.0], &points, &video)
+        };
+        assert_eq!(both((35.0, 40.4)), vec![(35.0, 40.0), (40.0, 40.4)]);
+        assert_eq!(both((39.7, 50.0)), vec![(39.7, 40.0), (40.0, 50.0)]);
+        assert_eq!(both((39.75, 40.25)), vec![(39.75, 40.0), (40.0, 40.25)]);
+        // At 29.97 the same bounds are half a picture from nothing.
+        let points: Vec<AccessPoint> = (0..80).map(|i| pt(i as f64 * 0.5)).collect();
+        let cut = at_the_seams(&[(35.0, 40.01)], &joins, &points, &broadcast);
+        assert_eq!(cut, vec![(35.0, 40.0)]);
     }
 
     /// A stretch whose sequence table claims more time than it holds

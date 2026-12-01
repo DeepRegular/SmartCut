@@ -715,6 +715,22 @@ pub fn check_placed(
                 .unwrap_or(0.0)
         })
         .collect();
+    // **Only where the frame is not stated**, or a packet holds several
+    // (TrueHD's access units): elsewhere the longest packet is the one
+    // before a hole in the sound, which an `.mp4` gives the hole's length.
+    // A cut of a size-changing broadcast splice whose sound had 0.16 s holes
+    // between its parts had its slack made 0.16 s, and a copy of it with the
+    // sound laid 0.1 s late or early was called OK.
+    let packeted: Vec<bool> = sounds
+        .iter()
+        .zip(&frames)
+        .map(|(s, &frame)| {
+            frame <= 0.0
+                || ictx.stream(s.0).is_some_and(|st| {
+                    matches!(st.parameters().id(), ff::codec::Id::TRUEHD | ff::codec::Id::MLP)
+                })
+        })
+        .collect();
     let v_tb = video.and_then(|i| ictx.stream(i)).map(|s| f64::from(s.time_base())).unwrap_or(0.0);
     // A frame of the output, by its own rate.
     let a_frame = 1.0 / frame_rate(&ictx, video, fps);
@@ -1086,7 +1102,9 @@ pub fn check_placed(
                     let (up, was) = &mut rising[k];
                     *up &= was.is_none_or(|w| p > w);
                     *was = Some(p);
-                    longest[k] = longest[k].max(packet.duration().max(0) as f64 * tb);
+                    if packeted[k] {
+                        longest[k] = longest[k].max(packet.duration().max(0) as f64 * tb);
+                    }
                 }
                 let Some(dec) = s.1.as_mut() else { continue };
                 if dec.send_packet(&packet).is_ok() {
@@ -2126,9 +2144,11 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // the source MISMATCH" on a cut whose every picture was in step with
         // its sound. Only within a frame of what was counted, and not for a
         // range that runs to the end of the file.
+        let mut spanned = false;
         let first = match cut_span(src, a, b) {
             Some((f, t)) if (f - first).abs() <= fd && (t - end).abs() <= fd && t > f => {
                 end = t;
+                spanned = true;
                 f
             }
             _ => first,
@@ -2180,9 +2200,13 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // where the range opens on it: the cut lays the sound from there
         // ([`crate::cut::sound_span`]), and a frame of one is a second or
         // more. Allowed a frame ahead, a 1 fps slide show's correct `.mp4`
-        // remuxed with its sound 0.3 s early passed.
+        // remuxed with its sound 0.3 s early passed. **Nor where the range
+        // opens on the next picture's whole fields** ([`cut_span`]'s start,
+        // which is where the cut lays the sound): `--keep 3.3-20.5` of the
+        // same show, its picture laid from 3.5, passed with the sound 0.3 s
+        // early.
         let on_screen = first <= a + crate::cut::on_a_picture_slack(&src.video);
-        let early = if crate::cut::comes_as_stills(&src.video) && on_screen { first } else { a - fd };
+        let early = if crate::cut::comes_as_stills(&src.video) && (on_screen || spanned) { first } else { a - fd };
         if held.ranges == 0 {
             for (k, spans) in sound.iter().enumerate() {
                 let from = |t: f64| {

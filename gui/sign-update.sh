@@ -20,9 +20,10 @@
 # else. A manifest pointing at an older release's signed file, or at one
 # packaging's file for another, is refused for that reason.
 set -euo pipefail
+# Read from where it was started, before the cd below.
+DIR=$(realpath -e -- "${1:?usage: $0 <release folder>}")
 cd "$(dirname "$0")"
 
-DIR=${1:?usage: $0 <release folder>}
 KEY=${SMARTCUT_UPDATE_KEY:-$HOME/.smartcut-update-key/smartcut.key}
 PUB=src-tauri/update-key.pub
 VERSION=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' src-tauri/tauri.conf.json)
