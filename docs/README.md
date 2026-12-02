@@ -24,6 +24,7 @@ If this is your first time, start with [Using the GUI](user-guide/gui.md).
 | [Working through a batch](user-guide/batch.md) | Handling a whole evening of recordings at once: the background jobs, duplicating clips, the export, and the batch tool that writes queued projects out with nobody in the room |
 | [Projects](user-guide/projects.md) | Saving a night's work to a `.scproj` and picking it up later |
 | [Using the command line](user-guide/cli.md) | Every option of the `smartcut` command |
+| [Known issues](user-guide/known-issues.md) | What does not yet work as it should in the current version, and how to get round it |
 
 ---
 

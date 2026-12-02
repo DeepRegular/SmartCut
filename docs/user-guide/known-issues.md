@@ -1,0 +1,103 @@
+# Known issues
+
+[← Documentation](../README.md) ・ [← SmartCut](../../README.md) ・ [日本語](known-issues.ja.md)
+
+What does not yet work as it should in SmartCut 0.9.5, and the way round it
+where there is one. The release notes link here rather than listing these.
+
+- A *joined recording* below is one file made by putting recordings end to end
+  with `cat` or `copy /b`, or a recorder's clip with joins inside it.
+- *A note* is a message shown with the result, in the export screen and in
+  [the run log](gui.md#the-run-log).
+
+---
+
+## Joined recordings
+
+- **Two overlapping recordings of one channel, joined**, where the overlap is
+  shorter than about 1.1-1.5 s: the pictures at the join come out mixed up, a
+  note calls it a damaged recording ("could not be placed"), and `--verify`
+  says MISMATCH. Longer overlaps are kept once.
+- Overlapping recordings that carry no broadcast time (TOT) keep the overlap
+  twice. Cut the second copy out by hand.
+- On a file of overlapping recordings, commercial, blank and silence results
+  kept from 0.9.3 can be used as they are, with the detections greyed out in
+  the ≡ menu. Press "Delete all" under
+  [Preferences > Scratch files](gui.md#scratch-files), add the recording to the
+  list again, and detect.
+- A 0.9.2 project that cut the second copy of an overlap by hand now loses that
+  stretch altogether, because the first copy is now dropped as well.
+- Joining recordings that were cut off partway through a packet loses one of
+  the parts, with a note.
+- One picture just before a join can come out broken, where the earlier
+  recording ends partway through a picture. Joins where an overlap is dropped
+  are not affected.
+- Where the clock leaps forward at a join, the gap is read as one long still,
+  and a re-encode next to it comes out very poor.
+- Recordings named `.m2t`, `.tts`, `.trp` and the like do not wait for the
+  read to finish, so cuts made on a joined one while it is still being read can
+  move. Wait for the read to end before cutting.
+- Sound-only output runs about 20 ms (one AAC frame) longer than the cut at
+  each join.
+- A range across a join has its closing transition cut down to half of the
+  part after the join, with a note.
+
+## Cutting and output
+
+- A range of MPEG-2 re-encoded across a change between 4:3 and 16:9 plays one
+  picture short in players built on FFmpeg, and `--verify` says MISMATCH.
+  FFmpeg drops one picture at such a change in the source recording too.
+- HE-AAC, or AAC that states its channels in a PCE, that changes channel count
+  inside a range: part of the sound does not play once written to `.mp4`,
+  `.mkv`, `.mov`, `.m4a` or `.mka`.
+- In a `.ts` with B pictures whose picture clock jumps ahead at a pause, a range
+  that opens after the pause can be refused with "the entry point ... was
+  passed without being met".
+- H.264 `.mxf` with B pictures made by ffmpeg: `--still` can give the
+  neighbouring picture, and a cut can lose one.
+- `.mkv` with B pictures made by ffmpeg's libxvid loses a picture at each seam.
+  `--verify` shows it.
+
+## The GUI and previews
+
+- H.264 `.mp4` or `.mkv` that send their SPS/PPS again midway can show some
+  previews broken until the thumbnails have been made past that point.
+- On a recording with damaged times, a seek index or proxy made by 0.9.0 or
+  earlier can keep later fixes from applying. "Delete all" under
+  [Preferences > Scratch files](gui.md#scratch-files) makes them again; on the
+  command line, delete the file given to `--seek-index`.
+- `--still` and `--preview` in the second half of a long still give the
+  picture after it.
+- On recordings with reception damage, the start of a commercial break can be
+  found some tens of seconds out. Check the marks
+  ([what to do when it gets one wrong](cm-detection.md)).
+
+## `--verify`
+
+- On constant-rate recordings of two pictures a second or fewer written to
+  `.ts`, and at exactly two a second written to `.mp4` as well, `--verify` can
+  call the sound OFF. The pictures can in fact sit off their sound by up to a
+  quarter of their spacing, about 0.12 s at two a second.
+- An `.mpg` holding two H.264 encodes spliced together: `--verify` calls a
+  correct cut of a range in the second one MISMATCH, and previews and stills
+  there can repeat a picture for a few frames. The cut itself is right.
+
+## Discs
+
+- A disc holding only programmes listed as an un-numbered
+  block「series」 is named after the block, not the series.
+
+## Formats that cannot be cut
+
+- H.264 or HEVC in `.avi`.
+- Bare streams with no container (`.h264` and the like).
+- Xvid or DivX `.avi` with packed B pictures.
+
+## Windows
+
+- Choosing "Sleep" for when a batch is done can hibernate the computer instead.
+
+---
+
+What SmartCut can and cannot cut in general is in
+[the known limitations](../technical/validation.md#known-limitations).

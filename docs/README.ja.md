@@ -23,6 +23,7 @@
 | [まとめて処理する](user-guide/batch.ja.md) | 一晩分の録画をまとめて片付ける方法。裏で動く処理、複製、まとめて書き出し、誰もいないあいだにプロジェクトを順に書き出すバッチ出力ツール |
 | [プロジェクト](user-guide/projects.ja.md) | 作業を `.scproj` に保存して、あとから再開する |
 | [コマンドラインで使う](user-guide/cli.ja.md) | `smartcut` コマンドの全オプション |
+| [既知の問題](user-guide/known-issues.ja.md) | 今の版でまだ正しく動かないところと、その避け方 |
 
 ---
 
