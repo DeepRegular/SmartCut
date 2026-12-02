@@ -4679,7 +4679,19 @@ fn read_caption_before(
     // to the instant the one after began, each of its statements moved onto
     // the later recording's clock by the overlap -- the same instant of the
     // broadcast -- and nothing of the recording in front of it.
-    let mut overlapped: Option<(u64, f64, f64)> = None;
+    //
+    // **Up to where the earlier one stops (`ends`), as the preview has it,
+    // not where the later one's bytes begin.** A statement is stamped with
+    // when it goes up, a few tenths of a second after it is sent: one sent
+    // just before the later recording's first byte, stamped just after the
+    // instant that recording began, is in the earlier recording only. Left
+    // out by its stamp, a range opening just after a 4.7 s overlap's hole
+    // went out with the line that statement had replaced (2.5 s of the
+    // previous sentence) where the one recording of the channel, and the
+    // editor's preview, had the new one. What both recordings hold of the
+    // stretch in front of the later one's first entry point is read from
+    // each, the same statement at the same instant, and kept once.
+    let mut overlapped: Option<(u64, f64, f64, f64)> = None;
     if let Some(j) = last_join.filter(|j| j.ends < j.time) {
         let fd = src.video.frame_duration();
         let first = src.points.iter().find(|p| p.time >= j.time - fd / 2.0).map(|p| p.time);
@@ -4688,7 +4700,7 @@ fn read_caption_before(
         let shift = first.map_or(j.time - j.ends, |f| f - j.ends);
         if shift.is_finite() && shift > 0.0 {
             from_byte = src.joins.iter().filter(|k| k.at < j.at).map(|k| k.at).next_back();
-            overlapped = Some((j.at, shift, j.time));
+            overlapped = Some((j.at, shift, j.time, j.ends + shift));
         }
     }
     let mut ictx = crate::input::demux(&src.input.url)?;
@@ -4702,7 +4714,7 @@ fn read_caption_before(
     // join, as far back in that recording as in the broadcast: aimed on the
     // joined clock, it landed in the stretch the later recording holds again
     // and read none of what the earlier one sent before it.
-    let back = overlapped.map_or(0.0, |(_, shift, began)| if until - CAPTION_LOOKBACK < began { shift } else { 0.0 });
+    let back = overlapped.map_or(0.0, |(_, shift, began, _)| if until - CAPTION_LOOKBACK < began { shift } else { 0.0 });
     if seek_to(&mut ictx, src, until - CAPTION_LOOKBACK - back).is_err() {
         return Ok(Default::default());
     }
@@ -4730,11 +4742,11 @@ fn read_caption_before(
         // is not carried there either.
         let Some(pts) = packet.pts() else { continue };
         let mut t = pts as f64 * caption.in_tb - src.start_time;
-        if let Some((at, shift, began)) = overlapped {
+        if let Some((at, shift, _, stops)) = overlapped {
             if u64::try_from(packet.position()).is_ok_and(|p| p < at) {
-                // The recording before the join: only what it sent before the
-                // one after began, at that instant of the broadcast.
-                if t + shift >= began {
+                // The recording before the join: only what it put up before
+                // it stops, at that instant of the broadcast.
+                if t + shift >= stops {
                     continue;
                 }
                 t += shift;
@@ -11184,10 +11196,19 @@ fn reencode_segment(
                 // (see [`restated_sar`], asked as `copy_segment` asks it),
                 // and every recording of one shape throughout is opened as it
                 // always was.
+                //
+                // **On H.264 and HEVC too**, where the seam's own sequence
+                // parameter set states the aspect: no picture is lost there
+                // (the seam's set has its own id), but a range in the 16:9
+                // part of a `cat` of a 4:3 and a 16:9 anamorphic recording
+                // came out of a `.ts` with its first 24 and last 18
+                // pictures stated 8:9 between copied ones stated 32:27 --
+                // shown squeezed at each seam. Compared as [`restated_sar`]
+                // compares them: more than a pixel of width apart.
                 let own_sar = unsafe { (*$f.as_ptr()).sample_aspect_ratio };
                 let record_sar = unsafe { (*params.as_ptr()).sample_aspect_ratio };
                 let new_aspect = !new_size
-                    && src.video.codec == "mpeg2video"
+                    && matches!(src.video.codec.as_str(), "mpeg2video" | "h264" | "hevc")
                     && restated_sar(ctx.signalling, &src.video.codec, record_sar, src.video.width, src.video.height)
                         .is_none()
                     && own_sar.num > 0
@@ -11199,8 +11220,12 @@ fn reencode_segment(
                             && record.den > 0
                             && src.video.width > 0
                             && src.video.height > 0
-                            && mpeg2_aspect_code(ratio(own_sar), src.video.width, src.video.height)
-                                != mpeg2_aspect_code(ratio(record), src.video.width, src.video.height)
+                            && if src.video.codec == "mpeg2video" {
+                                mpeg2_aspect_code(ratio(own_sar), src.video.width, src.video.height)
+                                    != mpeg2_aspect_code(ratio(record), src.video.width, src.video.height)
+                            } else {
+                                (ratio(own_sar) - ratio(record)).abs() * f64::from(src.video.width) > 1.0
+                            }
                     };
                 if matches!(encoder, Pictures::Libav(_)) && (new_format || new_size || new_aspect) {
                     // From the VOL in force where it was opened for one

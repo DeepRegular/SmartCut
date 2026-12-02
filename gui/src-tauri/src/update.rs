@@ -206,9 +206,35 @@ fn detect() -> Kind {
     Kind::Elsewhere("other")
 }
 
-/// This program's version, as three numbers.
+/// This program's version, as three numbers. A pre-release build
+/// (`1.0.0-rc1`) counts as just below its three numbers: read as nothing,
+/// every release in the manifest -- an older one too -- was "newer" and
+/// offered; read as its numbers, the release it comes before (`1.0.0`) was
+/// not newer and never offered, and one already put in `new` was taken for
+/// the tree this build had replaced. Build metadata (`+build.5`) changes
+/// nothing.
 fn current() -> (u64, u64, u64) {
-    parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
+    own_version(env!("CARGO_PKG_VERSION"))
+}
+
+fn own_version(text: &str) -> (u64, u64, u64) {
+    let core = text.split('+').next().unwrap_or("");
+    let (numbers, pre) = match core.split_once('-') {
+        Some((n, _)) => (n, true),
+        None => (core, false),
+    };
+    let Some(v) = parse_version(numbers) else { return (0, 0, 0) };
+    if !pre {
+        return v;
+    }
+    // The last three numbers before `v`: a release is newer than it exactly
+    // where it is `v` or later.
+    match v {
+        (x, y, z) if z > 0 => (x, y, z - 1),
+        (x, y, _) if y > 0 => (x, y - 1, u64::MAX),
+        (x, _, _) if x > 0 => (x - 1, u64::MAX, u64::MAX),
+        _ => (0, 0, 0),
+    }
 }
 
 /// `0.9.1` as three numbers, and nothing else: a version with anything after
@@ -1207,6 +1233,21 @@ mod tests {
         assert_eq!(parse_version("1.0.0.0"), None);
         assert_eq!(parse_version("1..0"), None);
         assert!(parse_version("0.10.0") > parse_version("0.9.9"));
+        // This build's own: a pre-release is never below every release, and
+        // the release it comes before is newer than it; no older one is.
+        assert_eq!(own_version("0.9.4"), (0, 9, 4));
+        assert_eq!(own_version("1.0.0+build.5"), (1, 0, 0));
+        let rc = own_version("1.0.0-rc1");
+        assert!((1, 0, 0) > rc && rc > (0, 9, 99));
+        assert_eq!(own_version("0.9.5-rc.1+x"), (0, 9, 4));
+        assert_eq!(own_version("0.10.0-beta"), (0, 9, u64::MAX));
+        assert_eq!(own_version("junk"), (0, 0, 0));
+        let found = read_manifest(
+            r#"{"version":"1.0.0","files":{"appimage":{"name":"SmartCut_1.0.0_amd64.AppImage","size":5}}}"#,
+            "appimage",
+            rc,
+        );
+        assert!(matches!(found, Ok(Some(_))));
     }
 
     #[test]

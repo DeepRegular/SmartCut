@@ -747,8 +747,23 @@ if (listen) {
       // clock, which the output then took other pictures for.
       const gone = removedRow(state.id);
       if (gone && gone.walkOwed && !walkOwed) {
+        if (state.touched) gone.edited = true;
         gone.edit = state;
         gone.walkOwed = false;
+        // With the commercial answer that edit took, where the removal put
+        // the one from before the visit back (`cmTaken`, see `remove`): the
+        // finding's marks are in this report, and the row came back still
+        // owing them to the editor, which put them down again.
+        const took = gone.cmTaken;
+        if (took) {
+          gone.cmState = took.state;
+          gone.cmPhase = took.phase;
+          gone.cmInserts = took.inserts;
+          gone.cmPending = took.pending;
+          gone.cmNothingOwed = took.nothing;
+          gone.cmSource = took.source;
+        }
+        delete gone.cmTaken;
       }
       return;
     }
@@ -796,6 +811,9 @@ if (listen) {
     clip.edit = state;
     // Kept beside the edit, not in it: see `walkOwedRow`.
     clip.walkOwed = !!walkOwed;
+    // Settled by this report where the row was put back before its walk
+    // landed (`landed` above answers for the finding); see `remove`.
+    if (!walkOwed) delete clip.cmTaken;
     // A visit that came before the list's walk and has not had its own walk
     // land: the playlist's cuts are not in what it sent, and still owed. A
     // row the window has already left -- the next row double-clicked while
@@ -1081,8 +1099,14 @@ if (listen) {
     // on (`walkOwedRow`) may have had no word since.
     // And the rows taken out of the list meanwhile, which 削除を元に戻す
     // would otherwise put back owing a walk no window is left to report on.
-    for (const c of clips) c.walkOwed = false;
-    for (const c of removedRows()) c.walkOwed = false;
+    for (const c of clips) {
+      c.walkOwed = false;
+      delete c.cmTaken;
+    }
+    for (const c of removedRows()) {
+      c.walkOwed = false;
+      delete c.cmTaken;
+    }
     // The playlist's cuts, where the visit ended without the editor having
     // its say (キャンセル) and the walk landed while it was up.
     if (was) takePlays(was);
@@ -3887,7 +3911,11 @@ async function posterInTurn(rows) {
 /// part's cuts and would hand them back when it closes.
 async function undivide(taken) {
   const all = taken.divided.flatMap((m) => [m.clip, ...m.rows]);
-  if (editing && all.includes(editing)) {
+  // Nor one the window still waits on while the list has moved on to
+  // another row (`walkOwedRow`): its report as the walk lands comes after,
+  // and on the first part it was taken as that row's edit -- the part's
+  // cuts over the edit put back, the row the first part again.
+  if ((editing && all.includes(editing)) || all.some((c) => c.walkOwed)) {
     removed.push(taken);
     sayNote("list.undivideEditing");
     return;
@@ -3977,10 +4005,43 @@ async function remove(doomed, { undoable = true } = {}) {
     // left that cut on the row, and 削除を元に戻す put it back on that clock.
     for (const c of doomed) {
       if (!c.walkOwed) continue;
-      const visit = c === editing ? { before, editedBefore } : leftVisits.get(c.id);
+      const visit = c === editing ? { before, editedBefore, owedBack } : leftVisits.get(c.id);
       if (!visit) continue;
       c.edit = visit.before;
       c.edited = visit.editedBefore;
+      // And the commercial answer, where a finding landed on that visit
+      // with nothing before it to go back to (`owedBack`), as キャンセル
+      // puts it back (`putBack`): the finding went with the edit, and the
+      // row came back saying "done" and greying the pass over a timeline
+      // with none of its marks.
+      const owed = visit.owedBack;
+      const rebooked = c.cmState === "queued" || c.cmState === "running";
+      if (!visit.before && owed && owed.id === c.id && !rebooked) {
+        // A row the window still waits on (not the one it is on, which goes
+        // with the window) reports once its walk lands, and that report is
+        // the whole visit, the finding's marks in it: the answer it took is
+        // kept for it (`editor-state`, the row taken out). Only the first
+        // time: a row put back by 削除を元に戻す before the landing and
+        // taken out again already holds that answer, and the row's is by now
+        // the one from before the visit -- kept over it, the landing put the
+        // finding's marks on a row saying they were still owed, as before.
+        if (c !== editing && !c.cmTaken) {
+          c.cmTaken = {
+            state: c.cmState,
+            phase: c.cmPhase,
+            inserts: c.cmInserts,
+            pending: c.cmPending,
+            nothing: c.cmNothingOwed,
+            source: c.cmSource,
+          };
+        }
+        c.cmState = owed.state;
+        c.cmPhase = owed.phase;
+        c.cmInserts = owed.inserts;
+        c.cmPending = owed.pending;
+        c.cmNothingOwed = owed.nothing;
+        c.cmSource = owed.source;
+      }
     }
   }
   const gone = new Set(doomed.map((c) => c.id));
@@ -4887,13 +4948,37 @@ function crossingPieces(clip) {
   const keeps = keepsOf(clip);
   if (!seams.length) return keeps;
   const facts = factsOf(clip);
-  const half = 0.5 / (facts && facts.fps > 0 ? facts.fps : 30);
+  const fps = facts && facts.fps > 0 ? facts.fps : 30;
+  // A recording of stills (`comes_as_stills`: `least_gap` over half a
+  // second; at a constant rate that is the frame, which a row read before
+  // the list was sent it goes by), where the planner holds a bound to its
+  // own slack (`seam_slack`), not to half a still: the piece behind a seam
+  // is kept from its entry picture on however short, and the piece in front
+  // of one dropped where it holds no picture and the cutter places no still
+  // in it (`no_sliver_before_a_seam`, `still_up_from`): under half a field
+  // at a constant rate, never at a varying one. Held to half a picture
+  // here, a range ending 0.38 s past the join of a camera's 1 fps parts lost
+  // its piece behind it, and a 2 s dissolve into the next row was laid over
+  // 38-40 where the engine runs it 0.19 s from the join: that row's chapter
+  // 1.81 s early. A varying one is judged by `least_gap` too: by half its
+  // average, a range ending within it past the join lost the piece the same
+  // way.
+  const varies = !!(facts && facts.variable);
+  const gap =
+    facts && Number.isFinite(facts.least_gap) && facts.least_gap > 0
+      ? facts.least_gap
+      : facts && facts.fps > 0 && !varies
+        ? 1 / facts.fps
+        : 0;
+  const stills = gap > 0.5;
+  const half = stills ? 1e-3 : 0.5 / fps;
+  const sliver = stills ? (varies ? 1e-3 : 0.25 / fps) : 0;
   const out = [];
   for (const k of keeps) {
     let a = k.a;
     for (const t of seams) {
       if (t <= a + 1e-3 || t >= k.b) continue;
-      out.push({ a, b: t });
+      if (!(a === k.a && t - a < sliver)) out.push({ a, b: t });
       a = t;
     }
     if (a === k.a || k.b - a > half) out.push({ a, b: k.b });

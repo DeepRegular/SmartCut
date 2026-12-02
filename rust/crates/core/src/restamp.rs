@@ -779,8 +779,20 @@ struct Stretch {
     /// Whether its first clock references were sent, to the 27 MHz tick on
     /// the same PID, by the stretch before it: the same packets of one
     /// broadcast held twice, which nothing but two recordings of it does.
+    ///
+    /// **And sent again up to where that stretch ends**: one of its last
+    /// [`CAT_TAIL`] references is met in this one too. A later recording
+    /// holds every packet the earlier one holds from where it began; a
+    /// stretch that repeats a few references and then leaps ahead -- packets
+    /// a receiver sent twice, a fraction of a second from seconds back --
+    /// holds none of what lies between, and dropped as an overlap, those
+    /// seconds were cut out of the only copy of them.
     repeats: bool,
 }
+
+/// How many of a stretch's last clock references the one after it has to
+/// send again, one of them, to be held as repeating it ([`Stretch::repeats`]).
+const CAT_TAIL: usize = 8;
 
 /// A clock reference that disagreed with the clock so far, waiting to be
 /// believed or not.
@@ -920,11 +932,24 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     // The references believed on the clock of the stretch read now, the
     // latest last: what a repeat is told by.
     let mut heard: std::collections::VecDeque<Heard> = std::collections::VecDeque::new();
-    let hear = |heard: &mut std::collections::VecDeque<Heard>, h: Heard| {
+    // The last references of the stretch before, while the stretch read now
+    // repeats its first ones and has not yet sent one of these again
+    // ([`Stretch::repeats`]).
+    let mut owed: Vec<Heard> = Vec::new();
+    // How far ahead of the clock each PID's stamps were sent, as last met
+    // before a reference on the clock: see `theirs` below.
+    let mut leads: Vec<(u16, i64)> = Vec::new();
+    // Where a step that a second read could take as an overlap was read as
+    // one clock: see `near_step`.
+    let mut near_at: Vec<(u64, u64)> = Vec::new();
+    let hear = |heard: &mut std::collections::VecDeque<Heard>, owed: &mut Vec<Heard>, h: Heard| {
         if heard.len() >= CAT_HEARD {
             heard.pop_front();
         }
         heard.push_back(h);
+        if owed.contains(&h) {
+            owed.clear();
+        }
     };
     // The reference met last, believed or not: what a stamp is judged by.
     let mut near: Option<i64> = None;
@@ -1018,7 +1043,7 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             let Some(pcr) = pcr else { continue };
             let whole_pcr = heard_in(ts, pcr);
             let Some(now) = clock else {
-                hear(&mut heard, whole_pcr);
+                hear(&mut heard, &mut owed, whole_pcr);
                 stretches.push(Stretch {
                     at: 0,
                     origin: pcr,
@@ -1035,7 +1060,17 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             // be late, or back by no more than it can be early.
             if (-CAT_BACK..=90_000).contains(&d) {
                 doubt = None;
-                hear(&mut heard, whole_pcr);
+                for m in &met {
+                    if let Met::Stamp(_, pid, _, t, _, true) = *m {
+                        let lead = apart(t, now.0);
+                        match leads.iter().position(|l| l.0 == pid) {
+                            Some(i) => leads[i].1 = lead,
+                            None if leads.len() < 64 => leads.push((pid, lead)),
+                            None => {}
+                        }
+                    }
+                }
+                hear(&mut heard, &mut owed, whole_pcr);
                 met.push(Met::Clock(at, pcr));
                 clock = Some(settle(stretches.last_mut().unwrap(), now, &mut met));
                 continue;
@@ -1059,9 +1094,23 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             if doubt.as_ref().is_some_and(|o| o.clocks.len() < CAT_HOLD) {
                 continue;
             }
-            let o = doubt.take().unwrap();
+            let mut o = doubt.take().unwrap();
+            // All but one of them: a reference of the recording before that
+            // reception damage reached is not sent again as it was met.
+            let repeats = o.heard.iter().filter(|h| heard.contains(h)).count() + 1 >= o.heard.len();
+            // **Where that one is the first**, it is the last reference of the
+            // recording before, hit by damage, and the ones after it -- sent
+            // again -- began the doubt only by following it: measured from it,
+            // the step was the damage's (a power of two, eleven seconds for
+            // one bit) and the next recording's first stamps were not judged
+            // its own, so the overlap was kept twice, or the sound of its
+            // first second lost. The step is measured from the first one sent
+            // again. Nothing that does not repeat references gets here.
+            if repeats && o.clocks.len() > 1 && !heard.contains(&o.heard[0]) {
+                o.at = o.clocks[1].0;
+                o.first = o.clocks[1].1;
+            }
             let step = apart(o.first, now.0);
-            let repeats = o.heard.iter().all(|h| heard.contains(h));
             // The references go back in where they were met.
             let with = |met: &mut Vec<Met>| {
                 met.extend(o.clocks.iter().map(|&(at, v)| Met::Clock(at, v)));
@@ -1072,23 +1121,43 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                 // still with nothing sent, packets lost. One recording still,
                 // read as it always was.
                 for &h in &o.heard {
-                    hear(&mut heard, h);
+                    hear(&mut heard, &mut owed, h);
                 }
                 with(&mut met);
                 clock = Some(settle(stretches.last_mut().unwrap(), now, &mut met));
                 continue;
             }
+            let restarts = stretches.last().is_some_and(|st| apart(o.first, st.origin).abs() <= CAT_RESTART);
             // Where the next recording begins: its first stamp, which is
             // more than half the step below the clock it leaves. Nothing of
             // the recording before it may come after that.
-            let theirs = |t: i64| apart(t, now.0) < step / 2;
-            let first =
-                met.iter().position(|m| matches!(*m, Met::Stamp(at, _, _, t, ..) if at < o.at && theirs(t)));
+            //
+            // **Under [`CAT_APART`], measured from as far ahead of the clock
+            // as its stream was sending.** A picture is sent up to a second
+            // ahead of its clock, so with a step of a second or two the first
+            // pictures of the recording after the join sat above half the
+            // step and were taken as the end of the one before it: two
+            // recordings of one channel overlapping by a second and a half
+            // were read as one clock, or cut with two of the later one's
+            // pictures among the earlier one's. A larger step, and a part
+            // starting over, are judged as they always were.
+            let by_lead = !restarts && -step < CAT_APART;
+            let lead = |pid: u16| {
+                if by_lead {
+                    leads.iter().find(|l| l.0 == pid).map_or(0, |l| l.1.clamp(0, 90_000))
+                } else {
+                    0
+                }
+            };
+            let theirs = |pid: u16, t: i64| apart(t, now.0) - lead(pid) < step / 2;
+            let first = met
+                .iter()
+                .position(|m| matches!(*m, Met::Stamp(at, pid, _, t, ..) if at < o.at && theirs(pid, t)));
             let begin = first.map_or(o.at, |i| met[i].at().min(o.at));
             let mixed = first.is_some_and(|i| {
                 met[i..]
                     .iter()
-                    .any(|m| matches!(*m, Met::Stamp(at, _, _, t, _, true) if at < o.at && !theirs(t)))
+                    .any(|m| matches!(*m, Met::Stamp(at, pid, _, t, _, true) if at < o.at && !theirs(pid, t)))
             });
             // **Unless the clock starts again where this stretch's began**: a
             // part of two seconds, cut by the software that wrote the parts
@@ -1098,18 +1167,18 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             // recording's clock is wherever the broadcast's was -- and kept on
             // one clock its pictures were laid on the part before it and lost.
             // Where its packets mix with the part before it, it is read as
-            // below, as before.
-            let restarts = stretches.last().is_some_and(|st| apart(o.first, st.origin).abs() <= CAT_RESTART);
+            // below, as before. (`restarts`, above.)
             let floor = if repeats { repeat_apart } else { cat_apart };
             if -step < floor && (mixed || !restarts) {
                 // See [`whole`]: worth a second read only where it could be an
-                // overlap the tables witness.
+                // overlap the tables witness -- once the read is over, where
+                // the time and offset tables go back with the clock here.
                 let seen = -step >= CAT_APART_SEEN || (repeats && -step >= CAT_APART_REPEAT);
-                if !mixed && seen && -step < cat_apart && !tots.is_empty() {
-                    *near_step = true;
+                if !mixed && seen && -step < cat_apart && !tots.is_empty() && near_at.len() < 64 {
+                    near_at.push((begin, o.at));
                 }
                 for &h in &o.heard {
-                    hear(&mut heard, h);
+                    hear(&mut heard, &mut owed, h);
                 }
                 // Too little to tell the two sides apart by. Read as it
                 // always was, one clock: two recordings of one channel that
@@ -1166,6 +1235,11 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             met.retain(|m| m.at() < begin);
             settle(stretches.last_mut().unwrap(), now, &mut met);
             with(&mut after);
+            // The stretch ending here repeats the one before it only where it
+            // sent one of that one's last references again.
+            let last = stretches.last_mut().unwrap();
+            last.repeats &= owed.is_empty();
+            owed = if repeats { heard.iter().rev().take(CAT_TAIL).copied().collect() } else { Vec::new() };
             stretches.push(Stretch {
                 at: begin,
                 origin: o.first,
@@ -1175,7 +1249,7 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             });
             heard.clear();
             for &h in &o.heard {
-                hear(&mut heard, h);
+                hear(&mut heard, &mut owed, h);
             }
             clock = Some(settle(stretches.last_mut().unwrap(), (o.first, 0), &mut after));
         }
@@ -1185,6 +1259,20 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     if let (Some(stretch), Some(c)) = (stretches.last_mut(), clock) {
         settle(stretch, c, &mut met);
     }
+    if let Some(last) = stretches.last_mut() {
+        last.repeats &= owed.is_empty();
+    }
+    // **Only where the time and offset tables go back with the clock**, as
+    // they do where a second recording of the channel begins: the last one
+    // before the step and the first one sent after it are as far apart as the
+    // clock references sent with them ([`overlap_at`]'s test). A broadcast's
+    // own clock stepping back leaves the tables running on, and a second read
+    // of the whole file for it was thrown away at every open.
+    *near_step = near_at.iter().any(|&(begin, clocked)| {
+        let a = tots.iter().rev().find(|t| t.0 < begin);
+        let b = tots.iter().find(|t| t.0 >= clocked);
+        a.zip(b).is_some_and(|(a, b)| ((b.1 - a.1) as f64 - apart(b.2, a.2) as f64 / TICK).abs() <= TOT_SLACK)
+    });
     if stretches.len() < 2 {
         return Cat::One;
     }
@@ -1856,12 +1944,33 @@ pub fn confirm(path: &std::path::Path, at: u64) -> Option<Cat> {
     // (one recording lost from every cut, as in 0.9.1). Within one recording
     // the clock behind a place is never ahead of it, so this reads a few
     // more small places and nothing else for every other file.
-    let mut back = false;
+    //
+    // **And every reference in the few megabytes just before it**: two
+    // recordings of one channel that overlap by a second or two step back by
+    // no more than that, and the earlier one's references that are ahead of
+    // the later one's lie in that second or two of bytes before the join --
+    // two megabytes back is already before them at a broadcast's rate, and a
+    // look that lands exactly the overlap back meets the very reference the
+    // later one sends again. Such a cat was read as one clock however large
+    // the file. Within one recording none of them is ahead either.
+    //
+    // **Where the later one sends again a reference the earlier one sent**
+    // ([`sent_again`]), which is what makes such a short overlap one to drop
+    // ([`Stretch::repeats`]). A broadcast whose own clock steps back a second
+    // or two -- an encoder switched at a programme change -- has references
+    // ahead of the place too, and without this its whole file was read again
+    // at every open, for nothing: the step is read as one clock all the same.
+    // A larger step back is found by the looks below, as before.
+    let near = s.grid(at.saturating_sub(CAT_NEAR));
+    let till = s.grid(after.saturating_add(CAT_NEAR).min(s.len));
+    let mut back = s.read(near, (till - near) as usize).ok().is_some_and(|buf| sent_again(&s, near, after, &buf, b));
     for far in [2u64 << 20, 8 << 20, 32 << 20, 128 << 20] {
+        if back {
+            break;
+        }
         let before = s.grid(at.saturating_sub(far));
         if matches!(sample(&mut s, before), Sample::Clock(a) if apart(b, a) < -CAT_BACK) {
             back = true;
-            break;
         }
         if before == 0 {
             break;
@@ -1881,6 +1990,54 @@ pub fn confirm(path: &std::path::Path, at: u64) -> Option<Cat> {
     }
     keep(path, &meta, found.clone());
     Some(found)
+}
+
+/// How much of what comes before the place [`confirm`] is handed it reads
+/// whole for a reference ahead of the clock there, and how much after it for
+/// one sent again.
+const CAT_NEAR: u64 = 4 << 20;
+
+/// Whether the clock references in `buf` (read from byte `from`) hold one
+/// ahead of the clock `b` met at `after`, before `after`, and one sent again
+/// -- the same packet, to the 27 MHz tick on the same PID ([`Heard`]) -- after
+/// a reference ahead of it: the clock went on and came back to where it had
+/// been, with the very references sent there the first time. A later
+/// recording of the channel overlapping the earlier one does that; a clock
+/// that steps back sends references never sent before, and a packet sent
+/// twice in a row has nothing between.
+///
+/// The later recording's first references repeat the earlier one's from as
+/// far back as the overlap, so with [`CAT_NEAR`] read on each side of the
+/// place an overlap of up to twice that many bytes is seen. A larger one is
+/// already found by [`confirm`]'s looks further back.
+fn sent_again(s: &Stream, from: u64, after: u64, buf: &[u8], b: i64) -> bool {
+    let mut all: Vec<(u64, Heard)> = Vec::new();
+    for p in s.packets(from, buf) {
+        let Some((at, ts)) = p else { return false };
+        if let Some(pcr) = pcr_in(ts) {
+            all.push((at, heard_in(ts, pcr)));
+        }
+    }
+    // As [`clocks`]: one program's references, or nothing to say.
+    if all.windows(2).filter(|w| w[0].1 .0 != w[1].1 .0).count() > 1 {
+        return false;
+    }
+    let first = all.first().map(|c| c.1 .0);
+    all.retain(|c| Some(c.1 .0) == first);
+    let times: Vec<(u64, i64)> = all.iter().map(|c| (c.0, c.1 .1)).collect();
+    if !steady(&times).iter().any(|&(at, a)| at < after && apart(b, a) < -CAT_BACK) {
+        return false;
+    }
+    let mut seen: std::collections::HashMap<Heard, usize> = std::collections::HashMap::new();
+    for (j, c) in all.iter().enumerate() {
+        if let Some(&i) = seen.get(&c.1) {
+            if all[i + 1..j].iter().any(|m| apart(m.1 .1, c.1 .1) > CAT_BACK) {
+                return true;
+            }
+        }
+        seen.insert(c.1, j);
+    }
+    false
 }
 
 /// The files [`confirm`] read whole and found to be one recording after all.
@@ -2240,6 +2397,91 @@ mod tests {
         }
         // Under a second: one clock, as before.
         assert_eq!(cat(60_000, 0x4010), Cat::One);
+    }
+
+    /// **A few references sent again from seconds back, then on from where
+    /// the recording was**: packets a receiver repeated, not a second
+    /// recording. Nothing of the seconds between is held twice, so nothing
+    /// is left out; the same stretch sent again in full is an overlap.
+    #[test]
+    fn a_short_repeat_is_not_an_overlap() {
+        const DAY: i64 = 60_000 * 86_400;
+        let whole = broadcast(126_000, 900, 0x4010, DAY);
+        // The packet each picture's reference is in, by picture.
+        let at: Vec<usize> = whole.chunks(188).enumerate().filter(|(_, p)| p[2] == 0x00 && p[3] & 0x20 != 0).map(|(i, _)| i * 188).collect();
+        let (join, back) = (600, 60);
+        // Twenty pictures' packets from two seconds back, then on.
+        let mut short = whole[..at[join]].to_vec();
+        short.extend_from_slice(&whole[at[join - back]..at[join - back + 20]]);
+        short.extend_from_slice(&whole[at[join]..]);
+        assert_eq!(cat_of_bytes("shortrepeat", &short), Cat::One);
+        // The same two seconds sent again whole: an overlap, left out once.
+        let mut full = whole[..at[join]].to_vec();
+        full.extend_from_slice(&whole[at[join - back]..]);
+        let Cat::Joined(table) = cat_of_bytes("fullrepeat", &full) else { panic!("not found") };
+        assert!(table.overlap(1) > 0);
+    }
+
+    /// **The earlier recording's last reference hit by damage** (one bit, eleven
+    /// seconds back) is not the step: the overlap is read as it is without it.
+    #[test]
+    fn a_damaged_last_reference_does_not_move_the_join() {
+        const DAY: i64 = 60_000 * 86_400;
+        let whole = broadcast(126_000, 900, 0x4010, DAY);
+        let at: Vec<usize> = whole.chunks(188).enumerate().filter(|(_, p)| p[2] == 0x00 && p[3] & 0x20 != 0).map(|(i, _)| i * 188).collect();
+        let (join, back) = (600, 60);
+        let mut clean = whole[..at[join]].to_vec();
+        clean.extend_from_slice(&whole[at[join - back]..]);
+        let mut hit = clean.clone();
+        let p = at[join - 1];
+        let base = pcr_in(&hit[p..p + 188]).unwrap() ^ (1 << 20);
+        hit[p + 6] = (base >> 25) as u8;
+        hit[p + 7] = (base >> 17) as u8;
+        hit[p + 8] = (base >> 9) as u8;
+        hit[p + 9] = (base >> 1) as u8;
+        hit[p + 10] = ((base & 1) << 7) as u8 | (hit[p + 10] & 0x7F);
+        let Cat::Joined(want) = cat_of_bytes("cleanjoin", &clean) else { panic!("clean not found") };
+        let Cat::Joined(got) = cat_of_bytes("hitjoin", &hit) else { panic!("damaged not found") };
+        // The damaged packet here also carries the earlier recording's last
+        // picture, whose stamp is judged by that reference: one picture less.
+        assert!(want.overlap(1) > 0);
+        assert_eq!(got.seams()[0].at, want.seams()[0].at);
+        assert!((got.overlap(1) - want.overlap(1)).abs() <= 3_000, "{} {}", got.overlap(1), want.overlap(1));
+    }
+
+    /// **[`confirm`]'s near look reads a whole file again only for references
+    /// sent again**: a later recording of the channel resends the earlier
+    /// one's; a clock that steps back (a broadcast's encoder switched) sends
+    /// new ones, and its file is not read again at every open for it.
+    #[test]
+    fn the_near_look_wants_references_sent_again() {
+        let whole = recording(126_000, 900);
+        let at: Vec<usize> = whole.chunks(188).enumerate().filter(|(_, p)| p[2] == 0x00 && p[3] & 0x20 != 0).map(|(i, _)| i * 188).collect();
+        let near = |name: &str, bytes: &[u8], join: usize, b: i64| {
+            let path = std::env::temp_dir().join(format!("smartcut-near-{name}-{}.ts", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let s = stream(&path, bytes.len() as u64).unwrap();
+            let found = sent_again(&s, 0, join as u64, bytes, b);
+            let _ = std::fs::remove_file(&path);
+            found
+        };
+        // Two seconds sent again: the earlier recording's last two seconds.
+        let mut overlap = whole[..at[600]].to_vec();
+        overlap.extend_from_slice(&whole[at[540]..]);
+        assert!(near("overlap", &overlap, at[600], 126_000 + 540 * 3_000));
+        // The clock put back two seconds, off the earlier references' grid.
+        let mut step = whole[..at[600]].to_vec();
+        step.extend(recording(126_000 + 540 * 3_000 + 1_500, 300));
+        assert!(!near("step", &step, at[600], 126_000 + 540 * 3_000 + 1_500));
+        // Every reference packet sent twice in a row, no step: nothing ahead.
+        let mut twice = Vec::new();
+        for p in whole.chunks(188) {
+            twice.extend_from_slice(p);
+            if p[2] == 0x00 && p[3] & 0x20 != 0 {
+                twice.extend_from_slice(p);
+            }
+        }
+        assert!(!near("twice", &twice, twice.len() / 2 / 188 * 188, 126_000 + 450 * 3_000));
     }
 
     /// Recordings whose pictures are on other PIDs cannot be carried as one.

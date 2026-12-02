@@ -483,6 +483,11 @@ struct ClipInfo {
     /// Whether the pictures come at a rate a frame number could be counted
     /// off. See [`smartcut_core::VideoInfo::variable_rate`].
     variable: bool,
+    /// The shortest time one of its pictures can be up for (see
+    /// [`SourceInfo::least_gap`]): over half a second, the recording is one
+    /// of stills, where the planner holds a range's pieces at a seam to its
+    /// own slack, and so does the list's `crossingPieces`.
+    least_gap: f64,
     has_audio: bool,
     audio_channels: u16,
     audio_sample_rate: u32,
@@ -3725,6 +3730,7 @@ fn clip_info_of(path: &str, src: &Source, cached: bool, seconds: f64) -> ClipInf
         interlaced: src.video.interlaced(),
         pulldown: src.video.pulldown,
         variable: src.video.variable_rate,
+        least_gap: src.video.least_gap(),
         has_audio: src.audio.is_some(),
         audio_channels: src.audio.as_ref().map_or(0, |a| a.channels),
         audio_sample_rate: src.audio.as_ref().map_or(0, |a| a.sample_rate),

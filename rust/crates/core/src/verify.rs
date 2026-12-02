@@ -717,7 +717,8 @@ pub fn check_placed(
         .collect();
     // **Only where the frame is not stated**, or a packet holds several
     // (TrueHD's access units): elsewhere the longest packet is the one
-    // before a hole in the sound, which an `.mp4` gives the hole's length.
+    // before a hole in the sound, which an `.mp4` gives the hole's length
+    // (and where it is counted, it is counted by its samples: see there).
     // A cut of a size-changing broadcast splice whose sound had 0.16 s holes
     // between its parts had its slack made 0.16 s, and a copy of it with the
     // sound laid 0.1 s late or early was called OK.
@@ -1102,16 +1103,25 @@ pub fn check_placed(
                     let (up, was) = &mut rising[k];
                     *up &= was.is_none_or(|w| p > w);
                     *was = Some(p);
-                    if packeted[k] {
-                        longest[k] = longest[k].max(packet.duration().max(0) as f64 * tb);
-                    }
                 }
                 let Some(dec) = s.1.as_mut() else { continue };
                 if dec.send_packet(&packet).is_ok() {
+                    // What this packet holds, by its samples.
+                    let mut held = 0.0;
                     while dec.receive_frame(&mut sound).is_ok() {
                         if sound.rate() > 0 {
-                            s.3 += sound.samples() as f64 / f64::from(sound.rate());
+                            held += sound.samples() as f64 / f64::from(sound.rate());
                         }
+                    }
+                    s.3 += held;
+                    // **By what it holds, not by the length it states**: an
+                    // `.mp4` states the packet before a hole in the sound as
+                    // long as the hole, whatever the codec. An Opus or FLAC
+                    // `.mp4` cut across a 2 s hole had its slack made 2.1 s,
+                    // and a copy of it with the sound laid 0.1 s late or early
+                    // was called OK.
+                    if packeted[k] {
+                        longest[k] = longest[k].max(held);
                     }
                 }
             }
@@ -1947,6 +1957,30 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     .unwrap_or(0.0)
             })
             .collect();
+        // **An MP4 states the packet before a hole in the sound as long as
+        // the hole**: a sample's length there is only how far the next one
+        // is. Taken at its word, the hole was sound the recording has, and a
+        // correct cut of an `.mp4` whose AAC paused for 2 s was called
+        // "14.002s against 16.000s OFF". A sample of a track whose frame is
+        // stated holds that one frame -- TrueHD's hold several, and stay as
+        // they say -- so one stated past four frames is held to one: a hole
+        // shorter than that is under any slack below.
+        let mp4 = {
+            let format = ictx.format();
+            let name = format.name();
+            name.contains("mp4") || name.contains("mov")
+        };
+        let one_frame: Vec<bool> = src
+            .audios
+            .iter()
+            .zip(&frame)
+            .map(|(a, &f)| {
+                mp4 && f > 0.0
+                    && ictx.stream(a.stream_index).is_some_and(|s| {
+                        !matches!(s.parameters().id(), ff::codec::Id::TRUEHD | ff::codec::Id::MLP)
+                    })
+            })
+            .collect();
         // A picture whose packet carries no time is where its order puts it,
         // as the cut and the source's pictures have it: see
         // [`crate::preview::Untimed`]. Knowing the record's sets, as the read
@@ -2036,6 +2070,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // range, which let a loss that size pass.
                 let d = packet.duration();
                 let length = (if d > 0 { d as f64 * tb } else { 0.0 }).max(frame[k]);
+                let length = if one_frame[k] && length > 4.0 * frame[k] { frame[k] } else { length };
                 if length > 0.0 {
                     // And a gap under a tick of the clock is the clock's
                     // rounding, not a hole.
@@ -2175,7 +2210,17 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // the output's pictures show as time with none in it.
                 times.push(reach);
             }
-        } else if !(last && Some(r) == final_range) && end - last_at > 2.5 * fd {
+        } else if (!(last && Some(r) == final_range)
+            // **Or where the range's last picture comes after the pause**,
+            // one beginning in the half frame in front of its end, which
+            // `inside` leaves out and the cut writes (and the pictures were
+            // counted with): `--keep 30.5-40.0` of a 25p recording paused
+            // from 30.02 to 39.98 wrote the still and that picture, and was
+            // called "gaps: 9.440s with no picture, 0.000s in the source
+            // MISMATCH".
+            || shown.iter().any(|s| s.0 >= hi && s.0 < b - fd * 1e-3 && (s.0 - end).abs() < fd * 1e-3))
+            && end - last_at > 2.5 * fd
+        {
             // **A range that ends in a hole in the pictures** -- a recording
             // whose clock ran on through a pause with nothing in it -- keeps
             // that time, and the output shows it as time with none in it up

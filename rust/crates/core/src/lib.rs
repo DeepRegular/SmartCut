@@ -1683,7 +1683,25 @@ fn assemble(
     // refused, as at the outline. A picture's time put back by reception
     // damage leaves the references alone and the recording reads as before.
     if byte_seekable && on_a_ts && joins.is_empty() {
-        if let Some((pos, _, _)) = index::clock_restart(&points) {
+        // **Or where an entry point comes again at the very time of one
+        // before it.** Two recordings of one channel overlapping by a second
+        // or two, with a GOP of about as much, can give the later one a first
+        // entry point that is the same picture as the earlier one's last: no
+        // entry goes back, and the join was never looked for. Within one
+        // recording no two entry points share a time.
+        let again = || {
+            let mut by_byte: Vec<&AccessPoint> = points.iter().filter(|p| p.pos >= 0).collect();
+            by_byte.sort_by_key(|p| p.pos);
+            let mut latest = f64::NEG_INFINITY;
+            for p in by_byte {
+                if (p.time - latest).abs() < 1e-3 {
+                    return Some((p.pos, p.time, latest));
+                }
+                latest = latest.max(p.time);
+            }
+            None
+        };
+        if let Some((pos, _, _)) = index::clock_restart(&points).or_else(again) {
             match input.rejoin(pos as u64) {
                 Some(restamp::Cat::Joined(_)) => return Err(anyhow::Error::new(Rejoined { walk: true })),
                 Some(restamp::Cat::Tangled(why)) => {
@@ -1768,9 +1786,12 @@ fn assemble(
                 seam.ends = (seam.ends + (first.time - seam.time)).min(seam.time);
                 // **Not where the recording after can first be cut from
                 // where the one before has already ended** (an overlap
-                // shorter than a GOP): nothing is left out, and both copies
-                // of what lies before that picture are kept, as 0.9.2 kept
-                // every overlap.
+                // shorter than a GOP): the one before is kept to its end and
+                // the one after from that picture, so what was broadcast
+                // between the two is in neither cut -- a part of a GOP. No
+                // broadcast measured here has a GOP longer than the shortest
+                // overlap taken out ([`restamp::CAT_APART_REPEAT`]), and the
+                // note, which says nothing is lost, is not said.
                 if seam.ends >= seam.time {
                     continue;
                 }

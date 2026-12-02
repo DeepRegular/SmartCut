@@ -923,6 +923,7 @@ pub fn plan_on(src: &crate::Source, ranges: &[(f64, f64)], opts: &PlanOptions) -
     let seams = seam_times(&src.joins);
     let ranges = on_the_pictures(&src.video, src.duration, &src.points, ranges);
     let ranges = at_the_seams(&ranges, &src.joins, &src.points, &src.video);
+    let ranges = no_sliver_before_a_seam(src, ranges);
     let ranges = past_the_seam(&ranges, &seams, &src.points, &src.video);
     let mut plans: Vec<RangePlan> = ranges
         .iter()
@@ -1242,6 +1243,40 @@ fn seam_slack(video: &VideoInfo) -> f64 {
     } else {
         video.frame_duration() / 2.0
     }
+}
+
+/// Leave out, on a recording of stills, a piece in front of a seam that holds
+/// no picture of its own and is too thin for the cutter to place the still
+/// already up there ([`crate::cut::still_up_from`] says none).
+///
+/// **The one-clock rule, at a join.** [`seam_slack`] keeps the piece in
+/// front of a seam however short, so that an IN a few tenths of a second
+/// before the join keeps the earlier recording's last still, as the same
+/// pictures in one file keep it. But a range opening under half a field
+/// before a picture opens on that picture in one file, and the parts of a
+/// camera or `cat` with sound join a few milliseconds off the frame grid
+/// (40.021): an IN on the join's frame (40.0) kept a 21 ms piece, the cutter
+/// laid the earlier recording's last still there for a whole field over the
+/// later recording's opening sound, and then played that sound again
+/// (`cam3n.ts --keep 40-50`: 10.50 s where 0.9.3 and the one-clock twin give
+/// 10.00 s). Such a piece is dropped, as 0.9.3 emptied it, and the range
+/// opens on the later recording. Nothing changes on any other recording.
+fn no_sliver_before_a_seam(src: &crate::Source, ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if src.joins.is_empty() || !crate::cut::comes_as_stills(&src.video) {
+        return ranges;
+    }
+    let slack = crate::cut::on_a_picture_slack(&src.video);
+    ranges
+        .into_iter()
+        .filter(|&(a, b)| {
+            let in_front = src
+                .joins
+                .iter()
+                .any(|s| (s.ends.min(s.time) - b).abs() < 1e-9);
+            let own_picture = src.points.iter().any(|p| p.time >= a - slack && p.time < b - slack);
+            !in_front || own_picture || crate::cut::still_up_from(src, a, b).is_some()
+        })
+        .collect()
 }
 
 /// The seams, as the times the planner works in.

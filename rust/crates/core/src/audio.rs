@@ -2533,6 +2533,12 @@ struct Decoded {
     pcm: Pcm,
     /// The same samples as integers, for 32-bit PCM. See [`int32_pcm`].
     wide: Option<Ints>,
+    /// Whether the frame's packet names its channels in a program config
+    /// element ([`crate::adts::pce_of`]), and whether it is one read against
+    /// such an element sent before it (`channel_config` 0 with none of its
+    /// own). See [`boundary_patches`].
+    names: bool,
+    bare: bool,
 }
 
 impl Decoded {
@@ -2801,6 +2807,17 @@ pub fn boundary_patches(
         );
         return Ok(out);
     }
+    // Said with the two notes below as with the two above: a track nothing
+    // rewrites takes no fade, and a cut asked for one with nothing saying it
+    // was left off -- a dual-mono or 5.1 track whose frames name their
+    // channels in a program config element.
+    let unfaded = |fades: &[(f64, f64)]| {
+        if fades.iter().any(|(a, b)| *a > 0.0 || *b > 0.0) {
+            " The fade asked for at the seams is not on it either."
+        } else {
+            ""
+        }
+    };
     let probe = match open_encoder(
         encoder_for(params.id()),
         sample_format(&params),
@@ -2814,8 +2831,9 @@ pub fn boundary_patches(
         Err(e) => {
             crate::say!(
                 "note: {:?} audio cannot be re-encoded here ({e}), so it was copied, \
-                 boundaries and all.",
-                params.id()
+                 boundaries and all.{}",
+                params.id(),
+                unfaded(fades),
             );
             return Ok(out);
         }
@@ -2846,7 +2864,8 @@ pub fn boundary_patches(
         if !same {
             crate::say!(
                 "note: this AAC names its channels in a program config element that the encoder \
-                 here does not write as it does, so its frames are copied, boundaries and all."
+                 here does not write as it does, so its frames are copied, boundaries and all.{}",
+                unfaded(fades),
             );
             return Ok(out);
         }
@@ -3018,8 +3037,9 @@ pub fn boundary_patches(
             // as they were before this test.
             // An edge on a frame's own boundary has no frame of its own to
             // patch (`run_range` with no reach answers nothing there): the
-            // frames either side of it are asked instead, as a reach of one
-            // sample finds them. Unasked, such an edge with a fade had its
+            // first two kept frames from it are asked instead (the frame that
+            // begins or ends on it and the guard beside that one), as a reach
+            // of one sample finds them. Unasked, such an edge with a fade had its
             // frames of the other shape rewritten in the track's after all.
             let at_edge = run_range(&frames, edge, is_head, 0).or_else(|| run_range(&frames, edge, is_head, 1));
             if !one_shape
@@ -3027,6 +3047,26 @@ pub fn boundary_patches(
                 && at_edge.is_some_and(|(a, b)| {
                     frames[a..=b].iter().any(|f| !f.unread && f.shape.0 != audio.channels)
                 })
+            {
+                continue;
+            }
+            // **Nor over the frame that names a stretch's channels**, on a
+            // track whose own frames name theirs in the header. A stretch of
+            // another shape described by a program config element can say so
+            // in its first frame only (FFmpeg's encoder does), and every frame
+            // after it is read against that one. A fade reaching into such a
+            // stretch wrote its first frame again in the track's shape, the
+            // element went with it, and the 30 s of 5.1 after it did not
+            // decode at all. Left as the recording has it, as an edge in
+            // another shape is above, where a frame past the run is one read
+            // against the element; a stretch that names its channels in every
+            // frame (dual mono, say) loses nothing and is written as before.
+            // A run put into the track's shape on purpose (`foreign`)
+            // replaces every frame of the stretch it covers.
+            if !foreign
+                && matches!(framing, Some(Framing::Adts(f)) if f.channel_config != 0)
+                && frames[emit.0..=emit.1].iter().any(|f| f.names)
+                && frames[emit.1 + 1..].iter().any(|f| f.bare)
             {
                 continue;
             }
@@ -3303,6 +3343,8 @@ fn decode_on(
     // frames a fade-out runs over.
     let mut ended = false;
     let mut last_bytes = 0;
+    let mut last_names = false;
+    let mut last_bare = false;
     // The track's frames as the writers take them: a frame of a program
     // stream stamped with the next one's time is put back where it belongs
     // ([`crate::input::LateFrames`]), so a patch is keyed on the stamp the
@@ -3349,6 +3391,9 @@ fn decode_on(
                 // One packet is one frame for everything here, so what the
                 // packet cost is what this frame cost.
                 last_bytes = packet.size();
+                let header = packet.data().and_then(crate::adts::AdtsFormat::parse);
+                last_names = packet.data().and_then(crate::adts::pce_of).is_some();
+                last_bare = header.is_some_and(|h| h.channel_config == 0) && !last_names;
                 last_bytes
             }
             None => {
@@ -3423,6 +3468,8 @@ fn decode_on(
                 unread,
                 pcm,
                 wide,
+                names: last_names,
+                bare: last_bare,
             });
             if t > at {
                 past += 1;
@@ -4126,6 +4173,8 @@ mod tests {
             unread: false,
             pcm: vec![vec![1.0; n]],
             wide: None,
+            names: false,
+            bare: false,
         }
     }
 
@@ -4391,6 +4440,8 @@ mod tests {
             unread: false,
             pcm: vec![vec![0.0; 1536]],
             wide: None,
+            names: false,
+            bare: false,
         };
         // 1792 bytes of a 1536 sample frame at 48 kHz is 448 kbit/s, which
         // is what the frames of a 5.1 AC-3 track are.

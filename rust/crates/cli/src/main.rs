@@ -2866,10 +2866,16 @@ fn run() -> Result<()> {
     // overlap is kept once, from the later one), or the clock between two of
     // a recorder's stretches. Left out without a word, `--keep 2-5 --keep
     // 17-20` on such a file wrote the first range alone and said "1 range(s)".
+    // To the millisecond the note prints the stretch in: those bounds typed
+    // back (`--keep 48.021-50.631` for 48.0207..50.6307) reached a fraction
+    // of a millisecond past it, which holds no picture either (the planner's
+    // own slack is a millisecond at the least), and the range went without
+    // a word again.
     if named_ranges {
         let holes = src.unwritten();
+        let ms = 0.0005;
         for &(start, end) in &ranges {
-            if let Some(&(from, to)) = holes.iter().find(|&&(from, to)| start >= from && end <= to) {
+            if let Some(&(from, to)) = holes.iter().find(|&&(from, to)| start >= from - ms && end <= to + ms) {
                 smartcut_core::say!(
                     "note: range {}-{} lies where the recording keeps no picture ({} to {}, where \
                      one recording gives way to the next), and keeps nothing",

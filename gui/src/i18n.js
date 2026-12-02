@@ -426,7 +426,7 @@ const CATALOG = {
     "list.removed": "クリップを {n} 本削除しました。Ctrl+Z か「削除を元に戻す」で戻せます",
     "list.restoreClash": "{names} は同じファイルがもう一覧にあるので、戻していません",
     "list.copyWalkOwed":
-      "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから複製してください（待たずに渡すときは編集画面の「このまま渡す」を押してください）",
+      "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから複製してください（待たずに渡すときは、編集画面の「このまま渡す」を押してください。このボタンは OK を押すと表示されます）",
     "list.removeWalkOwedTitle": "クリップ削除",
     "list.removeWalkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。いま削除すると、読み込み中に加えた編集は「削除を元に戻す」でも戻りません（編集画面を開く前の状態で戻ります）。読み込みが終わるのを待てば、編集ごと戻せます。削除しますか？",
@@ -1928,10 +1928,10 @@ const CATALOG = {
     "list.removed": "Removed {n} clip{n?s}. Ctrl+Z or Undo remove puts them back",
     "list.restoreClash": "Not put back because the same file is in the list again: {names}",
     "list.copyWalkOwed":
-      "\"{name}\" is still being read in the editor. Duplicate it once it has been read to the end (or press \"Hand over now\" there not to wait)",
+      "\"{name}\" is still being read in the editor. Duplicate it once it has been read to the end (or, not to wait, press \"Hand over now\" in the editor, which OK puts up)",
     "list.removeWalkOwedTitle": "Remove clip",
     "list.removeWalkOwed":
-      "\"{name}\" is still being read in the editor. Removed now, the edits made while it is read do not come back with Undo remove (it comes back as it was before the editor opened it); once it has been read to the end, they do. Remove it?",
+      "\"{name}\" is still being read in the editor. Removed now, the edits made while it is read do not come back with Undo remove (it comes back as it was before the editor opened it); once it has been read to the end, they do. Remove anyway?",
 
     // --- the menu on the right button --------------------------------------
     "rowmenu.edit": "Cut editor",
