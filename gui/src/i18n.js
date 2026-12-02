@@ -429,7 +429,7 @@ const CATALOG = {
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから複製してください（待たずに渡すときは、編集画面の「このまま渡す」を押してください。このボタンは OK を押すと表示されます）",
     "list.removeWalkOwedTitle": "クリップ削除",
     "list.removeWalkOwed":
-      "編集画面で「{name}」をまだ読み込んでいます。いま削除すると、読み込み中に加えた編集は「削除を元に戻す」でも戻りません（編集画面を開く前の状態で戻ります）。読み込みが終わるのを待てば、編集ごと戻せます。削除しますか？",
+      "編集画面で「{name}」をまだ読み込んでいます。いま削除すると、読み込み中に加えた編集は「削除を元に戻す」で戻らないことがあります（そのときは編集画面を開く前の状態で戻ります）。読み込みが終わるのを待てば、編集ごと戻せます。削除しますか？",
 
     // --- 右クリックメニュー ------------------------------------------------
     //
@@ -1931,7 +1931,7 @@ const CATALOG = {
       "\"{name}\" is still being read in the editor. Duplicate it once it has been read to the end (or, not to wait, press \"Hand over now\" in the editor, which OK puts up)",
     "list.removeWalkOwedTitle": "Remove clip",
     "list.removeWalkOwed":
-      "\"{name}\" is still being read in the editor. Removed now, the edits made while it is read do not come back with Undo remove (it comes back as it was before the editor opened it); once it has been read to the end, they do. Remove anyway?",
+      "\"{name}\" is still being read in the editor. Removed now, the edits made while it is read may not come back with Undo remove (it then comes back as it was before the editor opened it); once it has been read to the end, they do. Remove anyway?",
 
     // --- the menu on the right button --------------------------------------
     "rowmenu.edit": "Cut editor",
