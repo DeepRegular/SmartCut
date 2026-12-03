@@ -2,7 +2,7 @@
 
 [← Documentation](../README.md) ・ [← SmartCut](../../README.md) ・ [日本語](known-issues.ja.md)
 
-What does not yet work as it should in SmartCut 0.9.5, and the way round it
+What does not yet work as it should in SmartCut 0.9.6, and the way round it
 where there is one. The release notes link here rather than listing these.
 
 - A *joined recording* below is one file made by putting recordings end to end
