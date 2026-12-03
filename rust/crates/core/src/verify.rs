@@ -1981,6 +1981,36 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     })
             })
             .collect();
+        // **Nor where the frame is not stated, of a codec whose packets are
+        // all one length**: Opus, FLAC and ALAC in an `.mp4` state none, and
+        // a correct cut of one whose sound paused for 2 s was called "13.993s
+        // against 16.000s OFF". There a packet stated past four of the
+        // usual one -- the length most packets read so far have -- is held
+        // to that: the one before a hole.
+        //
+        // The usual one, not the shortest: where two files were put end to
+        // end (`ffmpeg -f concat -c copy`), the first one's last packet is
+        // its remainder, a few hundred samples, and every whole packet after
+        // it was taken for the one before a hole -- a correct cut over the
+        // join said "5.832s with none of this track in the source", and a
+        // loss that size there would have passed.
+        let unstated: Vec<bool> = src
+            .audios
+            .iter()
+            .zip(&frame)
+            .map(|(a, &f)| {
+                mp4 && f <= 0.0
+                    && ictx.stream(a.stream_index).is_some_and(|s| {
+                        matches!(s.parameters().id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC)
+                    })
+            })
+            .collect();
+        // Per track: how many packets of each length (the bits of the
+        // seconds), and the usual one with its count -- the most packets, the
+        // shorter on a tie, so a hole met second is still one.
+        let mut lengths: Vec<std::collections::HashMap<u64, u32>> =
+            vec![std::collections::HashMap::new(); tracks.len()];
+        let mut usual: Vec<(f64, u32)> = vec![(0.0, 0); tracks.len()];
         // A picture whose packet carries no time is where its order puts it,
         // as the cut and the source's pictures have it: see
         // [`crate::preview::Untimed`]. Knowing the record's sets, as the read
@@ -2071,6 +2101,18 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 let d = packet.duration();
                 let length = (if d > 0 { d as f64 * tb } else { 0.0 }).max(frame[k]);
                 let length = if one_frame[k] && length > 4.0 * frame[k] { frame[k] } else { length };
+                let length = if unstated[k] && length > 0.0 {
+                    let n = lengths[k].entry(length.to_bits()).or_insert(0);
+                    *n += 1;
+                    let (was, most) = usual[k];
+                    if *n > most || (*n == most && length < was) {
+                        usual[k] = (length, *n);
+                    }
+                    let held = usual[k].0;
+                    if length > 4.0 * held { held } else { length }
+                } else {
+                    length
+                };
                 if length > 0.0 {
                     // And a gap under a tick of the clock is the clock's
                     // rounding, not a hole.

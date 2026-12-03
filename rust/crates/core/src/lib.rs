@@ -1611,6 +1611,81 @@ fn with_pictures_once(
     Ok((src, track))
 }
 
+/// The entry point of the recording after an overlapped join to begin it
+/// at: `first`, its first, unless its sound begins after that picture.
+///
+/// **The two recordings do not stop and start their sound where they stop
+/// and start their pictures.** A broadcast sends a picture up to a second
+/// ahead of when it is shown and the sound with it about half a second
+/// ahead, so the recording after a join can begin just in front of an I
+/// picture whose sound had already gone by: from that picture to its first
+/// sound frame it has none, and the cut, keeping the recording before only
+/// up to that picture, was silent there (0.15 s on a CS channel) although
+/// the recording before holds that sound. So where it does, the join moves
+/// on to the first entry point the recording after has sound for, as long
+/// as the recording before still holds everything up to it: a whole entry
+/// point beyond it, and its sound. Otherwise it stays where it was.
+///
+/// `Some` with the time of that later entry point, `None` to keep `first`.
+fn sound_ready(
+    input: &input::Input,
+    seam: &restamp::Seam,
+    tracks: &[usize],
+    start_time: f64,
+    points: &[AccessPoint],
+    fd: f64,
+    first: f64,
+) -> Option<f64> {
+    /// How far in front of the join the recording before's last sound is
+    /// looked for, and how far after it the one after's first.
+    const BEFORE: u64 = 1 << 20;
+    const AFTER: u64 = 8 << 20;
+    if tracks.is_empty() {
+        return None;
+    }
+    let mut ictx = input::demux(&input.url).ok()?;
+    let from = seam.at.saturating_sub(BEFORE);
+    unsafe {
+        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
+            return None;
+        }
+    }
+    // Per track: where the sound of the recording before ends, and where
+    // that of the one after begins, in seconds on the points' clock.
+    let mut before = vec![f64::NEG_INFINITY; tracks.len()];
+    let mut after: Vec<Option<f64>> = vec![None; tracks.len()];
+    for (s, p) in ictx.read_packets() {
+        let pos = p.position();
+        if pos >= 0 && pos as u64 > seam.at + AFTER {
+            break;
+        }
+        let Some(k) = tracks.iter().position(|&t| t == s.index()) else { continue };
+        let (Some(pts), true) = (p.pts(), pos >= 0) else { continue };
+        let tb = f64::from(s.time_base());
+        let at = pts as f64 * tb - start_time;
+        if (pos as u64) < seam.at {
+            before[k] = before[k].max(at + p.duration() as f64 * tb);
+        } else if after[k].is_none() {
+            after[k] = Some(at);
+            if after.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    let heard = after.iter().flatten().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+    let held = before.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+    // A stamp a whole turn of the clock away, or none: nothing to go on.
+    if !heard.is_finite() || !held.is_finite() || (heard - first).abs() > 60.0 || heard <= first + 1e-3 {
+        return None;
+    }
+    let ready = points.iter().find(|p| p.time >= heard - 1e-3)?.time;
+    let ends = seam.ends + (ready - seam.time);
+    let pictures = points
+        .iter()
+        .any(|p| p.pos >= 0 && (p.pos as u64) < seam.at && p.time > ends + fd / 2.0);
+    (pictures && held >= ends - 1e-3).then_some(ready)
+}
+
 /// Put a [`Source`] together out of the container's answer and an index.
 fn assemble(
     path: &str,
@@ -1780,10 +1855,29 @@ fn assemble(
     // the one before stops where that picture was broadcast, and the cut
     // passes from one to the other without a picture twice or one missing.
     if input.found_joined().is_some() {
+        let mut tracks: Vec<usize> = audios
+            .iter()
+            .chain(audio.iter())
+            .map(|a| a.stream_index)
+            .collect();
+        tracks.sort_unstable();
+        tracks.dedup();
         for seam in joins.iter_mut().filter(|s| s.ends < s.time) {
             if let Some(first) = points.iter().find(|p| p.time >= seam.time - fd / 2.0) {
                 let twice = seam.time - seam.ends;
-                seam.ends = (seam.ends + (first.time - seam.time)).min(seam.time);
+                let mut first = first.time;
+                // Begun later, where its sound has begun: the entry points
+                // in front of that are taken out, so that everything that
+                // says where the recording after begins -- the planner, the
+                // stretch the cut leaves unwritten, the captions' look back,
+                // the editor -- says it from the same one. What they named
+                // is the recording before's, kept from it.
+                if let Some(ready) = sound_ready(&input, seam, &tracks, start_time, &points, fd, first) {
+                    let at = seam.time;
+                    points.retain(|p| !(p.time >= at - fd / 2.0 && p.time < ready - fd / 2.0));
+                    first = ready;
+                }
+                seam.ends = (seam.ends + (first - seam.time)).min(seam.time);
                 // **Not where the recording after can first be cut from
                 // where the one before has already ended** (an overlap
                 // shorter than a GOP): the one before is kept to its end and

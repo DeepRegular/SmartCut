@@ -563,6 +563,9 @@ async function edit(clip) {
   // come up -- owes them again, or the row was written whole.
   if (left) leftVisits.set(left.id, { before, editedBefore, owedBack, playsOwed: !!left.playsOwed });
   editing = clip;
+  // The window is told of the lane's newer answer now (`tellEditor`), and
+  // what this visit finds is newer still: no longer passed by (`editor-state`).
+  if (clip.cmTaken && clip.cmTaken.newer) delete clip.cmTaken;
   if (!again) arrived();
   // The row the window is leaving, where its last report came while it was
   // still this window's row and before that visit's walk had landed
@@ -755,7 +758,13 @@ if (listen) {
         // finding's marks are in this report, and the row came back still
         // owing them to the editor, which put them down again.
         const took = gone.cmTaken;
-        if (took) {
+        if (took && took.newer) {
+          // The lane's answer landed on the row while it was back in the
+          // list, and was kept over the visit's finding (`remove`): what this
+          // report's band says is older. One of nothing still has that band
+          // to take down, as `runCm` says for a row with one.
+          if (!gone.cmPending && Array.isArray(state.cmBlocks) && state.cmBlocks.length) gone.cmNothingOwed = true;
+        } else if (took) {
           gone.cmState = took.state;
           gone.cmPhase = took.phase;
           gone.cmInserts = took.inserts;
@@ -797,8 +806,15 @@ if (listen) {
     // editor sent -- it repeats its note each time -- read as a new
     // detection, took the booking back and moved what キャンセル returns to.
     const booked = clip.cmState === "queued" || clip.cmState === "running";
+    // A row put back by 削除を元に戻す before its walk landed, on which the
+    // lane has since landed an answer of its own (`cmTaken.newer`, see
+    // `runCm`): the finding this report carries is the visit's, older than
+    // the row's, and the window was never told of the newer one, which the
+    // row keeps (still owed to the editor). Taken, the lane's answer was lost.
+    const newer = clip !== editing && !!(clip.cmTaken && clip.cmTaken.newer);
     const landed =
       !unaware &&
+      !newer &&
       state.cmNote &&
       (clip.cmPending ||
         (clip.cmNothingOwed && !booked) ||
@@ -809,11 +825,19 @@ if (listen) {
     // every detection are not edits, whichever window ran them.
     if (state.touched) clip.edited = true;
     clip.edit = state;
+    // The band of the older finding is in the edit now: a newer answer of
+    // nothing owes the editor its taking down (see `runCm`).
+    if (newer && !clip.cmPending && Array.isArray(state.cmBlocks) && state.cmBlocks.length) clip.cmNothingOwed = true;
     // Kept beside the edit, not in it: see `walkOwedRow`.
     clip.walkOwed = !!walkOwed;
     // Settled by this report where the row was put back before its walk
-    // landed (`landed` above answers for the finding); see `remove`.
-    if (!walkOwed) delete clip.cmTaken;
+    // landed (`landed` above answers for the finding); see `remove`. Kept
+    // where the lane's answer is the newer: the window repeats the visit's
+    // finding in every report it sends, and the next one, read as a landing
+    // against the answer still owed (`cmPending`), put it back over the
+    // lane's. Gone with the window (`editor-closed`); a visit of the row's
+    // own is told of the lane's answer and passes `newer` by.
+    if (!walkOwed && !newer) delete clip.cmTaken;
     // A visit that came before the list's walk and has not had its own walk
     // land: the playlist's cuts are not in what it sent, and still owed. A
     // row the window has already left -- the next row double-clicked while
@@ -825,7 +849,7 @@ if (listen) {
       if (clip !== editing) takePlays(clip);
     }
     const known = state.detectedWith || {};
-    if (state.cmNote && (landed || !booked) && !unaware) {
+    if (state.cmNote && (landed || !booked) && !unaware && !newer) {
       const had = clip.cmState === "done";
       // The row's answer as it stood before the first finding to land on
       // such a visit -- the list's, or one run in there, which went the
@@ -2269,6 +2293,10 @@ async function runCm(clip) {
     clip.cmInserts = res.partial ? null : !!res.inserts;
     clip.cmPhase = cmNote(res);
     clip.cmSource = "run";
+    // Newer than the finding a removal took for the row (`cmTaken`, see
+    // `remove`): neither that finding nor the answer from before the visit
+    // is to be put back over this one.
+    if (clip.cmTaken) clip.cmTaken.newer = true;
     // The marks themselves need to know where the material starts, which is
     // the editor's business; the list only carries the finding across.
     clip.cmPending = res.blocks.length > 0;
@@ -4016,6 +4044,12 @@ async function remove(doomed, { undoable = true } = {}) {
       // with none of its marks.
       const owed = visit.owedBack;
       const rebooked = c.cmState === "queued" || c.cmState === "running";
+      // A row put back before the landing and taken out again, on which the
+      // lane landed an answer in between (`runCm`): that answer is newer
+      // than both the visit's finding and the one from before it, and is
+      // kept -- over it, the landing put the visit's finding back and the
+      // lane's was lost.
+      if (c !== editing && c.cmTaken && c.cmTaken.newer) continue;
       if (!visit.before && owed && owed.id === c.id && !rebooked) {
         // A row the window still waits on (not the one it is on, which goes
         // with the window) reports once its walk lands, and that report is

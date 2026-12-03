@@ -4756,7 +4756,15 @@ fn read_caption_before(
             break;
         }
         if t >= until {
-            sent.push((t, packet));
+            // Once, where both recordings of an overlap hold it: the
+            // statement read from the one before (moved onto the later
+            // one's clock) and from the one after, at the same instant of
+            // the broadcast, went into the crossing twice.
+            let again = overlapped.is_some()
+                && sent.iter().any(|(at, p)| (at - t).abs() < 1e-3 && p.data() == packet.data());
+            if !again {
+                sent.push((t, packet));
+            }
             continue;
         }
         if from_byte.is_some_and(|at| u64::try_from(packet.position()).is_ok_and(|p| p < at)) {
@@ -6218,6 +6226,9 @@ struct GraphicsBefore {
 // its own head for what it does.
 #[path = "cut_conform.rs"]
 mod conformed;
+// The numbers an HEVC seam's parameter sets are written under; see its head.
+#[path = "hevc_ids.rs"]
+mod hevc_ids;
 use conformed::conform_segment;
 // The seam window scales a reel into the master the way the cut does.
 pub(crate) use conformed::{convert_matrices, far_slack, matrices};
@@ -7294,6 +7305,8 @@ struct SeamEncoder {
     /// again whenever that changes.
     into: Option<ff::format::Pixel>,
     scaler: Option<((u32, u32, ff::format::Pixel), ff::software::scaling::Context)>,
+    /// What an HEVC encoder writes is renumbered with. See [`hevc_ids`].
+    hevc_ids: Option<hevc_ids::Renumber>,
 }
 
 impl std::ops::Deref for SeamEncoder {
@@ -7545,6 +7558,10 @@ struct Signalling {
     /// below 64) the recording's own record and opening packets use. A seam
     /// is written under a number none of them has; see [`seam_set_id`].
     h264_ids: u64,
+    /// The HEVC parameter set numbers the recording's own record and
+    /// opening packets use. A seam's sets are renumbered to ones none of
+    /// them has; see [`hevc_ids`].
+    hevc_ids: hevc_ids::Used,
     /// How many slices the recording's first key picture is coded in, where
     /// that is more than one. See [`open_encoder_as`].
     h264_slices: Option<usize>,
@@ -8590,6 +8607,33 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
             h264_set_ids(sets.iter().map(|s| s.as_slice()))
         };
     }
+    // And HEVC's, for the same reason. See [`hevc_ids`].
+    let hevc = src.video.codec == "hevc";
+    if hevc {
+        let record = unsafe {
+            let p = params.as_ptr();
+            if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+            }
+        };
+        let sets = parameter_sets("hevc", record);
+        if sets.is_empty() {
+            for nal in crate::bitstream::nal_payloads(record, NalFraming::AnnexB) {
+                out.hevc_ids.take(nal);
+            }
+        } else {
+            for set in &sets {
+                out.hevc_ids.take(set);
+            }
+        }
+    }
+    let hevc_ids_of = |packet: &ff::Packet, ids: &mut hevc_ids::Used| {
+        for nal in crate::bitstream::nal_payloads(packet.data().unwrap_or(&[]), src.video.framing) {
+            ids.take(nal);
+        }
+    };
     let slices_of = |packet: &ff::Packet| {
         packet.data().map_or(0, |d| {
             crate::bitstream::nal_payloads(d, src.video.framing)
@@ -8612,6 +8656,14 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
                 }
             }
             out.h264_slices = out.h264_slices.filter(|&n| n > 1);
+            return out;
+        }
+        if hevc {
+            for (stream, packet) in ictx.read_packets().take(64) {
+                if stream.index() == ist {
+                    hevc_ids_of(&packet, &mut out.hevc_ids);
+                }
+            }
             return out;
         }
         // **Before the way out, not after it.** What the recording's own
@@ -8669,6 +8721,9 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
             if packet.is_key() && out.h264_slices.is_none() {
                 out.h264_slices = Some(slices_of(&packet));
             }
+        }
+        if hevc {
+            hevc_ids_of(&packet, &mut out.hevc_ids);
         }
         if out.coded_transfer.is_none() {
             out.coded_transfer = packet
@@ -10266,6 +10321,8 @@ fn open_encoder_as(
         encoder: enc,
         into,
         scaler: None,
+        hevc_ids: (params.id() == ff::codec::Id::HEVC)
+            .then(|| hevc_ids::Renumber::new(signalling.hevc_ids)),
     })
 }
 
@@ -10856,7 +10913,7 @@ fn stated_sequence(params: &ff::codec::Parameters) -> Option<bool> {
 /// This has to happen between sends, not just at the end: an encoder that
 /// has filled its output queue refuses further frames with EAGAIN.
 fn drain_encoder_shown(
-    encoder: &mut ff::encoder::video::Encoder,
+    encoder: &mut SeamEncoder,
     reframe: Option<&Reframe>,
     placed: &std::collections::HashMap<i64, (i64, i64)>,
     shown: Option<&Mpeg2Display>,
@@ -10872,6 +10929,21 @@ fn drain_encoder_shown(
         // output timeline, and how long it lasts, were noted at the time.
         let index = packet.pts().unwrap_or(0);
         let (display, fields) = placed.get(&index).copied().unwrap_or((index, 2));
+        // HEVC's parameter sets, and the slices that name them, under
+        // numbers of the seam's own. See [`hevc_ids`].
+        let packet = match encoder.hevc_ids.as_mut() {
+            Some(ids) => match ids.rewrite(packet.data().unwrap_or(&[]))? {
+                Some(data) => {
+                    let mut out = ff::Packet::copy(&data);
+                    out.set_flags(packet.flags());
+                    out.set_pts(packet.pts());
+                    out.set_dts(packet.dts());
+                    out
+                }
+                None => packet,
+            },
+            None => packet,
+        };
         let packet = match reframe {
             // The encoder writes start codes; the container wants lengths.
             Some(r) if packet.data().map(is_annexb).unwrap_or(false) => {

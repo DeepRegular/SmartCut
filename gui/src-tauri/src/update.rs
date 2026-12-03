@@ -552,6 +552,9 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
     let mut done = 0u64;
     let failed = |e: String| {
         let _ = std::fs::remove_file(&part);
+        // Made for this file only, as a rule: not left empty beside the
+        // install until the next start (a folder holding anything stays).
+        let _ = std::fs::remove_dir(&dir);
         e
     };
     loop {

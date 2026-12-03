@@ -2040,6 +2040,308 @@ fn sent_again(s: &Stream, from: u64, after: u64, buf: &[u8], b: i64) -> bool {
     false
 }
 
+// --- what a recording joined on begins in the middle of --------------------
+
+/// How far into a recording joined on [`Leads::read`] looks for each PID's
+/// first unit at most: past every picture a broadcast sends, however large.
+pub const LEAD_SCAN: usize = 4 << 20;
+
+/// How much of it settles the question, where every PID met by then has
+/// begun a unit of its own -- which is nearly always: the sound and the
+/// tables begin one every few tens of milliseconds, and a picture within a
+/// second. Read first, and more only where it does not ([`Leads::waiting`]),
+/// so that a `cat` of many short parts is not read several times over.
+pub const LEAD_SETTLED: usize = 256 << 10;
+
+/// How far in front of a join [`Leads::read`] looks for the start of the
+/// last sound unit the recording before it began: one is sent every quarter
+/// of a second at most (a broadcast's 4 KB units), which is under half of
+/// this at 40 Mbit/s.
+pub const TAIL_SCAN: usize = 512 << 10;
+
+/// The packets on either side of a join of two recordings that hold half a
+/// unit: at the head of the one joined on, the tail of a picture or a sound
+/// unit whose start it never had; at the end of the one before, a sound frame
+/// whose end it never had.
+///
+/// **They are not one unit.** The recording before the join stops where its
+/// file stopped, part way through the last unit of every PID, and
+/// libavformat, reading on, finishes that unit with the first packets of the
+/// same PID it meets -- the tail of another one. At a join where two
+/// recordings of one channel overlapped and the one before stops inside the
+/// picture the one after begins with, the sound kept up to that picture
+/// ended with a frame of sound from a second before and two that could not
+/// be decoded. So the head's half units are left out. And so is the ADTS
+/// frame the recording before cut short -- the packets that hold only it,
+/// and its bytes in the one it begins in: kept, the sound parser made one
+/// frame of it and the first frame after the join, which no decoder takes.
+/// The whole frames in front of it in the same unit are kept. A picture cut short is left as it is: it is where
+/// an entry point can stand ([`crate::assemble`]'s "again"), and the cut
+/// keeps none of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leads {
+    /// Per PID, a stretch of its packets to leave out: from the join (or
+    /// from the packets holding only an ADTS frame the recording before cut
+    /// short) to the first packet after the join that begins a unit of its
+    /// own (or the end of what was read).
+    out: Vec<(u16, u64, u64)>,
+    /// The packet each ADTS frame the recording before cut short begins in,
+    /// and how much of its payload is in front of that frame: all it is to
+    /// carry. See [`trim`].
+    trims: Vec<(u64, usize)>,
+    /// Whether the head read was too short to say: a PID still waiting for
+    /// its first unit, or less than [`LEAD_SETTLED`] of it.
+    pub waiting: bool,
+}
+
+impl Leads {
+    /// Read the bytes on either side of the join at `at`: `back`, the end of
+    /// the recording before (up to [`TAIL_SCAN`]), and `head`, the start of
+    /// the one after (up to [`LEAD_SCAN`]).
+    pub fn read(at: u64, back: &[u8], head: &[u8], packet: usize) -> Leads {
+        let mut out: Vec<(u16, u64, u64)> = Vec::new();
+        let pid_of = |ts: &[u8]| (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
+        let mut through = at;
+        for (i, p) in head.chunks_exact(packet).enumerate() {
+            let ts = &p[packet - 188..];
+            let here = at + (i * packet) as u64;
+            through = here + packet as u64;
+            // A packet with no payload is no part of a unit, and a PID that
+            // sends nothing else -- the clock reference of most broadcasts,
+            // on a PID of its own -- would otherwise be waited on to the
+            // end of LEAD_SCAN at every join.
+            if ts[0] != 0x47 || pid_of(ts) == 0x1FFF || ts[3] & 0x10 == 0 {
+                continue;
+            }
+            let pid = pid_of(ts);
+            let begins = ts[1] & 0x40 != 0;
+            match out.iter_mut().find(|m| m.0 == pid) {
+                // u64::MAX: met, and still waiting for a unit to begin.
+                Some(m) if begins && m.2 == u64::MAX => m.2 = here,
+                Some(_) => {}
+                None => out.push((pid, at, if begins { here } else { u64::MAX })),
+            }
+            if (i + 1) * packet >= LEAD_SETTLED && out.iter().all(|m| m.2 != u64::MAX) {
+                break;
+            }
+        }
+        let waiting = head.len() < LEAD_SETTLED || out.iter().any(|m| m.2 == u64::MAX);
+        for m in out.iter_mut().filter(|m| m.2 == u64::MAX) {
+            m.2 = through;
+        }
+        out.retain(|m| m.1 < m.2);
+
+        // The recording before, from the join back: each PID's last unit
+        // start, and how much of that unit is there.
+        let whole = back.len() / packet * packet;
+        let back = &back[back.len() - whole..];
+        let from = at - whole as u64;
+        let mut seen: Vec<u16> = Vec::new();
+        let mut trims: Vec<(u64, usize)> = Vec::new();
+        let mut carried: Vec<(u16, usize)> = Vec::new();
+        for (i, p) in back.chunks_exact(packet).enumerate().rev() {
+            let ts = &p[packet - 188..];
+            if ts[0] != 0x47 || pid_of(ts) == 0x1FFF {
+                continue;
+            }
+            let pid = pid_of(ts);
+            if seen.contains(&pid) {
+                continue;
+            }
+            let control = (ts[3] >> 4) & 0x3;
+            let payload = if control & 0x2 != 0 { 5 + ts[4] as usize } else { 4 };
+            let size = if control & 0x1 != 0 && payload < 188 { 188 - payload } else { 0 };
+            let sofar = carried.iter().find(|c| c.0 == pid).map_or(0, |c| c.1) + size;
+            if ts[1] & 0x40 == 0 {
+                match carried.iter_mut().find(|c| c.0 == pid) {
+                    Some(c) => c.1 = sofar,
+                    None => carried.push((pid, sofar)),
+                }
+                continue;
+            }
+            seen.push(pid);
+            let pes = &ts[payload.min(188)..];
+            // A sound unit (MPEG audio, AAC) that states its length.
+            if pes.len() < 6 || pes[..3] != [0, 0, 1] || !(0xC0..=0xDF).contains(&pes[3]) {
+                continue;
+            }
+            let stated = ((pes[4] as usize) << 8 | pes[5] as usize) + 6;
+            // Where each byte of the unit that is there lies in the file:
+            // its own packets, each one on from the one before by its
+            // continuity counter. **Not what comes after a packet that is
+            // not.** The join is where the recording after sends its first
+            // stamp, and what it sent before that -- the tail of a sound unit
+            // it never began, on the same PID -- lies in front of the join
+            // and reads as more of this unit: counted, a unit cut short was
+            // taken for a whole one and its last frame kept, run on into the
+            // other recording's bytes (a CS channel sending six frames a unit:
+            // half a second of the later recording's sound before its first
+            // picture laid at the end of the earlier one). Those packets are
+            // left out with the head's.
+            let mut bytes: Vec<u64> = Vec::new();
+            let mut counter: Option<u8> = None;
+            let mut foreign: Option<u64> = None;
+            for (j, q) in back.chunks_exact(packet).enumerate().skip(i) {
+                let ts = &q[packet - 188..];
+                if ts[0] != 0x47 || pid_of(ts) != pid {
+                    continue;
+                }
+                let control = (ts[3] >> 4) & 0x3;
+                let cc = ts[3] & 0x0F;
+                if let Some(was) = counter {
+                    let next = if control & 0x1 != 0 { (was + 1) & 0x0F } else { was };
+                    if cc != next {
+                        foreign = Some(from + (j * packet) as u64);
+                        break;
+                    }
+                }
+                counter = Some(cc);
+                let payload = if control & 0x2 != 0 { 5 + ts[4] as usize } else { 4 };
+                if control & 0x1 == 0 || payload >= 188 {
+                    continue;
+                }
+                let base = from + (j * packet + packet - 188) as u64;
+                bytes.extend((payload as u64..188).map(|k| base + k));
+            }
+            if let Some(f) = foreign {
+                match out.iter_mut().find(|m| m.0 == pid && m.1 <= at && at <= m.2) {
+                    Some(m) => m.1 = m.1.min(f),
+                    None => out.push((pid, f, at)),
+                }
+            }
+            let sofar = if foreign.is_some() { bytes.len() } else { sofar };
+            if stated > 6 && sofar < stated {
+                let local = |b: u64| -> u8 {
+                    let k = (b - from) as usize;
+                    back[k]
+                };
+                if bytes.len() < 9 {
+                    continue;
+                }
+                let first = 9 + local(bytes[8]) as usize;
+                let mut o = first;
+                // ADTS frames, one after another from the header on: the
+                // first that runs past what is there is the one cut short.
+                // A frame whose header itself is cut short (a few bytes of it
+                // after the last whole frame) is one too: kept, the parser
+                // read its length out of the other recording's bytes.
+                while o < bytes.len() {
+                    let length = if o + 6 <= bytes.len() {
+                        let h: Vec<u8> = (0..6).map(|k| local(bytes[o + k])).collect();
+                        if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
+                            break;
+                        }
+                        let length = ((h[3] as usize & 0x3) << 11) | (h[4] as usize) << 3 | (h[5] as usize) >> 5;
+                        if length < 7 {
+                            break;
+                        }
+                        length
+                    } else if local(bytes[o]) == 0xFF
+                        && (o + 1 == bytes.len() || local(bytes[o + 1]) & 0xF6 == 0xF0)
+                    {
+                        usize::MAX
+                    } else {
+                        break;
+                    };
+                    if length > bytes.len() - o {
+                        // The packets holding nothing but it are left out
+                        // (all of the unit, where it is the unit's first
+                        // frame); in the one it begins in, whole frames in
+                        // front of it, the packet is cut down to those.
+                        let unit = from + (i * packet) as u64;
+                        let begins = from + (bytes[o] - from) / packet as u64 * packet as u64;
+                        // How much of that packet's payload is in front of it.
+                        let ahead = o - bytes.iter().position(|&b| b >= begins).unwrap_or(o);
+                        let gone = if o == first {
+                            unit
+                        } else if ahead == 0 {
+                            begins
+                        } else {
+                            trims.push((begins, ahead));
+                            begins + packet as u64
+                        };
+                        match out.iter_mut().find(|m| m.0 == pid && m.1 <= at && at <= m.2) {
+                            Some(m) => m.1 = m.1.min(gone),
+                            None => out.push((pid, gone, at)),
+                        }
+                        break;
+                    }
+                    o += length;
+                }
+            }
+        }
+        Leads { out, trims, waiting }
+    }
+
+    /// Take out of the packets in `buf`, which begins at `at` bytes, the
+    /// half units [`Leads::read`] found. A packet keeps its place, its PID
+    /// and the clock reference it may carry: only its payload goes, as an
+    /// adaptation field that runs to its end.
+    pub fn cut(&self, at: u64, buf: &mut [u8], packet: usize) {
+        for (i, p) in buf.chunks_exact_mut(packet).enumerate() {
+            let here = at + (i * packet) as u64;
+            let ts = &mut p[packet - 188..];
+            if ts[0] != 0x47 {
+                continue;
+            }
+            let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
+            if self.out.iter().any(|&(p, from, to)| p == pid && (from..to).contains(&here)) {
+                unload(ts);
+            }
+        }
+        for &(b, keep) in &self.trims {
+            if let Some(k) = b.checked_sub(at).filter(|&k| k + packet as u64 <= buf.len() as u64) {
+                let k = k as usize;
+                trim(&mut buf[k + packet - 188..k + packet], keep);
+            }
+        }
+    }
+}
+
+/// Make a transport packet carry only the first `keep` bytes of its payload:
+/// they move to its end, and its adaptation field (kept, where it has one,
+/// with the clock reference it may carry) is stuffed out in front of them.
+fn trim(ts: &mut [u8], keep: usize) {
+    let control = (ts[3] >> 4) & 0x3;
+    let field = if control & 0x2 != 0 { 1 + ts[4] as usize } else { 0 };
+    let payload = 4 + field;
+    if control & 0x1 == 0 || payload + keep >= 188 || keep == 0 {
+        return;
+    }
+    let kept = ts[payload..payload + keep].to_vec();
+    let start = 188 - keep;
+    ts[payload.max(5)..start].fill(0xFF);
+    // An adaptation field that says nothing, where there was none or one of
+    // no length (a single stuffing byte, with no flags to keep): the byte
+    // that becomes its flags was payload, now 0xFF.
+    if field <= 1 && start > 5 {
+        ts[5] = 0;
+    }
+    ts[4] = (start - 5) as u8;
+    ts[3] |= 0x30;
+    ts[start..].copy_from_slice(&kept);
+}
+
+/// Make a transport packet carry no payload, keeping its adaptation field
+/// (and so its clock reference) where it has one.
+fn unload(ts: &mut [u8]) {
+    let control = (ts[3] >> 4) & 0x3;
+    if control & 0x1 == 0 {
+        return;
+    }
+    // The start of a unit no longer starts one.
+    ts[1] &= !0x40;
+    // An adaptation field that says nothing, where there was none or one of
+    // no length: the byte that becomes its flags was payload.
+    if control & 0x2 == 0 || ts[4] == 0 {
+        ts[5] = 0;
+    } else if ts[4] as usize > 183 {
+        return; // not a packet to reason about
+    }
+    ts[3] = (ts[3] & 0xCF) | 0x20;
+    ts[4] = 183;
+}
+
 /// The files [`confirm`] read whole and found to be one recording after all.
 type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
 static READ_WHOLE: std::sync::Mutex<Vec<Stamp>> = std::sync::Mutex::new(Vec::new());
@@ -2088,6 +2390,163 @@ mod tests {
             }
         }
         out
+    }
+
+    /// One 188-byte packet on `pid`: a unit start with a PES header of
+    /// `stream` stating `length`, or a continuation; `pcr` in an adaptation
+    /// field in front where asked.
+    fn unit_packet(pid: u16, start: Option<(u8, u16)>, pcr: bool) -> Vec<u8> {
+        let mut p = vec![0xAAu8; 188];
+        p[0] = 0x47;
+        p[1] = (pid >> 8) as u8 | if start.is_some() { 0x40 } else { 0 };
+        p[2] = pid as u8;
+        let mut at = 4;
+        if pcr {
+            p[3] = 0x30;
+            p[4] = 7;
+            p[5] = 0x10;
+            p[6..12].copy_from_slice(&[1, 2, 3, 4, 0x7E, 0]);
+            at = 12;
+        } else {
+            p[3] = 0x10;
+        }
+        if let Some((stream, length)) = start {
+            p[at..at + 6].copy_from_slice(&[0, 0, 1, stream, (length >> 8) as u8, length as u8]);
+        }
+        p
+    }
+
+    /// The half units on either side of a join are left out, and nothing
+    /// else: the head's continuations of every PID up to its first unit
+    /// start, and the sound unit the recording before could not finish --
+    /// not a whole one, not a picture cut short.
+    #[test]
+    fn half_units_at_a_join_are_left_out() {
+        let mut back = Vec::new();
+        back.extend(unit_packet(0x101, Some((0xC0, 170)), false)); // whole: 176 bytes
+        back.extend(unit_packet(0x100, Some((0xE0, 0)), true));
+        back.extend(unit_packet(0x101, Some((0xC0, 400)), false)); // cut short
+        back.extend(unit_packet(0x100, None, false));
+        back.extend(unit_packet(0x102, Some((0xE0, 4000)), false)); // a picture cut short
+        let at = 10 * 188;
+        let mut head = Vec::new();
+        head.extend(unit_packet(0x101, None, false));
+        head.extend(unit_packet(0x100, None, true));
+        head.extend(unit_packet(0x101, None, false));
+        head.extend(unit_packet(0x101, Some((0xC0, 170)), false));
+        head.extend(unit_packet(0x100, Some((0xE0, 0)), false));
+        head.extend(unit_packet(0x101, None, false));
+        let leads = Leads::read(at as u64, &back, &head, 188);
+        assert!(leads.waiting, "a head this short does not settle it");
+
+        let mut all = back.clone();
+        all.extend(&head);
+        let before = all.clone();
+        let from = (at - back.len()) as u64;
+        leads.cut(from, &mut all, 188);
+        let cut: Vec<bool> = all.chunks(188).zip(before.chunks(188)).map(|(a, b)| a != b).collect();
+        assert_eq!(cut, [false, false, false, false, false, true, true, true, false, false, false]);
+        for p in all.chunks(188).zip(&cut).filter(|c| *c.1).map(|c| c.0) {
+            assert_eq!(p[1] & 0x40, 0);
+            assert_eq!(p[3] & 0x30, 0x20, "an adaptation field only");
+            assert_eq!(p[4], 183);
+        }
+        // The clock reference stays.
+        assert_eq!(all[6 * 188 + 5], 0x10);
+        assert_eq!(&all[6 * 188 + 6..6 * 188 + 12], &[1, 2, 3, 4, 0x7E, 0]);
+
+        // A sound unit of ADTS frames cut short: the whole frame in front
+        // is kept, the one cut short goes.
+        let mut sound = unit_packet(0x101, Some((0xC0, 400)), false);
+        sound[10..18].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+        let frame = |at: usize, p: &mut Vec<u8>, len: usize| {
+            p[at..at + 6].copy_from_slice(&[0xFF, 0xF1, 0x50, 0x80 | (len >> 11) as u8, (len >> 3) as u8, (len << 5) as u8 | 0x1F]);
+        };
+        frame(18, &mut sound, 100); // 18..118, whole
+        frame(118, &mut sound, 300); // 118..418, cut short at 188
+        let mut all = sound.clone();
+        let leads = Leads::read(188, &sound, &unit_packet(0x101, Some((0xC0, 0)), false), 188);
+        leads.cut(0, &mut all, 188);
+        // The unit's header and the whole frame, 4..118, now end the packet.
+        assert_eq!(all[3] & 0x30, 0x30);
+        assert_eq!(all[4] as usize, 188 - 114 - 5);
+        assert_eq!(&all[188 - 114..], &sound[4..118]);
+
+        // The tail of a sound unit the recording after sent before its first
+        // stamp lies in front of the join: its continuity counter does not
+        // follow the unit's own packets, and it goes with the head's.
+        let with_cc = |mut p: Vec<u8>, cc: u8| {
+            p[3] = (p[3] & 0xF0) | cc;
+            p
+        };
+        let mut back = Vec::new();
+        back.extend(with_cc(unit_packet(0x101, Some((0xC0, 300)), false), 4));
+        back.extend(with_cc(unit_packet(0x101, None, false), 5));
+        back.extend(with_cc(unit_packet(0x101, None, false), 11)); // the later one's
+        back.extend(with_cc(unit_packet(0x100, Some((0xE0, 0)), false), 0));
+        let head = unit_packet(0x101, Some((0xC0, 170)), false);
+        let leads = Leads::read(back.len() as u64, &back, &head, 188);
+        let mut all = back.clone();
+        all.extend(&head);
+        let before = all.clone();
+        leads.cut(0, &mut all, 188);
+        let cut: Vec<bool> = all.chunks(188).zip(before.chunks(188)).map(|(a, b)| a != b).collect();
+        assert_eq!(cut, [false, false, true, false, false]);
+        // Without the break, the same unit is whole (2 x 184 bytes over a
+        // stated 306 is not cut short) and nothing goes.
+        let mut back2 = back.clone();
+        back2[2 * 188 + 3] = (back2[2 * 188 + 3] & 0xF0) | 6;
+        let leads = Leads::read(back2.len() as u64, &back2, &head, 188);
+        let mut all = back2.clone();
+        all.extend(&head);
+        let before = all.clone();
+        leads.cut(0, &mut all, 188);
+        assert_eq!(all, before);
+
+        // A frame cut short inside its own header goes as well.
+        let mut sound = unit_packet(0x101, Some((0xC0, 400)), false);
+        sound[10..18].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+        frame(18, &mut sound, 166); // 18..184, whole
+        sound[184..188].copy_from_slice(&[0xFF, 0xF1, 0x50, 0x80]); // 4 bytes of a header
+        let mut all = sound.clone();
+        let leads = Leads::read(188, &sound, &unit_packet(0x101, Some((0xC0, 0)), false), 188);
+        leads.cut(0, &mut all, 188);
+        assert_eq!(all[4] as usize, 188 - 180 - 5);
+        assert_eq!(&all[188 - 180..], &sound[4..184]);
+
+        // A PID that carries only a clock reference (no payload, never a
+        // unit start) is not waited on.
+        let mut pcr_only = unit_packet(0x1FF, None, true);
+        pcr_only[3] = 0x20;
+        pcr_only[4] = 183;
+        let mut settled = Vec::new();
+        for _ in 0..(LEAD_SETTLED / 188 + 2) {
+            settled.extend(&pcr_only);
+            settled.extend(unit_packet(0x100, Some((0xE0, 0)), false));
+        }
+        assert!(!Leads::read(0, &[], &settled, 188).waiting);
+
+        // A packet with an adaptation field of no length is trimmed and
+        // unloaded with flags that say nothing.
+        let mut one = unit_packet(0x101, None, false);
+        one[3] = 0x30;
+        one[4] = 0;
+        let mut t = one.clone();
+        trim(&mut t, 50);
+        assert_eq!((t[4] as usize, t[5]), (188 - 50 - 5, 0));
+        assert_eq!(&t[188 - 50..], &one[5..55]);
+        let mut u = one.clone();
+        unload(&mut u);
+        assert_eq!((u[3] & 0x30, u[4], u[5]), (0x20, 183, 0));
+
+        // A head where every PID begins a unit at once leaves nothing out.
+        let mut clean = Vec::new();
+        clean.extend(unit_packet(0x100, Some((0xE0, 0)), true));
+        clean.extend(unit_packet(0x101, Some((0xC0, 170)), false));
+        let leads = Leads::read(0, &[], &clean, 188);
+        let mut again = clean.clone();
+        leads.cut(0, &mut again, 188);
+        assert_eq!(again, clean);
     }
 
     fn cat_of_bytes(name: &str, bytes: &[u8]) -> Cat {

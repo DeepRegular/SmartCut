@@ -3063,10 +3063,22 @@ pub fn boundary_patches(
             // frame (dual mono, say) loses nothing and is written as before.
             // A run put into the track's shape on purpose (`foreign`)
             // replaces every frame of the stretch it covers.
+            //
+            // At a range's END the frames past the run are not this range's:
+            // the element is kept only where the next range opens on a frame
+            // read against it. Kept regardless, a range ending a frame into
+            // such a stretch, with the next one back in the track's shape,
+            // left the element in an .mp4/.mkv -- where nothing after it says
+            // the channels went back -- and the whole of the next range
+            // decoded as six channels, the stereo in the front pair.
             if !foreign
                 && matches!(framing, Some(Framing::Adts(f)) if f.channel_config != 0)
                 && frames[emit.0..=emit.1].iter().any(|f| f.names)
                 && frames[emit.1 + 1..].iter().any(|f| f.bare)
+                && (is_head
+                    || windows
+                        .get(nth + 1)
+                        .is_some_and(|&(n0, _)| opens_bare(&mut ictx, src, audio, n0 as f64 / rate)))
             {
                 continue;
             }
@@ -3297,6 +3309,37 @@ fn decode_around(
         Ok(again) if again.first().is_some_and(|f| f.first < frames[0].first) => again,
         _ => frames,
     })
+}
+
+/// Whether the first frame a range opening at `at` (seconds) keeps is one
+/// read against a program config element sent before it: `channel_config` 0
+/// with no element of its own (`bare` in [`Decoded`]). Off the headers, as
+/// the writers take a frame into a range (by its middle); such a frame does
+/// not decode where nothing before it was read. `false` where the track is
+/// not found near `at`. See [`boundary_patches`].
+fn opens_bare(ictx: &mut ff::format::context::Input, src: &Source, audio: &AudioInfo, at: f64) -> bool {
+    let target = ((at - 1.0).max(0.0) + src.start_time) * ff::ffi::AV_TIME_BASE as f64;
+    let target = target as i64;
+    if ictx.seek(target, ..target).is_err() {
+        return false;
+    }
+    let half = 512.0 / f64::from(audio.sample_rate.max(1));
+    for (stream, packet) in ictx.read_packets().take(8192) {
+        let Some(t) = read_reached(&stream, &packet, src.start_time) else { continue };
+        if stream.index() != audio.stream_index {
+            if t > at + 10.0 {
+                return false;
+            }
+            continue;
+        }
+        if t + half <= at {
+            continue;
+        }
+        let Some(data) = packet.data() else { return false };
+        return crate::adts::AdtsFormat::parse(data).is_some_and(|h| h.channel_config == 0)
+            && crate::adts::pce_of(data).is_none();
+    }
+    false
 }
 
 /// The frames around `at`, decoded from wherever `ictx` stands. See

@@ -21,7 +21,8 @@ where there is one. The release notes link here rather than listing these.
 - Overlapping recordings that carry no broadcast time (TOT) keep the overlap
   twice. Cut the second copy out by hand.
 - On a file of overlapping recordings, commercial, blank and silence results
-  kept from 0.9.3 can be used as they are, with the detections greyed out in
+  kept from 0.9.3 to 0.9.5 can be used as they are, although they can sit up to
+  about 2 s from the join as it is now placed. The detections are greyed out in
   the ≡ menu. Press "Delete all" under
   [Preferences > Scratch files](gui.md#scratch-files), add the recording to the
   list again, and detect.
@@ -30,8 +31,12 @@ where there is one. The release notes link here rather than listing these.
 - Joining recordings that were cut off partway through a packet loses one of
   the parts, with a note.
 - One picture just before a join can come out broken, where the earlier
-  recording ends partway through a picture. Joins where an overlap is dropped
-  are not affected.
+  recording ends partway through a picture, and up to about 0.6 s of sound
+  before the join is silent. Where an overlap is dropped, the one or two B
+  pictures that lead the later recording's first picture are lost instead.
+- A `.ts` that carries its clock (PCR) only with the pictures, joined where the
+  earlier recording's pictures stop before its sound does, loses the end of that
+  sound without a note.
 - Where the clock leaps forward at a join, the gap is read as one long still,
   and a re-encode next to it comes out very poor.
 - Recordings named `.m2t`, `.tts`, `.trp` and the like do not wait for the

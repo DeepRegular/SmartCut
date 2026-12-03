@@ -2048,6 +2048,31 @@ fn run() -> Result<()> {
     if from_held.is_none() && !as_proxy {
         held = None;
     }
+    // An index made on the clock the file states, of a file the open has
+    // since found to be recordings joined end to end (a short overlap cat,
+    // which 0.9.4 and earlier read as one clock): the open walked the whole
+    // file again to say so, and with the index taken as held it was never
+    // written over, so every later run read it all again (535 MB a run
+    // instead of 190 on a 112 MB cat). Made again, as the window does
+    // (`scan_cached_reporting`).
+    //
+    // Made again for the next run's sake only: the recording opened right
+    // from it. So one that cannot be written (a read-only share, a folder
+    // this user may not write in) is left as it was with a word, and the cut
+    // goes on -- not ended over a cache it had no need of, as it was not
+    // before it was made again.
+    let mut remade_joined = false;
+    if held.as_ref().is_some_and(|ix| ix.joined().is_none())
+        && from_held.as_ref().is_some_and(|s| s.input.found_joined().is_some())
+    {
+        let ix = index_file.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+        smartcut_core::say!(
+            "note: {ix} was made before {input} was found to hold recordings joined end to end; \
+             it is made again"
+        );
+        held = None;
+        remade_joined = true;
+    }
     let mut src = if as_proxy {
         smartcut_core::proxy::open(&input)?
     } else if let Some(src) = from_held {
@@ -2121,7 +2146,12 @@ fn run() -> Result<()> {
         // Any other failure to write the file that was asked for still ends
         // the run, as it always did.
         if src.read_whole {
-            smartcut_core::SeekIndex::of(&src, None).save(p)?;
+            match smartcut_core::SeekIndex::of(&src, None).save(p) {
+                Err(e) if remade_joined => {
+                    smartcut_core::say!("note: {} was not made again: {e}", p.display())
+                }
+                saved => saved?,
+            }
         }
     }
     let v = &src.video;
@@ -2491,7 +2521,7 @@ fn run() -> Result<()> {
                 // share it was read from but cannot be written to is left as
                 // it was, and the scenes found are still the answer.
                 match (saved, &writing) {
-                    (Err(e), None) => smartcut_core::say!(
+                    (Err(e), _) if writing.is_none() || remade_joined => smartcut_core::say!(
                         "note: {} was not given the thumbnail track: {e}",
                         p.display()
                     ),
@@ -2871,9 +2901,15 @@ fn run() -> Result<()> {
     // of a millisecond past it, which holds no picture either (the planner's
     // own slack is a millisecond at the least), and the range went without
     // a word again.
+    //
+    // And a microsecond over the half: where the stretch begins or ends on a
+    // half millisecond of the 90 kHz clock (45 ticks in 90), the bound printed
+    // is half a millisecond off, and typed back it fell short of that by the
+    // last bit of a float, so the note was not given (a few bounds in ten
+    // thousand). Still well within the planner's own slack.
     if named_ranges {
         let holes = src.unwritten();
-        let ms = 0.0005;
+        let ms = 0.0005 + 1e-6;
         for &(start, end) in &ranges {
             if let Some(&(from, to)) = holes.iter().find(|&&(from, to)| start >= from - ms && end <= to + ms) {
                 smartcut_core::say!(

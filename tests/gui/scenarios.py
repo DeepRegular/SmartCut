@@ -18943,6 +18943,10 @@ def switch_back_cancel_60(cfg, t):
         asked = app.answer(True, timeout=5)
         app.gone(30)
         os.remove(flag)
+        row2 = _g62_row(app, 2)
+        # 出力開始 writes the rows read by then (`ready`): the other row's
+        # walk can still be waiting behind the first row's on a busy machine.
+        _p4c_ready(app, 2, 300)
         app.export(timeout=600)
         got = _p5_output(app, 1)
         t.check("60w back: the row whose visit キャンセル threw away is written whole",
@@ -18950,7 +18954,7 @@ def switch_back_cancel_60(cfg, t):
                 f"asked {asked}, got {None if got is None else len(got)} pictures (want 1800)")
         got2 = _p5_output(app, 2)
         t.check("60w back: the other row is written whole", got2 is not None and len(got2) == 240,
-                f"got {None if got2 is None else len(got2)}")
+                f"got {None if got2 is None else len(got2)}; row 2 at 出力開始 {row2!r}")
     for x in (path, path + ".whole.ts"):
         if os.path.exists(x):
             os.remove(x)
@@ -19012,6 +19016,10 @@ def remove_left_owed_60(cfg, t):
         app.s.click("#undo-remove")
         wait_for("the row again", lambda: app.rows() == 2, 10)
         time.sleep(0.5)
+        row2 = _g62_row(app, 2)
+        # 出力開始 writes the rows read by then (`ready`): the other row's
+        # walk can still be waiting behind the first row's on a busy machine.
+        _p4c_ready(app, 2, 300)
         wrote = app.export(timeout=600)
         got = _p5_output(app, 1)
         t.check("60r left: the row taken out and put back is as the visit found it (written whole)",
@@ -19020,7 +19028,7 @@ def remove_left_owed_60(cfg, t):
                 f"written {[os.path.basename(x) for x in wrote]}")
         got2 = _p5_output(app, 2)
         t.check("60r left: the other row is written whole", got2 is not None and len(got2) == 240,
-                f"got {None if got2 is None else len(got2)}")
+                f"got {None if got2 is None else len(got2)}; row 2 at 出力開始 {row2!r}")
     for x in (path, path + ".whole.ts"):
         if os.path.exists(x):
             os.remove(x)
@@ -19854,7 +19862,14 @@ def short_overlap_walk_61(cfg, t):
             app.s.click('button.tab[data-screen="out"]')
             wait_for("the start button", lambda: app.s.js(
                 "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 600, 0.2)
-            app.export(timeout=600)
+            try:
+                app.export(timeout=600)
+            except Failure:
+                # (62nd) What the list said instead of starting.
+                print("        out-note: " + repr(app.s.js(
+                    "return document.getElementById('out-note').textContent")) + "; dialogs "
+                      + repr(app.dialogs()), flush=True)
+                raise
             got = _p5_output(app, 1) or []
             whole = _numbers(path)
             gone = [n for n in whole if n not in got]
@@ -20309,6 +20324,811 @@ def stills_cat_crossing_61(cfg, t):
 
 
 SCENARIOS.append(stills_cat_crossing_61)
+
+
+def _w62_undo(app, secs=2):
+    """削除を元に戻す / 分割を元に戻す once it is offered; the rows after `secs`
+    and the note line."""
+    app.to_list()
+    wait_for("元に戻す", lambda: not app.s.js(
+        "return document.getElementById('undo-remove').disabled"), 15)
+    app.s.click("#undo-remove")
+    time.sleep(secs)
+    return app.rows(), app.s.js("return document.getElementById('out-note').textContent") or ""
+
+
+def undivide_wait_ends_62(cfg, t):
+    """(62nd pass, waits; EXTRA: a 23 MB ordinary .ts read slowly, three
+    times.) The 61st's refusal of 分割を元に戻す while a part owes the window
+    its walk (undivide_left_owed_61), and every way that wait ends other than
+    the walk landing: a part divided off an ordinary .ts whose index is gone,
+    part 1 cut during its walk, another row double-clicked (the window waits
+    on part 1), 分割を元に戻す refused; then
+      stop:   待つのをやめる in the window (it stays on part 1: editor-back),
+              分割を元に戻す still refused, Escape + 破棄 (the window goes);
+      give:   このまま渡す (the edit handed over unmapped, the window goes on
+              to the other row), 分割を元に戻す at once with the window up;
+      remove: part 2 (owing nothing) taken out (no question) and put back,
+              分割を元に戻す refused again, then the walk lands and OK;
+      removeowed: part 1 itself taken out (asked, yes), its walk lands while
+              it is out, 削除を元に戻す, then 分割を元に戻す.
+    Each time 分割を元に戻す must be taken once the wait is over, and the row
+    put back together written whole (1800 pictures) -- never as its first
+    part (900) nor with a part's cut on it."""
+    d = os.path.join(cfg.work, "w62")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "w62uslow.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "w62uother.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    whole = [m(k) for k in range(1800)]
+    only = os.environ.get("W62_ONLY")
+    for how in ("stop", "give", "remove", "removeowed"):
+        if only and how != only:
+            continue
+        tag = f"62u {how}"
+        app = App(cfg, f"undivide_wait_ends_62_{how}", [{"path": path}, {"path": small}])
+        flag = _p6_slow(cfg, app, "w62uslow.ts", 250_000)
+        os.remove(flag)
+        with app:
+            _p4c_ready(app, 1, 300)
+            _w61_divide2(app, 1)
+            wait_for("three rows", lambda: app.rows() == 3, 10)
+            time.sleep(1)
+            dropped = _w61_drop_scix(app)
+            open(flag, "w").close()
+            _p5_open_walking(app, 1, "w62uslow.ts", path)
+            app.cut(300, 329)
+            time.sleep(0.5)
+            mid = _p5_walking(app)
+            app.to_list()
+            app.s.double_click("#cliplist > li:nth-child(3) .nm")
+            app.to_editor()
+            seen, now = _p5_saw_wait(app, 3)
+            rows1, note1 = _w62_undo(app)
+            t.check(f"{tag}: part 1 cut during its walk, the switch waits, 分割を元に戻す refused",
+                    dropped > 0 and mid and now and rows1 == 3,
+                    f"scix dropped {dropped}, walking {mid}, seen {seen}, waiting {now}, rows {rows1}, "
+                    f"note {note1!r}")
+            if how == "stop":
+                app.to_editor()
+                app.s.click("#walk-wait-stop")
+                time.sleep(1)
+                st = app.state() or {}
+                rows2, note2 = _w62_undo(app)
+                t.check(f"{tag}: the wait stopped, the window back on part 1, 分割を元に戻す still refused",
+                        "w62uslow" in st.get("title", "") and rows2 == 3,
+                        f"title {st.get('title')!r}, rows {rows2}, note {note2!r}")
+                app.to_editor()
+                app.escape(discard=True, expect_dialog=True)
+                app.gone(30)
+                os.remove(flag)
+            elif how == "give":
+                app.to_editor()
+                app.s.click("#walk-wait-give")
+                wait_for("the window on the other row",
+                         lambda: "w62uother" in (app.state() or {}).get("title", ""), 120, 0.5)
+                time.sleep(1)
+            elif how == "removeowed":
+                app.to_list()
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                asked = app.answer(True, timeout=3)
+                wait_for("two rows", lambda: app.rows() == 2, 10)
+                os.remove(flag)
+                app.to_editor()
+                wait_for("the window on the other row",
+                         lambda: "w62uother" in (app.state() or {}).get("title", ""), 900, 1)
+                time.sleep(1.5)
+                rows2, note2 = _w62_undo(app)
+                t.check(f"{tag}: part 1 taken out while it owes (asked), its walk lands while out, put back",
+                        asked and rows2 == 3, f"asked {asked}, rows {rows2}, note {note2!r}")
+            else:
+                app.to_list()
+                app.s.click("#cliplist > li:nth-child(2) .nm")
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                asked = app.answer(True, timeout=3)
+                wait_for("two rows", lambda: app.rows() == 2, 10)
+                rows2, _ = _w62_undo(app)
+                rows3, note3 = _w62_undo(app)
+                t.check(f"{tag}: part 2 taken out (no question) and put back; 分割を元に戻す refused again",
+                        not asked and rows2 == 3 and rows3 == 3, f"asked {asked}, rows {rows2}/{rows3}, "
+                        f"note {note3!r}")
+                os.remove(flag)
+                app.to_editor()
+                wait_for("the window on the other row",
+                         lambda: "w62uother" in (app.state() or {}).get("title", ""), 900, 1)
+                time.sleep(1.5)
+            rows4, note4 = _w62_undo(app)
+            t.check(f"{tag}: 分割を元に戻す taken once the wait is over", rows4 == 2,
+                    f"rows {rows4}, note {note4!r}")
+            if os.path.exists(flag):
+                os.remove(flag)
+            if app.editor():
+                app.to_editor()
+                app.ok()
+                app.gone(60)
+            _p4c_ready(app, 1, 300)
+            _p4c_ready(app, 2, 300)
+            wrote = app.export(timeout=900)
+            got = _p5_output(app, 1)
+            t.check(f"{tag}: the row put back together is written whole",
+                    got == whole,
+                    f"got {None if got is None else len(got)} pictures (want 1800); "
+                    f"first {got[:2] if got else None} last {got[-2:] if got else None}; "
+                    f"written {[os.path.basename(x) for x in wrote]}")
+    for x in (path, path + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(undivide_wait_ends_62)
+
+
+
+def _o62_goto(app, frame):
+    """J, the frame number, Enter, and the counter once the stage has
+    answered: inside a long picture of a recording that is not one of
+    stills the counter goes back to where that picture begins (showFrame
+    snaps the playhead onto the picture that came back, by design), so
+    `App.goto`'s wait for the number typed can miss it."""
+    app.s.keys("j")
+    wait_for("the jump box", lambda: app.s.js(
+        "const b = document.getElementById('counter-jump'); return b && !b.hidden"), 5)
+    app.s.keys("Control+a")
+    app.s.type(str(frame))
+    app.s.keys("Enter")
+    last, same, t0 = None, 0, time.time()
+    while time.time() - t0 < 6 and same < 6:
+        at = app.state()["at"]
+        same = same + 1 if at == last else 0
+        last = at
+        time.sleep(0.1)
+    return last
+
+
+def _o62_mark(app, frame, key, height):
+    _o62_goto(app, frame)
+    n = _shown_number(app, height)
+    app.s.keys(key)
+    return n
+
+
+def _o62_make(cfg):
+    """(62nd pass, mainjs.) ORDINARY recordings with one long picture or a
+    low rate, numbered (the strip of `_num_graph`), each with sound: a 2 fps
+    CFR .ts and .mp4, a 1.99 fps .mp4 (just over half a second a picture:
+    `least_gap` calls it stills), a 25p .ts with a 10 s still (the encoder
+    sent nothing from 40 to 50 s), a 30 fps screen recording .mp4 paused
+    from 20 to 35 s (variable), and a plain broadcast-like .ts."""
+    d = os.path.join(cfg.work, "o62mainjs")
+    os.makedirs(d, exist_ok=True)
+    x264 = ["-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-pix_fmt", "yuv420p"]
+    sine = lambda sec: ["-f", "lavfi", "-i", f"sine=frequency=440:duration={sec}:sample_rate=48000"]  # noqa: E731
+    specs = {
+        "o62_2fps.ts": ("2", 40, "format=yuv420p", ["-g", "8", "-f", "mpegts"]),
+        "o62_2fps.mp4": ("2", 40, "format=yuv420p", ["-g", "8"]),
+        "o62_199.mp4": ("199/100", 40, "format=yuv420p", ["-g", "8"]),
+        "o62_still10.ts": ("25", 90, "select='not(between(t\\,40\\,49.99))',format=yuv420p",
+                           ["-g", "50", "-fps_mode", "passthrough", "-f", "mpegts"]),
+        "o62_pause.mp4": ("30", 60, "select='not(between(t\\,20\\,34.99))',format=yuv420p",
+                          ["-g", "60", "-fps_mode", "vfr"]),
+    }
+    out = {}
+    for name, (r, sec, tail, extra) in specs.items():
+        path = os.path.join(d, name)
+        if not os.path.exists(path):
+            part = path + ".part" + os.path.splitext(name)[1]
+            _m50_ff(sine(sec) + ["-filter_complex", _num_graph(640, 360, r, sec, tail), "-map", "[v]",
+                                 "-map", "0:a"] + x264 + extra[:-2 if "-f" in extra else None]
+                    + ["-c:a", "aac", "-b:a", "96k"] + (extra[-2:] if "-f" in extra else []) + [part])
+            os.rename(part, path)
+        out[name] = path
+    out["o62_plain.ts"] = _p3h_make(d, "o62_plain.ts", [(0, None)], secs=60)
+    return out
+
+
+def ordinary_holds_62(cfg, t):
+    """(62nd pass, mainjs.) The editor on ORDINARY recordings 0.9.4 cut right
+    that have one long picture or a low rate (the 61st's stills rules,
+    `least_gap`, run on them now): 2 fps, 1.99 fps, a 25p .ts with a 10 s
+    still, a paused screen recording, a plain .ts. On each: the stage at
+    pictures around the long one, フレーム画像保存 there (must be the picture
+    on the stage), two cuts (IN, OUT, Del) around and inside it, Ctrl+H /
+    Ctrl+Shift+H, OK; a second visit (from what the first one's walk left)
+    must count and show the same; the run must hold exactly the pictures the
+    editor did not show as cut."""
+    files = _o62_make(cfg)
+    only = os.environ.get("O62_ONLY")
+    names = [n for n in files if not only or n in only.split(",")]
+    rows = [{"path": files[n]} for n in names]
+    h = 360
+    with App(cfg, "ordinary_holds_62", rows) as app:
+        app.s.js("localStorage.setItem('smartcut.quietOverwrite', 'true');")
+        shown = {}
+        for i, name in enumerate(names, 1):
+            path = files[name]
+            src = _numbers(path)
+            stem = os.path.splitext(path)[0]
+            side, trim = stem + ".keyframe", path + ".trim.avs"
+            for f_ in (side, trim):
+                if os.path.exists(f_):
+                    os.remove(f_)
+            app.to_list()
+            app.open_row(i, name)
+            _walk_done(app)
+            _walk_landed(app)
+            time.sleep(1)
+            total = app.state()["frames"]
+            # Pictures around the long one (by the counter: it counts frames
+            # of the stated rate, or the pictures where they vary).
+            if "still10" in name:
+                look = [999, 1000, 1001, 1125, 1249, 1250, 1251, 1260]
+                plan = [(990, 1010), (1100, 1260)]
+            elif "pause" in name:
+                look = [598, 599, 600, 601, 750, 1049, 1050, 1051]
+                plan = [(590, 605), (700, 1055)]
+            elif "plain" in name:
+                look = [10, 300, 1001]
+                plan = [(300, 359), (1000, 1100)]
+            else:
+                look = [0, 1, 21, 40, 41, total - 1]
+                plan = [(21, 30), (50, 61)]
+            look = [f for f in look if 0 <= f < total]
+            seen = []
+            for f in look:
+                _o62_goto(app, f)
+                s1 = _shown_number(app, h)
+                to = os.path.join(app.dir, f"still_{i}_{f}.png")
+                s2 = _still_number(app, to, h)
+                seen.append((f, s1, s2))
+            t.check(f"62o {name}: the still saved is the picture on the stage", all(a == b and a is not None
+                    for _, a, b in seen), f"counter {total}, src {len(src)}; (frame, stage, still) {seen}")
+            removed = []
+            for a, b in plan:
+                left = app.state()["frames"]
+                na = _o62_mark(app, a, "i", h)
+                nb = _o62_mark(app, b, "o", h)
+                app.s.keys("Delete")
+                try:
+                    wait_for(f"{name} cut {a}-{b}", lambda: app.state()["frames"] < left, 10)
+                except Failure:
+                    pass
+                # What the stage shows on the two frames that meet at the
+                # cut: the run must hold both and nothing between them (a
+                # cut through a long picture keeps it for the rest of its
+                # time). Where the counter is on a grid of the average over
+                # a hold, the frame before IN can show the picture that opens
+                # at IN (the next one, early): that one may go.
+                _o62_goto(app, a - 1) if a > 0 else None
+                pb = _shown_number(app, h) if a > 0 else None
+                pa = None
+                if a < app.state()["frames"]:
+                    _o62_goto(app, a)
+                    pa = _shown_number(app, h)
+                held = [pb, pa]
+                removed.append((a, b, na, nb, left - app.state()["frames"], held))
+            marks = [_p4_write_back(app, trim, "Control+Shift+h"), _p4_write_back(app, side, "Control+h")]
+            app.ok()
+            app.gone()
+            time.sleep(0.5)
+            # The second visit: what the first one's walk left.
+            app.open_row(i, name)
+            _walk_done(app)
+            _walk_landed(app)
+            time.sleep(1)
+            again = app.state()["frames"]
+            seen2 = []
+            for f, s1, _ in seen[:4]:
+                if f < again:
+                    _o62_goto(app, f)
+                    seen2.append((f, _shown_number(app, h)))
+            app.ok()
+            app.gone()
+            print(f"        {name}: counter {total} -> after cuts {again}; removed {removed};"
+                  f" second visit {seen2}; trim {marks[0]!r}; keyframe {marks[1][:200]!r}", flush=True)
+            shown[i] = (name, src, removed)
+            for f_ in (side, trim):
+                if os.path.exists(f_):
+                    os.remove(f_)
+        proj = app.save()
+        for i, (name, _s, _r) in shown.items():
+            print(f"        {name}: cuts {cuts_of(proj, i)}", flush=True)
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, (name, src, removed) in shown.items():
+            vids = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(vids[0]) if len(vids) == 1 else None
+            gone, may, ok = set(), set(), True
+            for _a, _b, na, nb, _n, (pb, pa) in removed:
+                lo = src.index(pb) + 1 if pb in src else (src.index(na) if na in src else None)
+                hi = src.index(pa) if pa in src else (src.index(nb) + 1 if nb in src else None)
+                if lo is None or hi is None:
+                    ok = False
+                    continue
+                gone.update(src[lo:hi])
+                if pb is not None and pb == na:
+                    may.add(pb)
+            want = [n for n in src if n not in gone]
+            alt = [n for n in want if n not in may]
+            if got == alt:
+                want = alt
+            diff = [(k, x, y) for k, (x, y) in enumerate(zip(got or [], want)) if x != y][:4]
+            # The same cuts through 0.9.4's command line (GUITEST_BASE_CLI):
+            # the run must write the same pictures. Where the counter is on
+            # the average over a hold (the paused .mp4), the stage past the
+            # middle of the hold shows the picture after it (a known item),
+            # and the model above cannot tell; this can.
+            base = os.environ.get("GUITEST_BASE_CLI")
+            same = None
+            if base and vids:
+                ref = os.path.join(app.dir, "base62" + os.path.splitext(vids[0])[1])
+                args = [base, files[name]]
+                for c in cuts_of(proj, i):
+                    args += ["--cut", f"{c[0]!r}-{c[1]!r}"]
+                subprocess.run(args + ["-o", ref], capture_output=True)
+                same = os.path.exists(ref) and _numbers(ref) == got
+                if os.path.exists(ref):
+                    os.remove(ref)
+            t.check(f"62o {name}: output = what the editor left (or, where it cannot say, = 0.9.4's cut)",
+                    (ok and got == want) or same is True,
+                    f"got {None if got is None else len(got)} want {len(want)}; = base cli {same}; "
+                    f"removed {removed}; first diff {diff}")
+            for f in outs.get(i, []):
+                os.remove(f)
+
+
+EXTRA.append(ordinary_holds_62)
+
+
+def _x62_open_seam(app):
+    """The seam window over the list's joins, its crossing worked out."""
+    app.s.click('button.tab[data-screen="outset"]')
+    wait_for("the seam button", lambda: app.s.js(
+        "const r = document.getElementById('row-cross');"
+        "const b = document.getElementById('open-cross');"
+        "return !!r && !r.hidden && !!b && !b.disabled;"), 60)
+    before = set(app.s.handles())
+    app.s.click("#open-cross")
+    seam = wait_for("the seam window", lambda: (
+        [h for h in app.s.handles() if h not in before] or [None])[0], 60)
+    app.s.switch(seam)
+    wait_for("the crossing's length", lambda: app.s.js(
+        "const v = document.getElementById('out-clip-time').textContent;"
+        "return v && v !== '--:--:--.--' && v !== '00:00:00.00' && v;"), 120)
+    return seam
+
+
+def _x62_close_seam(app, seam):
+    try:
+        app.s.keys("Escape")
+    except WebDriverError:
+        pass
+    wait_for("the seam window to close", lambda: seam not in app.s.handles(), 15)
+    app.s.switch(app.main)
+
+
+def seam_overlap_cat_62(cfg, t):
+    """(62nd pass, shared.) The seam window at the join of two rows where the
+    first is a real-size short-overlap cat (h25: copies 0-41.5 and 39-, the
+    later one kept; over 16 MB so that only the walk finds the join) kept to
+    43.5 s on its joined clock (the later copy from 42.8), so that its last piece runs from the cat's own join to the range
+    end (`crossingPieces`), and the second the broadcast whole. A plain join:
+    every still the window steps through must be a picture of the joined file
+    in the same order, one after another (still == output); a picture the
+    playback stopped on must be the still drawn at that instant (play ==
+    still); and the second row's chapter must be where its first picture is."""
+    d = os.path.join(cfg.work, "p62shared")
+    os.makedirs(d, exist_ok=True)
+    h = 360
+    # h25 (copies 0-41.5 and 39-, a 2 s GOP): one the walk joins. The n18
+    # shape (GOP longer than the overlap) stays one clock above 16 MiB, a
+    # known issue, and its mixed pictures are no test of the window.
+    cat = _p3h_make(d, "x62h25l.ts", [(0, 41.5), (39, None)], rate="2M", secs=100)
+    whole = cat + ".whole.ts"
+    rows = [{"path": cat, "edit": {"cuts": [{"a": 43.5, "b": 99999.0}], "keyframes": []}},
+            {"path": whole}]
+    with App(cfg, "seam_overlap_cat_62", rows, {"joinAll": True, "container": "mkv"}) as app:
+        app.to_list()
+        wait_for("the first row's walk", lambda: _walked(app, 1), 600, 1)
+        wait_for("the second row's walk", lambda: _walked(app, 2), 600, 1)
+        files = app.export(timeout=900)
+        mkv = [x for x in files if x.endswith(".mkv")]
+        out = _numbers(mkv[0]) if len(mkv) == 1 else []
+        chaps = _chapters(mkv[0])[0] if len(mkv) == 1 else []
+        for x in files:
+            os.remove(x)
+        # Where the second row begins in the joined file: the number falls back.
+        cut = next((k for k in range(1, len(out)) if out[k] < out[k - 1] - 100), None)
+        t.check("62x the joined file holds both rows", cut is not None and len(out) > 1000,
+                f"{len(out)} pictures, second row at {cut}")
+        t.check("62x the second row's chapter is at its first picture",
+                cut is not None and len(chaps) >= 2 and abs(chaps[1] - cut / 30) <= 1 / 30 + 1e-3,
+                f"chapters {chaps}, first picture of row 2 at {cut} ({None if cut is None else cut / 30:.3f} s)")
+        seam = _x62_open_seam(app)
+        app.s.js("document.getElementById('go-start').click();")
+        total = app.s.js("return document.getElementById('ovl-frame').textContent")
+        of = int(total.split("/")[1])
+        seen = []
+        for k in range(min(of, 150)):
+            if k:
+                app.s.js("document.getElementById('step-fwd').click();")
+            seen.append(_shown_number(app, h))
+        pos = out.index(seen[0]) if seen and seen[0] in out else None
+        want = out[pos:pos + len(seen)] if pos is not None else []
+        diff = [(k, a, b) for k, (a, b) in enumerate(zip(seen, want)) if a != b][:4]
+        t.check("62x the window's stills are the joined file's pictures, in order",
+                pos is not None and seen == want,
+                f"{len(seen)} stills of {of}, from output picture {pos}; first diff {diff}")
+        # Played, then stopped: the frame on the stage at the stop is the
+        # playback's; the still drawn after it is at the same instant.
+        app.s.js("document.getElementById('go-start').click();")
+        time.sleep(1.5)
+        app.s.js("document.getElementById('play').click();")
+        time.sleep(1.2)
+        played = app.s.js(
+            "const p = document.getElementById('preview'); const s = p.src;"
+            "const f = document.getElementById('ovl-frame').textContent;"
+            "document.getElementById('play').click(); return [s, f];")
+        still = _shown_number(app, h)
+        app.s.js("document.getElementById('preview').src = arguments[0];", played[0])
+        frame = _shown_number(app, h) if played[0].startswith("blob:") else None
+        t.check("62x the picture playback stopped on = the still at that instant",
+                frame is not None and frame == still,
+                f"playback {frame} ({played[1]}), still {still}")
+        _x62_close_seam(app, seam)
+
+
+EXTRA.append(seam_overlap_cat_62)
+
+
+
+def hold_jump_62(cfg, t):
+    """(62nd pass, mainjs; EXTRA.) J to frames inside a long picture of an
+    ORDINARY recording (a 25p .ts with a 10 s still; a 30 fps .mp4 paused
+    for 15 s, gridded at its average): ordinary_holds_62 twice timed out
+    waiting for the playhead at a frame there (1010, 699). Each J asked
+    several times, with an IN press between as _ord_mark does; the counter
+    must land on the frame asked for and stay there."""
+    files = _o62_make(cfg)
+    names = [n for n in ("o62_still10.ts", "o62_pause.mp4")
+             if not os.environ.get("O62_ONLY") or n in os.environ["O62_ONLY"]]
+    frames = {"o62_still10.ts": [990, 1010, 1000, 1100, 1240, 1010, 1260, 1010],
+              "o62_pause.mp4": [590, 605, 699, 700, 650, 699, 1055, 699]}
+    rows = [{"path": files[n]} for n in names]
+    with App(cfg, "hold_jump_62", rows) as app:
+        for i, name in enumerate(names, 1):
+            app.open_row(i, name)
+            _walk_done(app)
+            _walk_landed(app)
+            time.sleep(1)
+            log, back, landed = [], [], {}
+            for rep in range(3):
+                for f in frames[name]:
+                    app.s.keys("j")
+                    wait_for("the jump box", lambda: app.s.js(
+                        "const b = document.getElementById('counter-jump'); return b && !b.hidden"), 5)
+                    app.s.keys("Control+a")
+                    app.s.type(str(f))
+                    app.s.keys("Enter")
+                    seen = []
+                    t0 = time.time()
+                    while time.time() - t0 < 4:
+                        at = app.state()["at"]
+                        if not seen or seen[-1] != at:
+                            seen.append(at)
+                        time.sleep(0.1)
+                    # On the frame asked for, or on the frame where the
+                    # picture nearest it begins (showFrame snaps onto the
+                    # picture that came back, by design; 0.9.4 the same) --
+                    # the same answer every time it is asked.
+                    if seen[-1] != f:
+                        back.append((f, seen[-1]))
+                    landed.setdefault(f, set()).add(seen[-1])
+                    app.s.keys("i")
+                    time.sleep(0.2)
+            log = [(f, sorted(v)) for f, v in landed.items() if len(v) > 1]
+            t.check(f"62j {name}: J inside a long picture lands on the frame asked for, or where the nearest"
+                    f" picture begins, the same every time",
+                    not log, f"differing answers {log[:6]}; moved to (asked, landed) {sorted(set(back))}")
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+
+
+EXTRA.append(hold_jump_62)
+
+
+def _g62_fake_cm(app, cmd, resets, blocks, delay=300):
+    """The commercial pass `cmd` (detect_cm in the editor, detect_cm_at in
+    the list) answered at once in the window switched to, with `resets`
+    caption resets and `blocks` [(start, end)]: a finding of known words that
+    reads nothing (the lane's timing is the scenario's)."""
+    res = {"logo_found": False, "resets": resets, "inserts": False, "partial": False,
+           "blocks": [{"start": a, "end": b, "junctions": 2, "score": 1.0} for a, b in blocks]}
+    # Under the IPC: `invoke` is a fixed property, but Tauri sends every
+    # command as a fetch of ipc://localhost/<command>, looked up at the call.
+    app.s.js(
+        "const c = arguments[0], r = arguments[1];"
+        "if (!window.__g62) { window.__g62 = {}; const o = window.fetch.bind(window);"
+        "  window.fetch = (u, x) => { const m = /^(?:ipc:\\/\\/localhost|http:\\/\\/ipc\\.localhost)\\/([^?/]+)/.exec(String(u));"
+        "    const k = m && decodeURIComponent(m[1]);"
+        "    if (!k || !window.__g62[k]) return o(u, x);"
+        "    return new Promise((y) => setTimeout(() => y(new Response(window.__g62[k],"
+        "      { headers: { 'Tauri-Response': 'ok', 'Content-Type': 'application/json' } })), window.__g62d[k] || 300)); }; }"
+        "window.__g62d = window.__g62d || {}; window.__g62d[c] = arguments[2];"
+        "window.__g62[c] = JSON.stringify(r); return true;", cmd, res, delay)
+
+
+def _g62_row(app, n):
+    app.to_list()
+    return app.s.js(f"const r = document.querySelector('#cliplist > li:nth-child({n})'); return r ? r.innerText : ''") or ""
+
+
+def cm_remove_put_back_62(cfg, t):
+    """(62nd pass, p2gui; EXTRA: a 23 MB ordinary .ts read slowly.) The
+    appjs/waits S3: a row cut and with a commercial finding landed (F1, the
+    editor's own pass) on its first visit, left while it owes the window its
+    walk (another row double-clicked), taken out (asked, yes) -- the row goes
+    back to no answer, F1 kept for the landing (`cmTaken`) -- put back, and
+    the list's lane lands a NEW finding (N) on it while it still owes. Then:
+      again:     taken out again (asked, yes), the walk lands while it is out,
+                 put back;
+      againnone: the same with N a finding of nothing;
+      inlist:    left in the list, the walk lands there.
+    The row must end with N (the newer answer, still owed to the editor), and
+    the next visit must show N -- before the fix the landing put F1 back and N
+    was lost (detect again to get it back)."""
+    d = os.path.join(cfg.work, "g62")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "g62cm.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "g62other.ts", [(0, None)], secs=8)
+    f1 = re.compile(r"リセット 5 箇所|\b5 caption reset")
+    nn = re.compile(r"リセット 7 箇所|\b7 caption reset")
+    only = os.environ.get("G62_ONLY")
+    for how in ("again", "againnone", "inlist"):
+        if only and how != only:
+            continue
+        tag = f"62g {how}"
+        app = App(cfg, f"cm_remove_put_back_62_{how}", [{"path": path}, {"path": small}])
+        flag = _p6_slow(cfg, app, "g62cm.ts", 250_000)
+        os.remove(flag)
+        with app:
+            _p4c_ready(app, 1, 300)
+            _p4c_ready(app, 2, 300)
+            dropped = _w61_drop_scix(app)
+            open(flag, "w").close()
+            _p5_open_walking(app, 1, "g62cm.ts", path)
+            _g62_fake_cm(app, "detect_cm", 5, [(20.0, 30.0)])
+            app.cut(300, 329)
+            app.s.keys("Control+d")
+            try:
+                wait_for("F1 in the editor", lambda: f1.search(app.s.js(
+                    "return document.getElementById('cm-note').textContent") or ""), 20, 0.2)
+            except Failure:
+                print("        editor: " + repr(app.s.js(
+                    "return [document.getElementById('cm-note').textContent,"
+                    " document.getElementById('detect-cm').disabled, Object.keys(window.__g62 || {}),"
+                    " document.getElementById('status').textContent]")), flush=True)
+                raise
+            time.sleep(0.6)
+            mid = _p5_walking(app)
+            wait_for("F1 on the row", lambda: f1.search(_g62_row(app, 1)), 10, 0.2)
+            app.s.double_click("#cliplist > li:nth-child(2) .nm")
+            app.to_editor()
+            seen, now = _p5_saw_wait(app, 3)
+            app.to_list()
+            time.sleep(0.4)
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("クリップ削除", lambda: not app.s.js(
+                "return document.getElementById('remove-clip').disabled"), 15)
+            app.s.click("#remove-clip")
+            asked1 = app.answer(True, timeout=3)
+            wait_for("one row", lambda: app.rows() == 1, 10)
+            time.sleep(0.5)
+            wait_for("削除を元に戻す", lambda: not app.s.js(
+                "return document.getElementById('undo-remove').disabled"), 15)
+            app.s.click("#undo-remove")
+            wait_for("the row again", lambda: app.rows() == 2, 10)
+            back1 = _g62_row(app, 1)
+            # The list's lane: N.
+            _g62_fake_cm(app, "detect_cm_at", 7, [] if how == "againnone" else [(5.0, 9.0), (25.0, 31.0), (44.0, 50.0)])
+            try:
+                # Pressed again where a press went astray (the list still
+                # taking the put-back row in): a booking already queued is the
+                # one booking (`book`).
+                for k in range(3):
+                    app.s.click("#cliplist > li:nth-child(1) .nm")
+                    time.sleep(0.3)
+                    app.s.keys("Control+d")
+                    try:
+                        wait_for("N on the row", lambda: nn.search(_g62_row(app, 1)), 10, 0.2)
+                        break
+                    except Failure:
+                        if k == 2:
+                            raise
+            except Failure:
+                print(f"        row 1 {_g62_row(app, 1)!r}; note {app.s.js('return document.getElementById(\'out-note\').textContent')!r}",
+                      flush=True)
+                raise
+            still = None
+            if app.editor():
+                app.to_editor()
+                still = (_p5_waiting(app), (app.state() or {}).get("title"))
+                app.to_list()
+            t.check(f"{tag}: F1 landed in the visit, removed (asked) while owing, put back without it, N landed",
+                    dropped > 0 and mid and now and asked1 and not f1.search(back1) and still and still[0],
+                    f"scix dropped {dropped}, walking {mid}, seen {seen}, waiting {now}, asked {asked1}, "
+                    f"row after put back {back1!r}, window still waiting (on) {still}")
+            asked2 = None
+            if how != "inlist":
+                app.to_list()
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                asked2 = app.answer(True, timeout=3)
+                wait_for("one row", lambda: app.rows() == 1, 10)
+                time.sleep(0.5)
+            os.remove(flag)
+            app.to_editor()
+            wait_for("the window on the other row",
+                     lambda: "g62other" in (app.state() or {}).get("title", ""), 900, 1)
+            time.sleep(1.5)
+            app.ok()
+            app.gone(60)
+            if how != "inlist":
+                app.to_list()
+                wait_for("削除を元に戻す", lambda: not app.s.js(
+                    "return document.getElementById('undo-remove').disabled"), 15)
+                app.s.click("#undo-remove")
+                wait_for("the row again", lambda: app.rows() == 2, 10)
+            time.sleep(1)
+            row = _g62_row(app, 1)
+            t.check(f"{tag}: the walk landed; the row keeps N (the newer answer), not F1",
+                    bool(nn.search(row)) and not f1.search(row) and asked2 in (None, True),
+                    f"asked again {asked2}; row {row!r}")
+            app.open_row(1, "g62cm")
+            _walk_done(app)
+            time.sleep(2)
+            note = app.s.js("return document.getElementById('cm-note').textContent") or ""
+            st = app.state()
+            t.check(f"{tag}: the next visit shows N", bool(nn.search(note)) and not f1.search(note),
+                    f"cm-note {note!r}, marks {st.get('keys')!r}, frames {st.get('frames')}")
+            app.escape(discard=True, expect_dialog=None)
+            app.gone(30)
+            row2 = _g62_row(app, 1)
+            t.check(f"{tag}: and after it the row still says N", bool(nn.search(row2)), f"row {row2!r}")
+    for x in (path, path + ".whole.ts", small, small + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(cm_remove_put_back_62)
+
+
+def _p3g_band(app):
+    """Whether the editor has a commercial band to mark (`cm-keys` live on
+    the ⋯ menu, which works it out as it opens)."""
+    return app.s.js(
+        "const m = document.getElementById('more'); m.click();"
+        "const on = !document.getElementById('cm-keys').disabled; m.click(); return on;")
+
+
+def cm_running_switch_back_62(cfg, t):
+    """(62nd pass, p3gui; EXTRA: a 23 MB ordinary .ts read slowly; passes on
+    the 0.9.5+p2gui build -- a guard, the hypothesis it was written for did
+    not hold: the window keeps N for when the walk lands, `lateOpen`.) The
+    neighbour of cm_remove_put_back_62: the row (F1 landed on its first visit,
+    left while it owes its walk, taken out, put back -- `cmTaken`) has the
+    list's lane started on it (N, a 4 s pass), and is double-clicked again
+    while the lane runs (the window never left it: it waited on its walk). N
+    lands while the row is the one being edited (`cmTaken.newer` set there
+    too), so the window is told of it at once and keeps it for when its walk
+    lands. The row is left again while it still owes, the walk lands with the
+    window on the other row, and the next visit must still have N's band:
+    feared was a finding of nothing owed over N's band (`cmNothingOwed`),
+    which needs N to land in the list while the row owes, and it cannot --
+    N is still owed (`cmPending`) until the walk is in."""
+    d = os.path.join(cfg.work, "p3g")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "p3gcm.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "p3gother.ts", [(0, None)], secs=8)
+    f1 = re.compile(r"リセット 5 箇所|\b5 caption reset")
+    nn = re.compile(r"リセット 7 箇所|\b7 caption reset")
+    running = re.compile(r"検出中|Detecting")
+    tag = "62p3g"
+    app = App(cfg, "cm_running_switch_back_62", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "p3gcm.ts", 250_000)
+    os.remove(flag)
+    with app:
+        _p4c_ready(app, 1, 300)
+        _p4c_ready(app, 2, 300)
+        dropped = _w61_drop_scix(app)
+        open(flag, "w").close()
+        _p5_open_walking(app, 1, "p3gcm.ts", path)
+        _g62_fake_cm(app, "detect_cm", 5, [(20.0, 30.0)])
+        app.cut(300, 329)
+        app.s.keys("Control+d")
+        wait_for("F1 in the editor", lambda: f1.search(app.s.js(
+            "return document.getElementById('cm-note').textContent") or ""), 20, 0.2)
+        time.sleep(0.6)
+        mid = _p5_walking(app)
+        wait_for("F1 on the row", lambda: f1.search(_g62_row(app, 1)), 10, 0.2)
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        app.to_list()
+        time.sleep(0.4)
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        asked = app.answer(True, timeout=3)
+        wait_for("one row", lambda: app.rows() == 1, 10)
+        time.sleep(0.5)
+        wait_for("削除を元に戻す", lambda: not app.s.js(
+            "return document.getElementById('undo-remove').disabled"), 15)
+        app.s.click("#undo-remove")
+        wait_for("the row again", lambda: app.rows() == 2, 10)
+        back = _g62_row(app, 1)
+        # The list's lane: N, answering 4 s after it is asked.
+        _g62_fake_cm(app, "detect_cm_at", 7, [(5.0, 9.0), (25.0, 31.0), (44.0, 50.0)], delay=4000)
+        for k in range(3):
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            time.sleep(0.3)
+            app.s.keys("Control+d")
+            try:
+                wait_for("the lane running on the row", lambda: running.search(_g62_row(app, 1)), 3, 0.1)
+                break
+            except Failure:
+                if k == 2:
+                    raise
+        # Back to the row while the lane runs on it.
+        app.s.double_click("#cliplist > li:nth-child(1) .nm")
+        time.sleep(0.8)
+        app.to_editor()
+        on = (app.state() or {}).get("title", "")
+        wait_for("N on the row", lambda: nn.search(_g62_row(app, 1)), 15, 0.2)
+        # The window, still bringing the row up (its walk), keeps N for when
+        # it is up (`lateOpen` in main.js).
+        t.check(f"{tag}: F1 landed, removed while owing, put back, back on the row while N ran; N landed on the row",
+                dropped > 0 and mid and now and asked and not f1.search(back) and "p3gcm" in on,
+                f"scix dropped {dropped}, walking {mid}, seen {seen}, waiting {now}, asked {asked}, "
+                f"row after put back {back!r}, title {on!r}")
+        time.sleep(0.5)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen2, now2 = _p5_saw_wait(app, 3)
+        os.remove(flag)
+        wait_for("the window on the other row",
+                 lambda: "p3gother" in (app.state() or {}).get("title", ""), 900, 1)
+        time.sleep(1.5)
+        app.ok()
+        app.gone(60)
+        time.sleep(1)
+        row = _g62_row(app, 1)
+        t.check(f"{tag}: left again while owing, the walk landed; the row keeps N",
+                now2 and bool(nn.search(row)) and not f1.search(row), f"waiting {now2}; row {row!r}")
+        app.open_row(1, "p3gcm")
+        _walk_done(app)
+        time.sleep(2)
+        note = app.s.js("return document.getElementById('cm-note').textContent") or ""
+        band2 = _p3g_band(app)
+        st = app.state()
+        t.check(f"{tag}: the next visit shows N with its band", bool(nn.search(note)) and band2,
+                f"cm-note {note!r}, band {band2}, marks {st.get('keys')!r}")
+        app.escape(discard=True, expect_dialog=None)
+        app.gone(30)
+    for x in (path, path + ".whole.ts", small, small + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(cm_running_switch_back_62)
 
 
 if __name__ == "__main__":

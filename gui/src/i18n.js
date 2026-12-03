@@ -1505,10 +1505,6 @@ const CATALOG = {
     "engine.catTangled":
       "{path}: 複数の録画をつないだファイルで、つなぎ目の前後を見分けられません（{why}）。" +
       "1 本の録画としてはカットできません。つなぐ前のファイルを 1 本ずつ開いてください。",
-    "engine.catTangledDisc":
-      "{path}: 複数の録画をつないだファイルで、つなぎ目の前後を見分けられません（{why}）。" +
-      "1 本の録画としてはカットできません。つなぐ前のファイルを 1 本ずつ開いてください。" +
-      "レコーダーのディスクからコピーしたクリップなら、そのディスクの BDAV フォルダーかイメージを開いてください。",
     "engine.catOverlap":
       "注意: {path}: {at} 秒からつないだ録画は、前の録画が終わる {twice} 秒前に始まっています" +
       "（同じチャンネルで、放送の時刻から判断しました）。重なった部分は、つないだあとの録画のものを 1 回だけ残します。",
@@ -2962,10 +2958,6 @@ const CATALOG = {
       "{path}: {why}. It holds more than one recording one after another -- files joined end to end " +
       "(cat, copy /b) -- and cannot be cut as one. Open each recording on its own: the files as they were " +
       "before they were joined.",
-    "engine.catTangledDisc":
-      "{path}: {why}. It holds more than one recording one after another -- files joined end to end " +
-      "(cat, copy /b) -- and cannot be cut as one. Open each recording on its own: the files as they were " +
-      "before they were joined, or, for a clip copied off a recorder's disc, the disc's BDAV folder or image.",
     "engine.catOverlap":
       "note: {path}: the recording joined on at {at}s began {twice}s before the one in front of it ended " +
       "(the same channel, by the broadcast's own clock), so what the two both hold is kept once, from the " +
@@ -3117,13 +3109,6 @@ const ENGINE = [
   [
     /^([\s\S]*): (the clock of the pictures goes back[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined\.$/,
     "engine.catTangled",
-    (m) => ({ path: m[1], why: m[2] }),
-  ],
-  // ...and the same where the engine also names a recorder disc's own folder
-  // (a clip copied off a recorder's BD-RE steps its clock back as a cat does).
-  [
-    /^([\s\S]*): (the clock of the pictures goes back[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined, or, for a clip copied off a recorder's disc, the disc's BDAV folder or image\.$/,
-    "engine.catTangledDisc",
     (m) => ({ path: m[1], why: m[2] }),
   ],
   [

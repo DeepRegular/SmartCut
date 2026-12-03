@@ -2324,6 +2324,10 @@ struct Bridge {
     table: Restamp,
     /// Whole packets, read and corrected before any of them is handed over.
     scratch: Vec<u8>,
+    /// For each piece of a table found by reading the stream, once a read
+    /// has come near its start: what at its head only continues a unit of
+    /// the recording before. See [`crate::restamp::Leads`].
+    leads: Vec<Option<crate::restamp::Leads>>,
 }
 
 /// libavformat's two flags for a seek that is not a seek: one asks how long
@@ -2384,6 +2388,9 @@ impl Bridge {
             return failed.unwrap_or(ff::ffi::AVERROR_EOF);
         }
         self.table.apply(at as u64 - past as u64, &mut self.scratch[..got]);
+        if self.table.found() {
+            self.cut_leads(at as u64 - past as u64, got);
+        }
         let mut n = (got - past).min(size);
         // Whole packets wherever there are any, so that the next read starts
         // where a packet does and nothing has to be read twice.
@@ -2395,6 +2402,73 @@ impl Bridge {
             ff::ffi::avio_seek(self.under, at + n as i64, SEEK_SET);
         }
         n as c_int
+    }
+
+    /// Leave out, in the `got` bytes of scratch read from `from`, the half
+    /// units on either side of a join of recordings. Only a table found by
+    /// reading the stream: the stretches of a recorder's clip run on from
+    /// one another unit by unit. See [`crate::restamp::Leads`].
+    fn cut_leads(&mut self, from: u64, got: usize) {
+        use crate::restamp::{Leads, LEAD_SCAN, LEAD_SETTLED, TAIL_SCAN};
+        let packet = self.table.packet();
+        let to = from + got as u64;
+        for i in 1..self.table.pieces().len() {
+            let start = self.table.pieces()[i].at;
+            // No further back than the piece before begins: a piece shorter
+            // than TAIL_SCAN is not to be read as part of the one before it.
+            let back = (start - self.table.pieces()[i - 1].at).min(TAIL_SCAN as u64 / packet as u64 * packet as u64);
+            if start - back >= to || start + LEAD_SCAN as u64 <= from {
+                continue;
+            }
+            if self.leads.len() <= i {
+                self.leads.resize(i + 1, None);
+            }
+            if self.leads[i].is_none() {
+                // A read that failed is asked again next time rather than
+                // taken for a join with nothing to leave out.
+                let mut ahead = LEAD_SETTLED;
+                let found = loop {
+                    let Some(near) = self.read_at(start - back, back as usize + ahead) else {
+                        break None;
+                    };
+                    let split = (back as usize).min(near.len());
+                    let leads = Leads::read(start, &near[..split], &near[split..], packet);
+                    // The end of the file settles it as well as a unit does.
+                    if !leads.waiting || near.len() < back as usize + ahead || ahead >= LEAD_SCAN {
+                        break Some(leads);
+                    }
+                    ahead = (ahead * 4).min(LEAD_SCAN);
+                };
+                let Some(found) = found else { continue };
+                self.leads[i] = Some(found);
+            }
+            if let Some(leads) = &self.leads[i] {
+                leads.cut(from, &mut self.scratch[..got], packet);
+            }
+        }
+    }
+
+    /// Up to `len` bytes from `at` of what is underneath, uncorrected;
+    /// `None` where the read failed rather than ended. Leaves the reader
+    /// underneath wherever it stopped: [`Bridge::read`] puts it back.
+    fn read_at(&mut self, at: u64, len: usize) -> Option<Vec<u8>> {
+        if unsafe { ff::ffi::avio_seek(self.under, at as i64, SEEK_SET) } < 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let mut n = 0usize;
+        while n < len {
+            let r = unsafe { ff::ffi::avio_read(self.under, buf[n..].as_mut_ptr(), (len - n) as c_int) };
+            if r <= 0 {
+                if r < 0 && r != ff::ffi::AVERROR_EOF {
+                    return None;
+                }
+                break;
+            }
+            n += r as usize;
+        }
+        buf.truncate(n);
+        Some(buf)
     }
 
     fn seek(&mut self, to: i64, whence: c_int) -> i64 {
@@ -2457,6 +2531,7 @@ fn restamped(
             under: below,
             table,
             scratch: Vec::new(),
+            leads: Vec::new(),
         }));
         let pb = ff::ffi::avio_alloc_context(
             buffer,
@@ -3519,6 +3594,7 @@ mod tests {
                 ),
                 table: Restamp::default(),
                 scratch: Vec::new(),
+                leads: Vec::new(),
             }
         };
         let mut out = vec![0u8; 768];
