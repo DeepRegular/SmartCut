@@ -1924,6 +1924,9 @@ fn take_range(
         // How much longer than itself the container says the frame laid last
         // lasts, in a file with no clock. See `longer` below.
         let mut longer = 0.0f64;
+        // The frame `longer` belongs to, whose shape the silence is laid in
+        // where no frame follows it in the range.
+        let mut longer_shape: Vec<u8> = Vec::new();
         // The track's frames as the cut with pictures takes them: a frame of a
         // program stream one frame late on the next one's stamp is put back
         // where it belongs. See [`crate::input::LateFrames`]. What it hands on
@@ -1981,6 +1984,31 @@ fn take_range(
             if t >= range.1 {
                 break;
             }
+            // **A dropout an MP4 keeps as the length of the frame before it,
+            // running past the range's end.** A packet stated at more than
+            // four of its own frames is that: one frame of sound and the
+            // silence after it. Counted whole, the range reached past its own
+            // end by the part of the dropout after it, that was taken for
+            // drift, and the next range opened that much late -- kept sound
+            // lost (an .mp4 whose sound drops out from 8.53 to 9.47 s, `--keep
+            // 6.3-9.0 --keep 9.8-17.1`: 0.48 s at the second range's head).
+            // Counted up to the range's end, never below its own length; a
+            // dropout that ends inside the range is counted as it always was.
+            // The rule the cut with pictures sums its sound's end by.
+            //
+            // From the range's start where the frame begins before it: the
+            // range opens on it, so it is laid where the range begins, not
+            // at its own instant. Counted from that, a range lying wholly
+            // inside the dropout (`--keep 8.7-9.2` of one from 8.49 to 9.45)
+            // still reached past its end by the part of the frame before the
+            // range, and the next range opened that much late (0.23 s).
+            // Whether the range takes the frame at all is still asked of its
+            // stated length (`whole`), as the cut with pictures asks it.
+            let whole = dur;
+            let dur = match lengths.again(&packet) {
+                Some(own) if own > 0.0 && dur > 4.0 * own => dur.min(range.1 - t.max(range.0)).max(own),
+                _ => dur,
+            };
             if let Some(re) = recoder.as_deref_mut() {
                 // The re-encoder is handed every frame the range touches and
                 // trims to the sample: the window says where the range really
@@ -1992,7 +2020,7 @@ fn take_range(
                 // that ends where it begins, and the opening of every range was
                 // left out -- a whole second of WavPack in a short .mkv. The
                 // window trims what is early.
-                if dur <= 0.0 || t + 2.0 * dur > range.0 {
+                if whole <= 0.0 || t + 2.0 * whole > range.0 {
                     re.take(&packet, track, src.start_time, win, ramp, at_out)?;
                     let mut out = Vec::new();
                     re.drain(&mut out)?;
@@ -2008,9 +2036,9 @@ fn take_range(
             // errors do not add up. The picture writer's own rule; see
             // `take_audio` there, which records why being cleverer is not
             // available.
-            if t + dur / 2.0 <= pick_from {
-                if dur > 0.0 {
-                    before = Some(t + dur);
+            if t + whole / 2.0 <= pick_from {
+                if whole > 0.0 {
+                    before = Some(t + whole);
                 }
                 continue;
             }
@@ -2086,8 +2114,8 @@ fn take_range(
             // clock, which plays every frame for its own length, ran early by
             // the other 64 ms from there on (an `ffmpeg -c copy` .mp4 of a
             // broadcast, cut to an .aac). The frame went down for its own length
-            // and the rest is laid with this frame's hole -- only once a frame
-            // follows it, so a range that ends on such a frame ends as it did.
+            // and the rest is laid with this frame's hole, once a frame
+            // follows it -- or at the range's end, where none does (below).
             let owed = std::mem::take(&mut longer);
             if hole > 0.0 || owed > 0.0 {
                 let next = packet.data().unwrap_or(&[]);
@@ -2101,6 +2129,7 @@ fn take_range(
                 if let Some(own) = lengths.own(&packet) {
                     if dur - own > own / 2.0 + 1e-3 {
                         longer = dur - own;
+                        longer_shape = packet.data().unwrap_or(&[]).to_vec();
                     }
                 }
             }
@@ -2172,6 +2201,17 @@ fn take_range(
             continue 'read;
         }
         packets.finished()?;
+        // **The range's last frame stated longer than itself**, a dropout
+        // running on to the range's end (see `dur` above): `written` counts
+        // it, and a file with no clock plays nothing for it unless it is laid
+        // -- the next range came that much early in an `.aac`. Laid as a hole
+        // between two frames of the range is.
+        if longer > 0.0 {
+            let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(&longer_shape));
+            if let Some(kept) = gap.lay(octx, longer, &longer_shape, rewritten, track, written - longer, clock)? {
+                written += kept - longer;
+            }
+        }
         return Ok((written, first, holes, kept_owed));
     }
 }
@@ -2589,6 +2629,12 @@ impl Lengths {
             _ if core.is_some() => core.unwrap_or((0, rate)),
             _ if fixed > 0 => (i64::from(fixed), rate),
             ff::codec::Id::FLAC => (flac_block(data).unwrap_or(0), rate),
+            ff::codec::Id::ALAC => (alac_frame(par).unwrap_or(0), rate),
+            // ADTS frames in an MP4 that states no AAC config of its own
+            // (`ffmpeg -c copy` of a broadcast whose first sound packet is
+            // not a whole frame): libavcodec, with no frame size to go by,
+            // answers nought, and a dropout in one was summed whole.
+            ff::codec::Id::AAC => (adts_samples(data).unwrap_or(0), rate),
             ff::codec::Id::OPUS => (opus_samples(data).unwrap_or(0), 48_000),
             ff::codec::Id::VORBIS if !self.vorbis.is_null() && !data.is_empty() => {
                 let mut flags = 0;
@@ -2608,12 +2654,55 @@ impl Lengths {
     }
 }
 
+impl Lengths {
+    /// [`Lengths::own`] asked a second time of a packet: not of Vorbis, whose
+    /// parser keeps the block before and would answer as if the packet had
+    /// followed itself, nor of TrueHD and MLP, whose MP4 samples hold several
+    /// frames (as [`crate::cut`] leaves the three out).
+    fn again(&mut self, packet: &ff::Packet) -> Option<f64> {
+        let id = self.par.as_ref().map(|p| p.id());
+        if !self.vorbis.is_null()
+            || matches!(id, Some(ff::codec::Id::VORBIS | ff::codec::Id::TRUEHD | ff::codec::Id::MLP))
+        {
+            return None;
+        }
+        self.own(packet)
+    }
+}
+
 impl Drop for Lengths {
     fn drop(&mut self) {
         if !self.vorbis.is_null() {
             unsafe { ff::ffi::av_vorbis_parse_free(&mut self.vorbis) };
         }
     }
+}
+
+/// An ALAC track's frame length, from its magic cookie: libavformat leaves
+/// the frame size at 0. The cookie's first field, after the `alac` atom
+/// header an MP4 hands it over in. The last frame of a track may be shorter;
+/// a length that does not match is left to the container's (see
+/// [`Lengths::of`]).
+fn alac_frame(par: &ff::codec::Parameters) -> Option<i64> {
+    // SAFETY: the extradata is read within its stated size.
+    let cookie = unsafe {
+        let p = par.as_ptr();
+        let size = usize::try_from((*p).extradata_size).ok()?;
+        if (*p).extradata.is_null() || size == 0 {
+            return None;
+        }
+        std::slice::from_raw_parts((*p).extradata, size)
+    };
+    let cookie = if cookie.get(4..8) == Some(b"alac") { cookie.get(12..)? } else { cookie };
+    let n = i64::from(u32::from_be_bytes(cookie.get(..4)?.try_into().ok()?));
+    (1..=1 << 20).contains(&n).then_some(n)
+}
+
+/// The samples in an ADTS frame: 1024 for each raw data block it says it
+/// carries.
+fn adts_samples(data: &[u8]) -> Option<i64> {
+    crate::adts::AdtsFormat::parse(data)?;
+    Some(1024 * (i64::from(data[6] & 0x03) + 1))
 }
 
 /// The samples in a FLAC frame, from its header's block size code.
@@ -2751,6 +2840,26 @@ fn write_copied(
     // What it was, for [`opened`]; copied only while the element is owed,
     // the muxer taking the packet's own bytes.
     let data = OPENING_PCE.with(|p| p.borrow().is_some()).then(|| packet.data().unwrap_or(&[]).to_vec());
+    // **Or no ADTS header at all, into an MP4 or Matroska file that has
+    // not been told the track's configuration yet**: the tail of a frame
+    // sent before the recording began, which a broadcast's sound read from
+    // its head opens on. aac_adtstoasc passes a frame without a header on as
+    // it is. Matroska took it for the configuration and failed, "Invalid
+    // argument", for it and every frame after it (a sound-only `.mka` from
+    // the head of an off-air recording; `ffmpeg -c copy` fails the same
+    // way). MP4 wrote it, and then every later frame with its ADTS header
+    // still on and no configuration at all: an `.m4a` only FFmpeg plays.
+    // Left out before the muxer sees it.
+    // SAFETY: the stream's parameters are only read.
+    let headless = matches!(octx.format().name(), "matroska" | "webm" | "mp4" | "ipod" | "mov" | "3gp" | "3g2")
+        && octx.stream(0).is_some_and(|s| {
+            s.parameters().id() == ff::codec::Id::AAC && unsafe { (*s.parameters().as_ptr()).extradata_size } <= 0
+        })
+        && packet.data().is_some_and(|d| crate::adts::AdtsFormat::parse(d).is_none());
+    if headless {
+        crate::say!("note: a frame of the sound at {at:.3}s has a damaged header and was left out.");
+        return Ok(());
+    }
     match packet.write_interleaved(octx) {
         // A frame whose ADTS header is damaged, which the MP4 and Matroska
         // muxers' aac_adtstoasc turns away. One such frame used to fail the
@@ -2922,7 +3031,7 @@ fn file_pcm(output: &str) -> Option<ff::codec::Id> {
 #[cfg(test)]
 mod tests {
     use super::{
-        behind, cut_start, drift_from, dts_core, flac_block, head_owed, hole_before, less, opus_samples, silent_frame,
+        adts_samples, behind, cut_start, drift_from, dts_core, flac_block, head_owed, hole_before, less, opus_samples, silent_frame,
     };
 
     #[test]
@@ -3066,6 +3175,18 @@ mod tests {
         assert_eq!(flac_block(&[0xFF, 0xF8, 0xC9]), None);
         assert_eq!(flac_block(&[0xFF, 0xF8, 0x69, 0x18, 0x80, 0x00]), None);
         assert_eq!(flac_block(&[0xFF, 0xF8, 0x79, 0x18, 0x00, 0x01]), None);
+    }
+
+    #[test]
+    fn adts_frame_samples() {
+        // A broadcast's frame: MPEG-2 LC 48 kHz stereo, one raw data block.
+        assert_eq!(adts_samples(&[0xFF, 0xF9, 0x4C, 0x80, 0x2E, 0x7F, 0xFC]), Some(1024));
+        // Three blocks.
+        assert_eq!(adts_samples(&[0xFF, 0xF1, 0x4C, 0x80, 0x2E, 0x7F, 0xFE]), Some(3072));
+        // An MPEG audio frame's sync (a layer after it), a fragment, too short.
+        assert_eq!(adts_samples(&[0xFF, 0xFD, 0x90, 0x64, 0x00, 0x00, 0x00]), None);
+        assert_eq!(adts_samples(&[0x21, 0x1A, 0x4C, 0x80, 0x2E, 0x7F, 0xFC]), None);
+        assert_eq!(adts_samples(&[0xFF, 0xF1, 0x4C]), None);
     }
 
     #[test]

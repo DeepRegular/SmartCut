@@ -2845,14 +2845,23 @@ pub fn boundary_patches(
     // a configuration of its own for a layout that has one -- its frames at
     // the edges did not decode among the recording's ("channel element 3.0
     // is not allocated"), and the edges are copied instead.
-    if matches!(framing, Some(Framing::Adts(f)) if f.channel_config == 0) {
-        let element = |p: *const ff::ffi::AVCodecParameters| unsafe {
-            ((*p).extradata_size > 0)
-                .then(|| std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))
-                .and_then(crate::adts::pce_in_asc)
-        };
-        // SAFETY: the parameters are this function's, read here.
-        let theirs = element(unsafe { params.as_ptr() });
+    //
+    // Not only in ADTS: an .mp4 or .mkv whose AudioSpecificConfig names the
+    // channels that way (FFmpeg's `-aac_pce`) is the same track, its frames
+    // raw. There the frames written at the edges went in unframed against the
+    // recording's element, and a 5.1 such track cut into ranges gave "channel
+    // element 3.0 is not allocated" at every re-encoded edge, where the same
+    // stream from a .ts had its edges copied.
+    let element = |p: *const ff::ffi::AVCodecParameters| unsafe {
+        ((*p).extradata_size > 0)
+            .then(|| std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))
+            .and_then(crate::adts::pce_in_asc)
+    };
+    // SAFETY: the parameters are this function's, read here.
+    let theirs = element(unsafe { params.as_ptr() });
+    if matches!(framing, Some(Framing::Adts(f)) if f.channel_config == 0)
+        || (framing.is_none() && params.id() == ff::codec::Id::AAC && theirs.is_some())
+    {
         // SAFETY: the encoder is open and its context is read, not kept.
         let ours = unsafe {
             let c = probe.as_ptr();

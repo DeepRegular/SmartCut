@@ -4189,6 +4189,46 @@ fn take_audio(
     if !claimed || past_end {
         return Ok(past_end);
     }
+    // **A dropout counts only up to where the range ends.** An MP4 states the
+    // frame before a hole in its sound as long as the hole (a sample lasts
+    // until the next one). Where a range ended inside such a hole, the
+    // frame's stated length was summed into where the sound reaches (`end`)
+    // past the range's own end, and the next range took that for sound
+    // already written and opened late by it: `--keep 6.3-9.0 --keep
+    // 9.8-17.1` of an `.mp4` whose AAC dropped out from 8.5 s to 9.45 s lost
+    // 0.21 s of kept sound at 9.8. So a frame stated past four of its own
+    // length counts up to the range's end and no further -- never less than
+    // its own length. Held to its own length alone, the next range would
+    // open early on sound the cut took away instead. The same rule as
+    // [`crate::sound`]'s. Looked at only for a frame stated to run past the
+    // range's end, the only one the rule can change: the frame's own length
+    // is read from the stream's parameters, an open of its own. Vorbis, whose
+    // own length depends on the block before, is left as it is, and so are
+    // TrueHD and MLP, whose MP4 samples hold several frames.
+    let dur = {
+        let range_end = if comes_as_stills(&src.video)
+            && !src.video.variable_rate
+            && audio.range_out < audio.planned_out - on_a_picture_slack(&src.video)
+        {
+            audio.range_out
+        } else {
+            audio.range_out.max(audio.planned_out)
+        };
+        let stated = packet.duration();
+        if stated > 0
+            && t + dur > range_end
+            && !matches!(audio.info.codec.as_str(), "vorbis" | "truehd" | "mlp")
+        {
+            let own = writer.own_length(&src.input.url, audio.in_index, &packet);
+            if own > 0.0 && dur > 4.0 * own {
+                (range_end - t).min(dur).max(own)
+            } else {
+                dur
+            }
+        } else {
+            dur
+        }
+    };
     // Trimming the frame that straddles a boundary was tried with
     // AV_PKT_DATA_SKIP_SAMPLES; the MP4 muxer does not act on it, and the
     // skipped samples came back through intact. So a boundary either snaps to

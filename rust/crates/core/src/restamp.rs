@@ -472,6 +472,11 @@ const CAT_HOLD: usize = 3;
 /// stretch are measured.
 const CAT_SANE: (i64, i64) = (-90_000, 5 * 90_000);
 
+/// How many runs of PIDs [`whole`] keeps to say what lies between two leaps
+/// of the clock: a few for each reference off the clock, which an ordinary
+/// recording sends a handful of.
+const CAT_MARKS: usize = 1 << 16;
+
 /// The distance from `from` to `to` on the 33-bit clock, the short way round.
 fn apart(to: i64, from: i64) -> i64 {
     let d = (to - from).rem_euclid(WRAP);
@@ -607,12 +612,18 @@ enum Sample {
 
 /// The clock where `at` lands.
 fn sample(s: &mut Stream, at: u64) -> Sample {
+    sample_on(s, at).0
+}
+
+/// [`sample`], with the PID its clock came on and the PIDs that begin a
+/// picture or a sound unit in what was read ([`carriers`]).
+fn sample_on(s: &mut Stream, at: u64) -> (Sample, Option<u16>, Vec<(u16, Kind)>) {
     let mut read = CAT_WINDOW;
     loop {
-        let Ok(buf) = s.read(at, read) else { return Sample::Unreadable };
+        let Ok(buf) = s.read(at, read) else { return (Sample::Unreadable, None, Vec::new()) };
         let mut clocks: Vec<(u16, i64)> = Vec::new();
         for p in s.packets(at, &buf) {
-            let Some((_, ts)) = p else { return Sample::Unreadable };
+            let Some((_, ts)) = p else { return (Sample::Unreadable, None, Vec::new()) };
             if let Some(pcr) = pcr_in(ts) {
                 clocks.push(((((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16, pcr));
             }
@@ -620,18 +631,33 @@ fn sample(s: &mut Stream, at: u64) -> Sample {
         // Two programs' references taking turns is a whole multiplex, whose
         // clocks have nothing to do with one another.
         if clocks.windows(2).filter(|w| w[0].0 != w[1].0).count() > 1 {
-            return Sample::Unreadable;
+            return (Sample::Unreadable, None, Vec::new());
         }
         let first = clocks.first().map(|c| c.0);
         let mine: Vec<i64> = clocks.iter().filter(|c| Some(c.0) == first).map(|c| c.1).collect();
         if let Some(w) = mine.windows(2).find(|w| (0..=45_000).contains(&apart(w[1], w[0]))) {
-            return Sample::Clock(w[0]);
+            return (Sample::Clock(w[0]), first, carriers(s, at, &buf));
         }
         if read >= CAT_WINDOW_MAX || (buf.len() as u64) < read as u64 {
-            return Sample::Nothing;
+            return (Sample::Nothing, None, Vec::new());
         }
         read *= 4;
     }
+}
+
+/// The PIDs that begin a picture or a sound unit with a time in `buf` (read
+/// from `at`), each with what it carries.
+fn carriers(s: &Stream, at: u64, buf: &[u8]) -> Vec<(u16, Kind)> {
+    let mut out: Vec<(u16, Kind)> = Vec::new();
+    for (_, ts) in s.packets(at, buf).map_while(|p| p) {
+        if let Some((_, _, kind)) = stamp_in(ts) {
+            let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
+            if kind != Kind::Other && !out.contains(&(pid, kind)) && out.len() < 64 {
+                out.push((pid, kind));
+            }
+        }
+    }
+    out
 }
 
 /// Where the pictures and the sound of one stretch begin and end, on its own
@@ -969,6 +995,20 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     let mut pats: Vec<(u64, usize)> = Vec::new();
     let mut services: Vec<Vec<u8>> = Vec::new();
     let mut crowded = false;
+    // Where the clock leapt forwards and stayed there (read on as one
+    // recording), and each picture and sound PID's first stamp on the clock
+    // it was sent with (`u64::MAX` until there is one) and last stamp: see
+    // `leaps` below.
+    let mut leaps: Vec<u64> = Vec::new();
+    let mut stamped: Vec<(u16, Kind, u64, u64)> = Vec::new();
+    // And each picture and sound PID's stamps on the clock they were sent
+    // with, once per run of bytes from one reference off the clock to the
+    // next (where it was first met in it, and how many times): what lies
+    // between two leaps, see `leaps` below. `marks_from` is where the run
+    // read now begins in `marks`; `marks_full` where there were too many.
+    let mut marks: Vec<(u16, Kind, u64, u32)> = Vec::new();
+    let mut marks_from = 0usize;
+    let mut marks_full = false;
     let mut pos = 0u64;
     while pos < s.len {
         let Ok(buf) = s.read(pos, BLOCK) else { return Cat::One };
@@ -1033,6 +1073,35 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             if let Some((pts, dts, kind)) = stamp_in(ts) {
                 let sane =
                     near.is_none_or(|n| (CAT_SANE.0..=CAT_SANE.1).contains(&apart(dts, n)));
+                // From its first stamp on the clock it was sent with: a
+                // recording joined on begins at any byte, and its pictures
+                // and sound sent before its first clock reference (in five of
+                // twelve broadcasts' first packets, its pictures; in seven,
+                // its sound) were counted on the side before the leap, so it
+                // seemed to share them with the one before and was left out
+                // of every cut as before. Judged by the reference met last,
+                // the one before's, they are seconds or hours off.
+                if kind != Kind::Other {
+                    match stamped.iter().position(|k| k.0 == pid && k.1 == kind) {
+                        Some(i) => {
+                            stamped[i].3 = at;
+                            if sane && stamped[i].2 == u64::MAX {
+                                stamped[i].2 = at;
+                            }
+                        }
+                        None if stamped.len() < 64 => {
+                            stamped.push((pid, kind, if sane { at } else { u64::MAX }, at))
+                        }
+                        None => {}
+                    }
+                    if sane && !marks_full {
+                        match marks[marks_from..].iter().position(|m| m.0 == pid && m.1 == kind) {
+                            Some(i) => marks[marks_from + i].3 = marks[marks_from + i].3.saturating_add(1),
+                            None if marks.len() < CAT_MARKS => marks.push((pid, kind, at, 1)),
+                            None => marks_full = true,
+                        }
+                    }
+                }
                 met.push(Met::Stamp(at, pid, pts, dts, kind, sane));
                 if met.len() > 1 << 20 {
                     // A million stamps with no reference believed between
@@ -1075,6 +1144,9 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                 clock = Some(settle(stretches.last_mut().unwrap(), now, &mut met));
                 continue;
             }
+            // Off the clock: where a leap (or a step back) can be put, so
+            // where a run of `marks` begins.
+            marks_from = marks.len();
             match &mut doubt {
                 Some(o) if (0..=60 * 90_000).contains(&apart(pcr, o.last)) => {
                     o.last = pcr;
@@ -1120,6 +1192,9 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                 // A clock that leapt forwards and stayed there: a pause, a
                 // still with nothing sent, packets lost. One recording still,
                 // read as it always was.
+                if leaps.len() < 64 {
+                    leaps.push(o.at);
+                }
                 for &h in &o.heard {
                     hear(&mut heard, &mut owed, h);
                 }
@@ -1273,6 +1348,63 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
         let b = tots.iter().find(|t| t.0 >= clocked);
         a.zip(b).is_some_and(|(a, b)| ((b.1 - a.1) as f64 - apart(b.2, a.2) as f64 / TICK).abs() <= TOT_SLACK)
     });
+    // **Unless what comes after the leap is on other streams**: `cat` of
+    // two stations' recordings whose later one's clock happens to be ahead
+    // of the earlier one's (half of all such pairs) read as one recording
+    // paused, and every cut kept the first station's streams alone -- the
+    // later recording left out without a word. Refused as the same files
+    // the other way round are (below). A leap on the same streams is a
+    // pause and is read as it always was; so is one where either side has
+    // no pictures, or no sound, to compare.
+    //
+    // **Between this leap and the next one on either side** (or a step back,
+    // where a stretch begins): `cat` of three recordings, the middle one on
+    // other streams and each clock ahead of the one before, had the first
+    // and the last on the same streams -- two stations that both send their
+    // pictures on 0x0100, or one channel twice -- and the middle one seemed
+    // to share them and was left out of every cut. Counted only where a PID
+    // was met twice there, so one packet whose PID reception damage changed
+    // is not a recording of its own; the whole file, as before, where there
+    // were too many runs to keep.
+    let bounds: Vec<u64> = leaps.iter().copied().chain(stretches.iter().skip(1).map(|st| st.at)).collect();
+    for &at in &leaps {
+        let from = bounds.iter().copied().filter(|&b| b < at).max().unwrap_or(0);
+        let to = bounds.iter().copied().filter(|&b| b > at).min().unwrap_or(u64::MAX);
+        for (what, kind) in [("pictures", Kind::Picture), ("sound", Kind::Sound)] {
+            let side = |after: bool| {
+                let mut pids: Vec<u16> = if marks_full {
+                    stamped
+                        .iter()
+                        .filter(|k| k.1 == kind && if after { k.3 >= at } else { k.2 < at })
+                        .map(|k| k.0)
+                        .collect()
+                } else {
+                    let (lo, hi) = if after { (at, to) } else { (from, at) };
+                    let mut seen: Vec<(u16, u32)> = Vec::new();
+                    for m in marks.iter().filter(|m| m.1 == kind && (lo..hi).contains(&m.2)) {
+                        match seen.iter().position(|c| c.0 == m.0) {
+                            Some(i) => seen[i].1 = seen[i].1.saturating_add(m.3),
+                            None => seen.push((m.0, m.3)),
+                        }
+                    }
+                    seen.into_iter().filter(|c| c.1 >= 2).map(|c| c.0).collect()
+                };
+                pids.sort_unstable();
+                pids
+            };
+            let (before, after) = (side(false), side(true));
+            if !before.is_empty() && !after.is_empty() && !after.iter().any(|p| before.contains(p)) {
+                let name = |p: &[u16]| p.iter().map(|p| format!("0x{p:04x}")).collect::<Vec<_>>().join(", ");
+                return Cat::Tangled(format!(
+                    "the clock of the pictures leaps forward at byte {at}, where a recording begins that \
+                     carries its {what} on other streams ({}) than the one before it ({}), so a cut would \
+                     keep only one of them",
+                    name(&after),
+                    name(&before),
+                ));
+            }
+        }
+    }
     if stretches.len() < 2 {
         return Cat::One;
     }
@@ -1706,7 +1838,10 @@ static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
 fn keep(path: &std::path::Path, meta: &std::fs::Metadata, found: Cat) {
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     kept.retain(|k| k.0 != path);
-    if kept.len() >= 64 {
+    // Room for a long list of recordings: every one of them is looked at in
+    // its places once a process, and a list of more than this many was looked
+    // at again at every open of a row forgotten since.
+    if kept.len() >= 1024 {
         // A join found by the walk ([`confirm`]) or taken from an index
         // ([`adopt`]) is not found again by [`cat_of`]'s look: forgotten, a
         // later parse of the file read it on another clock than the open it
@@ -1784,6 +1919,14 @@ fn steady(clocks: &[(u64, i64)]) -> Vec<(u64, i64)> {
         .collect()
 }
 
+/// The PID the first clock reference in `buf` (read from `at`) comes on.
+fn first_clock_pid(s: &Stream, at: u64, buf: &[u8]) -> Option<u16> {
+    s.packets(at, buf)
+        .map_while(|p| p)
+        .find(|(_, ts)| pcr_in(ts).is_some())
+        .map(|(_, ts)| (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16)
+}
+
 fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
     if crate::index::off("SMARTCUT_CAT_JOIN") {
         return Cat::One;
@@ -1795,6 +1938,17 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
     // The head: its clock, whether it goes back inside it, and its pace.
     let Ok(head) = s.read(0, CAT_HEAD) else { return Cat::One };
     let Some(first) = clocks(&s, 0, &head) else { return Cat::One };
+    let head_pid = first_clock_pid(&s, 0, &head);
+    let head_carries = carriers(&s, 0, &head);
+    // Whether `there` begins pictures, or sound, only on streams the head
+    // does not.
+    let moved = |there: &[(u16, Kind)]| {
+        [Kind::Picture, Kind::Sound].into_iter().any(|kind| {
+            let of = |c: &[(u16, Kind)]| c.iter().filter(|c| c.1 == kind).map(|c| c.0).collect::<Vec<u16>>();
+            let (h, e) = (of(&head_carries), of(there));
+            !h.is_empty() && !e.is_empty() && !e.iter().any(|p| h.contains(p))
+        })
+    };
     // Without a reference a neighbour disagrees with: one hit by reception
     // damage made every parse read the whole file.
     let first = steady(&first);
@@ -1820,7 +1974,8 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
     // nearer the long way round, the end is no witness either way, and the
     // file is looked at in its places, a few minutes apart, instead.
     let mut far = false;
-    let end = match sample(&mut s, tail) {
+    let (at_end, end_pid, end_carries) = sample_on(&mut s, tail);
+    let end = match at_end {
         Sample::Unreadable => return Cat::One,
         Sample::Nothing => None,
         Sample::Clock(v) => {
@@ -1830,6 +1985,20 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
                     tail > at1 && (tail - at1) as f64 / pace * TICK > (back + WRAP / 2) as f64
                 });
                 if back < -CAT_BACK && !ahead {
+                    return whole(&mut s);
+                }
+                // **Or where the end's clock comes on another PID than the
+                // head's**: two stations' recordings joined, the later one's
+                // clock ahead of the earlier one's, read as one recording
+                // paused and the later one left out of every cut. Read whole
+                // for what [`whole`] makes of the leap.
+                //
+                // **Or its pictures or its sound do.** Two stations can send
+                // their clocks on the same PID and their pictures on others
+                // (0x0100 for both, pictures on 0x0111 and 0x0140). No
+                // recording measured changes either within itself, so an
+                // ordinary one is not read whole for it.
+                if head_pid.is_some_and(|h| end_pid.is_some_and(|e| e != h)) || moved(&end_carries) {
                     return whole(&mut s);
                 }
                 far = ahead;
@@ -1847,9 +2016,19 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
             }
             _ => false,
         };
-    if !short {
-        return Cat::One;
-    }
+    // **And every file in the same places, for pictures or sound begun only
+    // on streams the head does not carry**, read whole where there are.
+    // `cat` of three recordings, each clock ahead of the one before and the
+    // first and the last on the same streams, had its end and its head
+    // agree, and the middle one was left out of every cut. Looked for only
+    // where the clock ended more than three times as far on as the bytes
+    // take, the middle one was still lost wherever the leaps were short of
+    // twice the bytes' length (a cut of three hour-long recordings whose
+    // clocks lie up to six hours apart), and wherever the end came round
+    // past half a turn of the clock (`far`, which looked at the clock
+    // alone). The pace says nothing either way: a broadcast's head runs at
+    // from a quarter of its average rate to twice it. A small read at each
+    // place, made once a file in a process.
     let mut last: Option<i64> = None;
     let places: Vec<u64> = (0..CAT_SAMPLES)
         .map(|i| {
@@ -1857,7 +2036,13 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
             s.grid(((i as f64 + jitter).max(0.0) / CAT_SAMPLES as f64 * len as f64) as u64)
         })
         .collect();
-    for seen in samples(path, &s, &places) {
+    for (seen, carries) in samples(path, &s, &places, short) {
+        if moved(&carries) {
+            return whole(&mut s);
+        }
+        if !short {
+            continue;
+        }
         match seen {
             Sample::Unreadable => return Cat::One,
             Sample::Nothing => {}
@@ -1890,11 +2075,17 @@ pub fn adopt(path: &std::path::Path, table: &str) -> bool {
     true
 }
 
-/// [`sample`] at each of `places`, several at once: on a share each one is a
-/// round trip, and they do not wait on one another.
-fn samples(path: &std::path::Path, s: &Stream, places: &[u64]) -> Vec<Sample> {
+/// What [`samples`] finds at a place: its clock, and the PIDs that begin
+/// units there.
+type Seen = (Sample, Vec<(u16, Kind)>);
+
+/// [`sample_on`] at each of `places`, with the PIDs that begin units there,
+/// several at once: on a share each one is a
+/// round trip, and they do not wait on one another. Without `clock`, only
+/// the PIDs, from one [`CAT_WINDOW`] at each place.
+fn samples(path: &std::path::Path, s: &Stream, places: &[u64], clock: bool) -> Vec<Seen> {
     const AT_ONCE: usize = 8;
-    let mut out: Vec<Option<Sample>> = places.iter().map(|_| None).collect();
+    let mut out: Vec<Option<Seen>> = places.iter().map(|_| None).collect();
     let each = places.len().div_ceil(AT_ONCE).max(1);
     std::thread::scope(|scope| {
         for (chunk, slots) in places.chunks(each).zip(out.chunks_mut(each)) {
@@ -1906,12 +2097,18 @@ fn samples(path: &std::path::Path, s: &Stream, places: &[u64]) -> Vec<Sample> {
                     packet: s.packet,
                 };
                 for (at, slot) in chunk.iter().zip(slots.iter_mut()) {
-                    *slot = Some(sample(&mut own, *at));
+                    *slot = Some(if clock {
+                        let (seen, _, carries) = sample_on(&mut own, *at);
+                        (seen, carries)
+                    } else {
+                        let buf = own.read(*at, CAT_WINDOW).unwrap_or_default();
+                        (Sample::Nothing, carriers(&own, *at, &buf))
+                    });
                 }
             });
         }
     });
-    out.into_iter().map(|o| o.unwrap_or(Sample::Unreadable)).collect()
+    out.into_iter().map(|o| o.unwrap_or((Sample::Unreadable, Vec::new()))).collect()
 }
 
 /// Read `path` whole for its joins after all, where reading it found a
@@ -2955,6 +3152,76 @@ mod tests {
         }
         both.extend(b);
         assert!(matches!(cat_of_bytes("pids", &both), Cat::Tangled(w) if w.contains("pictures")));
+    }
+
+    /// And so can they where the later one's clock is ahead: read as one
+    /// recording paused, the later one was left out of every cut. A leap on
+    /// the same streams is still a pause.
+    #[test]
+    fn a_recording_on_other_streams_ahead_is_refused() {
+        let mut both = recording(126_000, 300);
+        let mut b = recording(126_000 + 600 * 90_000, 200);
+        let paused = both.iter().chain(b.iter()).copied().collect::<Vec<u8>>();
+        assert_eq!(cat_of_bytes("pause", &paused), Cat::One);
+        for k in (0..b.len()).step_by(188) {
+            b[k + 2] += 0x10;
+        }
+        let early = both.clone();
+        both.extend(b.iter().copied());
+        assert!(matches!(cat_of_bytes("ahead", &both), Cat::Tangled(w) if w.contains("leaps forward")));
+        // A recording joined on at any byte, so that a picture and some sound
+        // of it come before its first clock reference.
+        let mut first = b[..188].to_vec();
+        first[5] = 0x00; // the same picture, no clock reference
+        let mut late = early;
+        late.extend_from_slice(&first);
+        late.extend_from_slice(&b[188..3 * 188]);
+        late.extend(b.iter().copied());
+        assert!(matches!(cat_of_bytes("late", &late), Cat::Tangled(w) if w.contains("leaps forward")));
+        // Three, the middle one on other streams, the last on the first one's
+        // streams again, each clock ahead of the one before.
+        let mut three = paused[..paused.len() - b.len()].to_vec();
+        three.extend(b.iter().copied());
+        three.extend(recording(126_000 + 1_200 * 90_000, 200));
+        assert!(matches!(cat_of_bytes("three", &three), Cat::Tangled(w) if w.contains("leaps forward")));
+        // The same three on one set of streams: pauses.
+        let mut again = paused.clone();
+        again.extend(recording(126_000 + 1_200 * 90_000, 200));
+        assert_eq!(cat_of_bytes("again", &again), Cat::One);
+    }
+
+    /// The same three, each too long to be read whole: the head and the end
+    /// agree, and the places looked at say where to look further.
+    #[test]
+    fn a_middle_recording_on_other_streams_ahead_is_refused() {
+        const N: usize = 20_000;
+        let mut big = recording(126_000, N);
+        let mut middle = recording(126_000 + 3_600 * 90_000, N);
+        for k in (0..middle.len()).step_by(188) {
+            middle[k + 2] += 0x10;
+        }
+        let end = recording(126_000 + 7_200 * 90_000, N);
+        let at = big.len();
+        big.extend(recording(126_000 + 3_600 * 90_000, N));
+        big.extend(end.iter().copied());
+        assert!(big.len() as u64 > CAT_WHOLE);
+        assert_eq!(cat_of_bytes("paused-long", &big), Cat::One);
+        big[at..at + middle.len()].copy_from_slice(&middle);
+        assert!(matches!(cat_of_bytes("three-long", &big), Cat::Tangled(w) if w.contains("leaps forward")));
+        // A minute between each, where the clock covers barely more than the
+        // bytes take.
+        let part = N as i64 * 3_000 + 60 * 90_000;
+        let mut near = recording(126_000, N);
+        let at = near.len();
+        near.extend(recording(126_000 + part, N));
+        near.extend(recording(126_000 + 2 * part, N));
+        assert_eq!(cat_of_bytes("paused-near", &near), Cat::One);
+        let mut middle = recording(126_000 + part, N);
+        for k in (0..middle.len()).step_by(188) {
+            middle[k + 2] += 0x10;
+        }
+        near[at..at + middle.len()].copy_from_slice(&middle);
+        assert!(matches!(cat_of_bytes("three-near", &near), Cat::Tangled(w) if w.contains("leaps forward")));
     }
 
     /// A packet with a PES header in it: a payload unit starting, with a

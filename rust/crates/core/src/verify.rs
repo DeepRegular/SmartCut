@@ -700,6 +700,32 @@ pub fn check_placed(
     // picture, every packet in the recording's own place, was called "0.074s
     // behind the pictures".
     let mut longest: Vec<f64> = vec![0.0; sounds.len()];
+    // **An `.mp4` states the packet before a hole in the sound as long as
+    // the hole** (see `held_in`), and its end was taken as where the track
+    // is laid to: a correct `--keep 5-10.5` of a recording whose sound
+    // paused from 9 s to 12 s was called "(laid 1.469s past the last
+    // picture)" OFF, the packet before the pause stated to 12 s. There a
+    // packet stated past four times what it holds ends where its samples do.
+    //
+    // **Of Opus, FLAC and ALAC, past the frame the packet itself states**
+    // ([`crate::sound::Lengths::own`], as `held_in` holds the source's): a
+    // dropout of two packets leaves one stated three long, under four, and
+    // at the end of an ALAC `.mp4` cut it was "0.112s behind the pictures"
+    // OFF where the `.mkv` of the same cut read OK.
+    let mp4_out = {
+        let format = ictx.format();
+        let name = format.name();
+        name.contains("mp4") || name.contains("mov")
+    };
+    let mut own_out: Vec<Option<crate::sound::Lengths>> = sounds
+        .iter()
+        .map(|s| {
+            ictx.stream(s.0)
+                .map(|st| st.parameters())
+                .filter(|par| mp4_out && matches!(par.id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC))
+                .map(|par| crate::sound::Lengths::new(Some(par)))
+        })
+        .collect();
     let frames: Vec<f64> = sounds
         .iter()
         .map(|s| {
@@ -1094,25 +1120,47 @@ pub fn check_placed(
             } else if let Some(k) = sounds.iter().position(|s| s.0 == i) {
                 let s = &mut sounds[k];
                 s.2 += 1;
+                let tb = f64::from(stream.time_base());
+                let stated = packet.duration().max(0) as f64 * tb;
                 if let Some(p) = packet.pts() {
-                    let tb = f64::from(stream.time_base());
-                    let end = (p + packet.duration().max(0)) as f64 * tb - origin;
-                    s.4 = Some(s.4.map_or(end, |e: f64| e.max(end)));
                     let at = p as f64 * tb - origin;
                     begins[k] = Some(begins[k].map_or(at, |b: f64| b.min(at)));
                     let (up, was) = &mut rising[k];
                     *up &= was.is_none_or(|w| p > w);
                     *was = Some(p);
                 }
-                let Some(dec) = s.1.as_mut() else { continue };
-                if dec.send_packet(&packet).is_ok() {
-                    // What this packet holds, by its samples.
-                    let mut held = 0.0;
-                    while dec.receive_frame(&mut sound).is_ok() {
-                        if sound.rate() > 0 {
-                            held += sound.samples() as f64 / f64::from(sound.rate());
+                // What this packet holds, by its samples; `None` where
+                // nothing decodes it.
+                let held = match s.1.as_mut() {
+                    Some(dec) => {
+                        if dec.send_packet(&packet).is_err() {
+                            None
+                        } else {
+                            let mut held = 0.0;
+                            while dec.receive_frame(&mut sound).is_ok() {
+                                if sound.rate() > 0 {
+                                    held += sound.samples() as f64 / f64::from(sound.rate());
+                                }
+                            }
+                            Some(held)
                         }
                     }
+                    None => None,
+                };
+                // Where it ends: see `mp4_out`.
+                if let Some(p) = packet.pts() {
+                    let holds = held.unwrap_or(0.0);
+                    let own = own_out[k].as_mut().and_then(|l| l.own(&packet)).filter(|&o| stated > o + 1.5 * tb);
+                    let end = if let Some(own) = own {
+                        p as f64 * tb - origin + own
+                    } else if mp4_out && holds > 0.0 && stated > 4.0 * holds {
+                        p as f64 * tb - origin + holds
+                    } else {
+                        (p + packet.duration().max(0)) as f64 * tb - origin
+                    };
+                    s.4 = Some(s.4.map_or(end, |e: f64| e.max(end)));
+                }
+                if let Some(held) = held {
                     s.3 += held;
                     // **By what it holds, not by the length it states**: an
                     // `.mp4` states the packet before a hole in the sound as
@@ -1981,36 +2029,33 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     })
             })
             .collect();
-        // **Nor where the frame is not stated, of a codec whose packets are
-        // all one length**: Opus, FLAC and ALAC in an `.mp4` state none, and
+        // **Nor where the frame is not stated, of a codec whose packets
+        // state their own**: Opus, FLAC and ALAC in an `.mp4` state none, and
         // a correct cut of one whose sound paused for 2 s was called "13.993s
-        // against 16.000s OFF". There a packet stated past four of the
-        // usual one -- the length most packets read so far have -- is held
-        // to that: the one before a hole.
-        //
-        // The usual one, not the shortest: where two files were put end to
-        // end (`ffmpeg -f concat -c copy`), the first one's last packet is
-        // its remainder, a few hundred samples, and every whole packet after
-        // it was taken for the one before a hole -- a correct cut over the
-        // join said "5.832s with none of this track in the source", and a
-        // loss that size there would have passed.
-        let unstated: Vec<bool> = src
+        // against 16.000s OFF". There a packet stated past the frame it holds
+        // ([`crate::sound::Lengths::own`]: Opus's table of contents, FLAC's
+        // block size, ALAC's magic cookie) is held to that: the one before a
+        // hole. By the packet itself, not by the lengths of the others -- the
+        // shortest one read so far (a concatenation's remainder packet), the
+        // most common so far (the first read in a range that opens in the
+        // hole, held to itself: `--keep 11.5-18` of an Opus `.mp4` paused
+        // from 9 s to 12 s was "(0.508s behind the pictures)" OFF), nor
+        // four of them (a dropout of two packets: the end of an ALAC `.mp4`
+        // cut was "0.112s behind the pictures" OFF) -- and a VBR Opus's 60 ms
+        // packets among 20 ms ones are as long as they say.
+        let mut unstated: Vec<Option<crate::sound::Lengths>> = src
             .audios
             .iter()
             .zip(&frame)
             .map(|(a, &f)| {
-                mp4 && f <= 0.0
-                    && ictx.stream(a.stream_index).is_some_and(|s| {
-                        matches!(s.parameters().id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC)
+                ictx.stream(a.stream_index)
+                    .map(|s| s.parameters())
+                    .filter(|par| {
+                        mp4 && f <= 0.0 && matches!(par.id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC)
                     })
+                    .map(|par| crate::sound::Lengths::new(Some(par)))
             })
             .collect();
-        // Per track: how many packets of each length (the bits of the
-        // seconds), and the usual one with its count -- the most packets, the
-        // shorter on a tie, so a hole met second is still one.
-        let mut lengths: Vec<std::collections::HashMap<u64, u32>> =
-            vec![std::collections::HashMap::new(); tracks.len()];
-        let mut usual: Vec<(f64, u32)> = vec![(0.0, 0); tracks.len()];
         // A picture whose packet carries no time is where its order puts it,
         // as the cut and the source's pictures have it: see
         // [`crate::preview::Untimed`]. Knowing the record's sets, as the read
@@ -2101,17 +2146,9 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 let d = packet.duration();
                 let length = (if d > 0 { d as f64 * tb } else { 0.0 }).max(frame[k]);
                 let length = if one_frame[k] && length > 4.0 * frame[k] { frame[k] } else { length };
-                let length = if unstated[k] && length > 0.0 {
-                    let n = lengths[k].entry(length.to_bits()).or_insert(0);
-                    *n += 1;
-                    let (was, most) = usual[k];
-                    if *n > most || (*n == most && length < was) {
-                        usual[k] = (length, *n);
-                    }
-                    let held = usual[k].0;
-                    if length > 4.0 * held { held } else { length }
-                } else {
-                    length
+                let length = match unstated[k].as_mut().and_then(|l| l.own(&packet)) {
+                    Some(own) if length > own + 1.5 * tb => own,
+                    _ => length,
                 };
                 if length > 0.0 {
                     // And a gap under a tick of the clock is the clock's

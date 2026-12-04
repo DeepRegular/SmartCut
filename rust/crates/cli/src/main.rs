@@ -2061,17 +2061,37 @@ fn run() -> Result<()> {
     // this user may not write in) is left as it was with a word, and the cut
     // goes on -- not ended over a cache it had no need of, as it was not
     // before it was made again.
+    //
+    // Only into a file this run may write to, as the thumbnail track below
+    // (`track_due`): `save` puts the index in place by a rename, which the
+    // folder allows whatever the file does, so a held index made read-only
+    // (or another user's, in a folder both write in) was replaced by one of
+    // this run's, its permissions gone with it.
     let mut remade_joined = false;
+    let mut left_as_it_was = false;
     if held.as_ref().is_some_and(|ix| ix.joined().is_none())
         && from_held.as_ref().is_some_and(|s| s.input.found_joined().is_some())
     {
         let ix = index_file.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
-        smartcut_core::say!(
-            "note: {ix} was made before {input} was found to hold recordings joined end to end; \
-             it is made again"
-        );
+        match index_file.as_deref().map(|p| std::fs::OpenOptions::new().write(true).open(p)) {
+            Some(Err(e)) => {
+                smartcut_core::say!(
+                    "note: {ix} was made before {input} was found to hold recordings joined end \
+                     to end, and is not made again: {e}"
+                );
+                left_as_it_was = true;
+            }
+            _ => {
+                smartcut_core::say!(
+                    "note: {ix} was made before {input} was found to hold recordings joined end \
+                     to end; it is made again"
+                );
+                remade_joined = true;
+            }
+        }
+        // Not believed either way: its thumbnail track, where it has one, is
+        // on the clock the file states.
         held = None;
-        remade_joined = true;
     }
     let mut src = if as_proxy {
         smartcut_core::proxy::open(&input)?
@@ -2093,7 +2113,7 @@ fn run() -> Result<()> {
     // Written straight away, so that a run which never builds a thumbnail
     // track still leaves the expensive half behind. The `--scenes` path
     // writes it again with the track once it has one.
-    let writing = index_file.filter(|_| held.is_none() && !as_proxy);
+    let writing = index_file.filter(|_| held.is_none() && !as_proxy && !left_as_it_was);
     // A walk that stopped at read errors -- a share that went away half way
     // -- hands over the entry points of what it read, and the run goes on
     // with those. Said whether or not an index was asked to be kept: a cut

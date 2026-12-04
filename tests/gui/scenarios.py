@@ -21131,6 +21131,626 @@ def cm_running_switch_back_62(cfg, t):
 EXTRA.append(cm_running_switch_back_62)
 
 
+def _w63_fake(app, cmd, res, delay=300):
+    """`cmd` answered with `res` after `delay` ms in the window switched to
+    (the interceptor of `_g62_fake_cm`, any answer)."""
+    _g62_fake_cm(app, cmd, 0, [], delay)
+    app.s.js("window.__g62[arguments[0]] = JSON.stringify(arguments[1]); return true;", cmd, res)
+
+
+def _w63_remove_row1(app, rows_after):
+    app.to_list()
+    app.s.click("#cliplist > li:nth-child(1) .nm")
+    wait_for("クリップ削除", lambda: not app.s.js(
+        "return document.getElementById('remove-clip').disabled"), 15)
+    app.s.click("#remove-clip")
+    asked = app.answer(True, timeout=3)
+    wait_for("rows", lambda: app.rows() == rows_after, 10)
+    time.sleep(0.5)
+    return asked
+
+
+def _w63_undo(app, rows_after):
+    app.to_list()
+    wait_for("削除を元に戻す", lambda: not app.s.js(
+        "return document.getElementById('undo-remove').disabled"), 15)
+    app.s.click("#undo-remove")
+    wait_for("the row again", lambda: app.rows() == rows_after, 10)
+    time.sleep(0.5)
+
+
+def cm_quiet_remove_thrice_63(cfg, t):
+    """(63rd pass, waits; EXTRA: a 23 MB ordinary .ts read slowly.) The
+    newest guard (`cmTaken.newer`) under a longer list of moves: a row cut
+    during its walk with the editor's own finding F1 landed, left while it
+    owes (another row double-clicked, the switch waits), then
+      taken out (asked, yes) -> put back -> the list's CM lane lands N ->
+      taken out again (asked, yes) -> put back -> the list's QUIET lane lands
+      on it (not a commercial finding) -> taken out a third time (asked, yes),
+    and then
+      land:  the walk lands while it is out; OK on the other row; put back;
+      close: the window is closed instead (Escape + 破棄 on the other row);
+             put back.
+    The cut made during the walk must be written (land) or the row written
+    whole as the visit found it (close: the decided price of "Yes"), never
+    other pictures; the row must keep N (not F1, not the pre-visit nothing)
+    and the quiet lane's answer."""
+    d = os.path.join(cfg.work, "w63")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "w63cm.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "w63other.ts", [(0, None)], secs=8)
+    m = lambda n: n % 4096  # noqa: E731
+    f1 = re.compile(r"リセット 5 箇所|\b5 caption reset")
+    nn = re.compile(r"リセット 7 箇所|\b7 caption reset")
+    qq = re.compile(r"無音: 2 箇所|Silence: 2 stretch")
+    only = os.environ.get("W63_ONLY")
+    for how in ("land", "close"):
+        if only and how != only:
+            continue
+        tag = f"63w {how}"
+        app = App(cfg, f"cm_quiet_remove_thrice_63_{how}", [{"path": path}, {"path": small}])
+        flag = _p6_slow(cfg, app, "w63cm.ts", 250_000)
+        os.remove(flag)
+        with app:
+            _p4c_ready(app, 1, 300)
+            _p4c_ready(app, 2, 300)
+            dropped = _w61_drop_scix(app)
+            open(flag, "w").close()
+            _p5_open_walking(app, 1, "w63cm.ts", path)
+            _g62_fake_cm(app, "detect_cm", 5, [(20.0, 30.0)])
+            app.cut(300, 329)
+            app.s.keys("Control+d")
+            wait_for("F1 in the editor", lambda: f1.search(app.s.js(
+                "return document.getElementById('cm-note').textContent") or ""), 20, 0.2)
+            time.sleep(0.6)
+            mid = _p5_walking(app)
+            wait_for("F1 on the row", lambda: f1.search(_g62_row(app, 1)), 10, 0.2)
+            app.s.double_click("#cliplist > li:nth-child(2) .nm")
+            app.to_editor()
+            seen, now = _p5_saw_wait(app, 3)
+            asked1 = _w63_remove_row1(app, 1)
+            _w63_undo(app, 2)
+            _g62_fake_cm(app, "detect_cm_at", 7, [(5.0, 9.0), (25.0, 31.0), (44.0, 50.0)])
+            for k in range(3):
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                time.sleep(0.3)
+                app.s.keys("Control+d")
+                try:
+                    wait_for("N on the row", lambda: nn.search(_g62_row(app, 1)), 10, 0.2)
+                    break
+                except Failure:
+                    if k == 2:
+                        raise
+            asked2 = _w63_remove_row1(app, 1)
+            _w63_undo(app, 2)
+            r2 = _g62_row(app, 1)
+            _w63_fake(app, "detect_quiet_at", {"runs": [
+                {"kind": "quiet", "start": 10.0, "end": 12.0, "last": 12.0},
+                {"kind": "quiet", "start": 40.0, "end": 41.5, "last": 41.5}], "partial": False})
+            for k in range(3):
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                time.sleep(0.3)
+                app.s.click("#detect-quiet-selected")
+                try:
+                    wait_for("quiet on the row", lambda: qq.search(_g62_row(app, 1)), 10, 0.2)
+                    break
+                except Failure:
+                    if k == 2:
+                        print(f"        row 1 {_g62_row(app, 1)!r}", flush=True)
+                        raise
+            r3 = _g62_row(app, 1)
+            still = None
+            if app.editor():
+                app.to_editor()
+                still = _p5_waiting(app)
+            asked3 = _w63_remove_row1(app, 1)
+            t.check(f"{tag}: F1, out/back, N, out/back, quiet, out -- each removal asked, the window still waiting",
+                    dropped > 0 and mid and now and asked1 and asked2 and asked3 and still,
+                    f"scix {dropped}, walking {mid}, seen {seen} waiting {now}, asked {asked1} {asked2} {asked3}, "
+                    f"still waiting {still}; row after 2nd put back {r2!r}; after quiet {r3!r}")
+            if how == "land":
+                os.remove(flag)
+                app.to_editor()
+                wait_for("the window on the other row",
+                         lambda: "w63other" in (app.state() or {}).get("title", ""), 900, 1)
+                time.sleep(1.5)
+                app.ok()
+                app.gone(60)
+            else:
+                app.to_editor()
+                try:
+                    # Escape over the wait band lets go of the wait (the window
+                    # goes back to the row taken out, and so goes), or asks
+                    # about the visit: either way the window closes.
+                    app.escape(discard=True, expect_dialog=None)
+                except Exception:  # noqa: BLE001 -- the window went under the key
+                    pass
+                app.gone(60)
+                os.remove(flag)
+            _w63_undo(app, 2)
+            time.sleep(1)
+            row = _g62_row(app, 1)
+            t.check(f"{tag}: put back, the row keeps N and the quiet answer, owes nothing",
+                    bool(nn.search(row)) and not f1.search(row) and bool(qq.search(row)), f"row {row!r}")
+            _p4c_ready(app, 1, 900)
+            _p4c_ready(app, 2, 300)
+            wrote = app.export(timeout=600)
+            note = app.s.js("return document.getElementById('out-note').textContent")
+            got = _p5_output(app, 1)
+            cut = [m(k) for k in range(1800) if not 300 <= k <= 329]
+            whole = [m(k) for k in range(1800)]
+            want = (cut,) if how == "land" else (whole,)
+            t.check(f"{tag}: written {'without the pictures cut' if how == 'land' else 'whole (as the visit found it)'}",
+                    got in want,
+                    f"got {None if got is None else len(got)}; = cut {got == cut}, = whole {got == whole}; "
+                    f"written {[os.path.basename(x) for x in wrote]}; note {note!r}")
+            app.to_list()
+            app.s.click('button.tab[data-screen="input"]')
+            time.sleep(0.5)
+            app.open_row(1, "w63cm")
+            _walk_done(app)
+            time.sleep(2)
+            cmn = app.s.js("return document.getElementById('cm-note').textContent") or ""
+            st = app.state()
+            t.check(f"{tag}: the next visit shows N", bool(nn.search(cmn)) and not f1.search(cmn),
+                    f"cm-note {cmn!r}, marks {st.get('keys')!r}, plan {st.get('plan')!r}")
+            app.escape(discard=True, expect_dialog=None)
+            app.gone(30)
+    for x in (path, path + ".whole.ts", small, small + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(cm_quiet_remove_thrice_63)
+
+
+def old_scix_cat_63(cfg, t):
+    """(63rd pass, tauri; EXTRA: needs a real short-overlap cat whose later
+    recording's sound begins after its first entry picture -- the 62nd's
+    lo.ts, `my.ts:0:80503668 my.ts:79779868:139779868`, at
+    ~/rev63w/tauri/lo.ts or $SMARTCUT_T63_CAT -- and the 0.9.5 CLI at
+    ~/rev62base/smartcut/smartcut.) 0.9.6 moves such a join to the first
+    entry point the later recording has sound for (core `sound_ready`), and
+    no index VERSION was raised: a seek index 0.9.5 wrote for the recording
+    still holds the entry points 0.9.6 takes out. The window opens from the
+    index it finds in its cache (`scan_cached_reporting`) and writes the row
+    from it. Want: the row written from 0.9.5's index is the file written
+    from a fresh walk, byte for byte."""
+    cat = os.path.expanduser(os.environ.get("SMARTCUT_T63_CAT", "~/rev63w/tauri/lo.ts"))
+    old = os.path.expanduser("~/rev62base/smartcut/smartcut")
+    if not (os.path.exists(cat) and os.path.exists(old)):
+        t.check("63t NOT REACHED: no cat or no 0.9.5 CLI", True, f"{cat} {old}")
+        return
+    rows = [{"path": cat, "edit": {"cuts": [{"a": 0.0, "b": 150.0}, {"a": 190.0, "b": 99999.0}],
+                                   "keyframes": []}}]
+
+    def written(app):
+        files = app.export(timeout=900)
+        ts = [x for x in files if x.endswith(".ts")]
+        md5 = None
+        if len(ts) == 1:
+            with open(ts[0], "rb") as f:
+                md5 = hashlib.md5(f.read()).hexdigest()
+        for x in files:
+            os.remove(x)
+        return md5, [os.path.basename(x) for x in files]
+
+    def scix_of(app):
+        root = os.path.join(app.dir, "xdg")
+        for r, _d, fs in os.walk(root):
+            for f_ in fs:
+                if f_.endswith(".scix"):
+                    return os.path.relpath(os.path.join(r, f_), root)
+        return None
+
+    with App(cfg, "old_scix_cat_63a", rows) as app:
+        app.to_list()
+        wait_for("the row's walk", lambda: _walked(app, 1), 900, 1)
+        fresh, names = written(app)
+        rel = scix_of(app)
+    t.check("63t a fresh walk writes the row and keeps an index", fresh is not None and rel is not None,
+            f"wrote {names}, index {rel}")
+    if fresh is None or rel is None:
+        return
+    b = App(cfg, "old_scix_cat_63b", rows)
+    at = os.path.join(b.dir, "xdg", rel)
+    os.makedirs(os.path.dirname(at), exist_ok=True)
+    scratch = os.path.join(b.dir, "old95.ts")
+    run = subprocess.run(["timeout", "900", old, cat, "-o", scratch, "--keep", "0-1", "--seek-index", at],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if os.path.exists(scratch):
+        os.remove(scratch)
+    with open(at, "rb") as f:
+        made = hashlib.md5(f.read()).hexdigest()
+    t.check("63t 0.9.5 made the index in the window's cache", run.returncode == 0 and os.path.getsize(at) > 0,
+            f"rc {run.returncode}: {run.stderr[-300:]!r}")
+    with b as app:
+        app.to_list()
+        wait_for("the row's read", lambda: _walked(app, 1), 900, 1)
+        kept = os.path.exists(at)
+        with open(at, "rb") as f:
+            now = hashlib.md5(f.read()).hexdigest() if kept else None
+        again, names = written(app)
+    t.check("63t the window opened from 0.9.5's index (not walked again)", kept,
+            f"index {'kept' if kept else 'gone'}, {'unchanged' if now == made else 'rewritten'}")
+    t.check("63t the row written from 0.9.5's index = from a fresh walk", again == fresh,
+            f"fresh {fresh}, from 0.9.5's index {again} ({names})")
+
+
+EXTRA.append(old_scix_cat_63)
+
+
+def cm_fresh_in_wait_63(cfg, t):
+    """(63rd pass, appjs; EXTRA: a 23 MB ordinary .ts read slowly.) Can
+    `cmTaken.newer` drop a FRESH finding? The row (F1, the editor's own pass,
+    landed on its first visit -- a read cut short, `partial`, so the line stays
+    live) is left while it owes its walk, taken out (asked, yes), put back,
+    and the list's lane lands N on it (`newer`). Then, with the window still
+    on the row waiting for its walk, the editor's pass is run AGAIN there (F2,
+    the newest of the three). The walk lands, OK on the other row, and the
+    row is opened again: it should say F2 (the newest), not N."""
+    d = os.path.join(cfg.work, "a63")
+    os.makedirs(d, exist_ok=True)
+    path = _p3h_make(d, "a63cm.ts", [(0, None)], rate="3M", secs=60)
+    small = _p3h_make(d, "a63other.ts", [(0, None)], secs=8)
+    f1 = re.compile(r"リセット 5 箇所|\b5 caption reset")
+    nn = re.compile(r"リセット 7 箇所|\b7 caption reset")
+    f2 = re.compile(r"リセット 9 箇所|\b9 caption reset")
+    tag = "63a fresh"
+    app = App(cfg, "cm_fresh_in_wait_63", [{"path": path}, {"path": small}])
+    flag = _p6_slow(cfg, app, "a63cm.ts", 250_000)
+    os.remove(flag)
+    blk = lambda bs: [{"start": a, "end": b, "junctions": 2, "score": 1.0} for a, b in bs]  # noqa: E731
+    with app:
+        _p4c_ready(app, 1, 300)
+        _p4c_ready(app, 2, 300)
+        dropped = _w61_drop_scix(app)
+        open(flag, "w").close()
+        _p5_open_walking(app, 1, "a63cm.ts", path)
+        _w63_fake(app, "detect_cm", {"logo_found": False, "resets": 5, "inserts": False, "partial": True,
+                                     "blocks": blk([(20.0, 30.0)])})
+        app.cut(300, 329)
+        app.s.keys("Control+d")
+        wait_for("F1 in the editor", lambda: f1.search(app.s.js(
+            "return document.getElementById('cm-note').textContent") or ""), 20, 0.2)
+        time.sleep(0.6)
+        mid = _p5_walking(app)
+        wait_for("F1 on the row", lambda: f1.search(_g62_row(app, 1)), 10, 0.2)
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        seen, now = _p5_saw_wait(app, 3)
+        asked1 = _w63_remove_row1(app, 1)
+        _w63_undo(app, 2)
+        _g62_fake_cm(app, "detect_cm_at", 7, [(5.0, 9.0), (25.0, 31.0), (44.0, 50.0)])
+        for k in range(3):
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            time.sleep(0.3)
+            app.s.keys("Control+d")
+            try:
+                wait_for("N on the row", lambda: nn.search(_g62_row(app, 1)), 10, 0.2)
+                break
+            except Failure:
+                if k == 2:
+                    raise
+        # The window, still on the row and waiting for its walk: the pass again.
+        app.to_editor()
+        waiting = _p5_waiting(app)
+        live = not app.s.js("return document.getElementById('detect-cm').disabled")
+        _w63_fake(app, "detect_cm", {"logo_found": False, "resets": 9, "inserts": False, "partial": False,
+                                     "blocks": blk([(12.0, 18.0), (40.0, 46.0)])})
+        app.s.keys("Control+d")
+        try:
+            wait_for("F2 in the editor", lambda: f2.search(app.s.js(
+                "return document.getElementById('cm-note').textContent") or ""), 20, 0.2)
+            inwin = True
+        except Failure:
+            inwin = False
+        time.sleep(1.0)
+        row0 = _g62_row(app, 1)
+        t.check(f"{tag}: F1 landed, removed, put back, N landed; F2 run in the waiting window",
+                dropped > 0 and mid and now and asked1 and waiting and inwin,
+                f"scix dropped {dropped}, walking {mid}, waiting {now}/{waiting}, asked {asked1}, "
+                f"line live {live}, F2 in window {inwin}, row {row0!r}")
+        os.remove(flag)
+        app.to_editor()
+        wait_for("the window on the other row",
+                 lambda: "a63other" in (app.state() or {}).get("title", ""), 900, 1)
+        time.sleep(1.5)
+        row1 = _g62_row(app, 1)
+        app.to_editor()
+        app.ok()
+        app.gone(60)
+        time.sleep(1)
+        row = _g62_row(app, 1)
+        t.check(f"{tag}: the walk landed; the row says F2 (the newest), not N",
+                bool(f2.search(row)) and not nn.search(row), f"row while on the other row {row1!r}; after OK {row!r}")
+        app.open_row(1, "a63cm")
+        _walk_done(app)
+        time.sleep(2)
+        note = app.s.js("return document.getElementById('cm-note').textContent") or ""
+        t.check(f"{tag}: the next visit shows F2", bool(f2.search(note)), f"cm-note {note!r}")
+        app.escape(discard=True, expect_dialog=None)
+        app.gone(30)
+    for x in (path, path + ".whole.ts", small, small + ".whole.ts"):
+        if os.path.exists(x):
+            os.remove(x)
+
+
+EXTRA.append(cm_fresh_in_wait_63)
+
+
+def _s63_make(d, name, parts, lead=0.5, rate="1M", secs=60, w=640, h=360):
+    """(63rd pass, mainjs.) `_p3h_make`'s overlap cat of one numbered
+    broadcast, with the sound sent `lead` s further ahead of its pictures
+    than ffmpeg sends it (a CS SD channel sends its AAC up to 0.4 s ahead and
+    some I pictures barely ahead at all): a later recording that begins just
+    in front of a key picture has no sound until well after it, so the join
+    moves on to the first entry point it has sound for (core lib.rs
+    `sound_ready`, 0.9.6) and the entry points before that are taken out."""
+    out = os.path.join(d, name)
+    if os.path.exists(out):
+        return out
+    base = _p3h_make(d, name + ".src.ts", [(0, None)], w=w, h=h, rate=rate, secs=secs)
+    whole = base + ".whole.ts"
+    data = open(whole, "rb").read()
+    os.remove(base)
+    n = len(data) // 188
+    pkt = lambda i: data[i * 188:i * 188 + 188]  # noqa: E731
+    pid = lambda p: ((p[1] & 0x1F) << 8) | p[2]  # noqa: E731
+
+    def pcr(p):
+        if p[3] & 0x20 and p[4] >= 7 and p[5] & 0x10:
+            return (p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7)
+        return None
+    pcrs = [(i, v) for i in range(n) for v in [pcr(pkt(i))] if v is not None]
+    rate_p = (pcrs[-1][0] - pcrs[0][0]) / ((pcrs[-1][1] - pcrs[0][1]) / 90000)
+    shift = int(rate_p * lead)
+    audio = 0x101
+    order = sorted(((i - shift if pid(pkt(i)) == audio else i), i) for i in range(n))
+    led = b"".join(pkt(i) for _, i in order)
+    os.remove(whole)
+    with open(out + ".whole.ts", "wb") as o:
+        o.write(led)
+    pcr0 = pcrs[0][1]
+    times = []
+    for i in range(n):
+        v = pcr(led[i * 188:i * 188 + 188])
+        if v is not None:
+            times.append((i, (v - pcr0) / 90000))
+    at = lambda sec: 0 if sec <= 0 else next(k for k, t in times if t >= sec)  # noqa: E731
+    with open(out + ".part", "wb") as o:
+        for a, b in parts:
+            lo, hi = at(a), (n if b is None else at(b))
+            o.write(led[lo * 188:hi * 188])
+    os.replace(out + ".part", out)
+    return out
+
+
+def sound_late_cat_63(cfg, t):
+    """(63rd pass, mainjs.) The editor on an overlap cat whose later recording
+    has no sound until after its first key picture, so that 0.9.6 moves the
+    join on to the next one (`sound_ready`) and takes the entry points before
+    it out: one numbered minute as 0-35 s and 20- s, the sound sent 0.5 s
+    further ahead (0.9.5 joined at picture 600, 0.9.6 at 660). Small (the open
+    finds the join) and 30 MB (only the walk does, with cuts made during the
+    walk on the clock the file states, among them one over pictures 610-640
+    that 0.9.5 took from the later recording and 0.9.6 from the earlier). In
+    the editor: the timeline is the minute once, J / -> / <- / the strip show
+    picture n at frame n around both 600 and 660, and each output is the
+    minute once less what the editor cut, the sound as long as the pictures."""
+    d = os.path.join(cfg.work, "m63mainjs")
+    os.makedirs(d, exist_ok=True)
+    keys = [600, 660, 720]
+    small = _s63_make(d, "sl.ts", [(0, 35), (20, None)])
+    big = _s63_make(d, "slbig.ts", [(0, 35), (20, None)], w=1280, h=720, rate="4M")
+    total = 1800
+    app = App(cfg, "sound_late_cat_63", [{"path": small}, {"path": big}])
+    # The big one read as from a slow share until the cut during its walk is made.
+    flag = _p6_slow(cfg, app, "slbig.ts", int(os.environ.get("M63_BPS", "250000")))
+    with app:
+        done = {}
+        try:
+            done[1] = _p3h_visit(t, app, small, "sl.ts", 1, [keys], total, 360)
+        except WebDriverError as e:
+            # OK closed the window before the key was let go: the visit ended.
+            print(f"        sl.ts visit: {e}", flush=True)
+            done[1] = [(657, 663), (722, 751), (580, 598)]
+        except Failure as e:
+            t.check("63s sl.ts: visit ran to the end", False, str(e))
+            if app.editor() is not None:
+                app.to_editor()
+                app.escape(True, expect_dialog=False)
+                time.sleep(1)
+        # The big one: cuts during the walk.
+        h = 720
+        app.to_list()
+        app.open_row(2, "slbig.ts", wait=False)
+        wait_for("the editor window", app.editor, 60)
+        app.to_editor()
+        wait_for("the editor on slbig.ts", lambda: "slbig.ts" in app.state()["title"]
+                 and app.state()["frames"], 120, 0.1)
+        walking = "読み込んで" in (app.state()["plan"] or "")
+        shown = []
+        gone = [(610, 640), (700, 709), (300, 309)]
+        try:
+            app.goto(610)
+            # The stage during the walk, read until it stands still (the
+            # read is throttled, so the exact picture can take seconds).
+            for _ in range(6):
+                shown.append((_shown_number(app, h), app.s.js(
+                    "return document.getElementById('ovl-kind').innerText")))
+                time.sleep(2)
+            app.cut(610, 640)
+        except Failure as e:
+            t.check("63s slbig.ts: cut during the walk", False, str(e))
+        mid = "読み込んで" in (app.state()["plan"] or "")
+        if os.path.exists(flag):
+            os.remove(flag)
+        _walk_landed(app, 600)
+        time.sleep(2)
+        st = app.state()
+        t.check("63s slbig.ts: the timeline is the minute once less the cut, after the walk",
+                st["frames"] == total - 31,
+                f"{st['frames']} (want {total - 31}); opened {'walking' if walking else 'walked'},"
+                f" cut {'during' if mid else 'after'} the walk; shown at the cut {shown}")
+        app.goto(609)
+        x = _shown_number(app, h)
+        app.s.keys("Right")
+        _h58_settle(app, 1.0)
+        y = _shown_number(app, h)
+        t.check("63s slbig.ts: the cut made during the walk stays on its pictures", (x, y) == (609, 641),
+                f"{x} -> {y}")
+        # Two more after the walk, beside the moved join.
+        for a, b in gone[1:]:
+            fr = lambda n: n - sum(q - p + 1 for p, q in gone[:gone.index((a, b))] if q < n)  # noqa: E731
+            app.cut(fr(a), fr(b))
+        bad = []
+        for n in (598, 599, 600, 601, 642, 659, 660, 661, 699, 710):
+            f_ = n - sum(q - p + 1 for p, q in gone if q < n)
+            app.goto(f_)
+            _h58_settle(app, 1.0)
+            got = _shown_number(app, h)
+            if got != n:
+                bad.append((n, f_, got))
+        t.check("63s slbig.ts: J shows the picture the frame names around both joins", not bad, f"{bad}")
+        try:
+            app.ok()
+        except WebDriverError:
+            pass  # the window went before the key was let go
+        app.gone()
+        done[2] = gone
+        app.export(timeout=900)
+        outs = _ord_outputs(app)
+        for i, name in ((1, "sl.ts"), (2, "slbig.ts")):
+            if i not in done:
+                continue
+            files = [f for f in outs.get(i, []) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            want = [n for n in range(total) if not any(a <= n <= b for a, b in done[i])]
+            diff = [(k, x, y) for k, (x, y) in enumerate(zip(got or [], want)) if x != y][:4]
+            dur = None
+            if len(files) == 1:
+                raw = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                                      "-of", "csv=p=0", files[0]], capture_output=True, text=True).stdout
+                dur = [x for x in raw.split() if x]
+            t.check(f"63s {name}: output = the minute once less what the editor cut",
+                    got == want, f"got {None if got is None else len(got)} want {len(want)}; first diff {diff};"
+                                 f" streams {dur}")
+            secs = dict(x.split(",")[:2] for x in (dur or []) if "," in x)
+            ok = set(secs) == {"video", "audio"} and abs(float(secs["video"]) - float(secs["audio"])) < 0.1
+            t.check(f"63s {name}: the sound runs as long as the pictures", ok, f"{dur}")
+            for f in files:
+                os.remove(f)
+
+
+EXTRA.append(sound_late_cat_63)
+
+
+def _r63_psnr(a, b):
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-i", a, "-i", b, "-lavfi",
+                          "[1:v][0:v]scale2ref[y][x];[x]format=yuv420p[x2];[y]format=yuv420p[y2];[x2][y2]psnr",
+                          "-f", "null", "-"], capture_output=True, text=True).stderr
+    m = re.search(r"average:(\S+)", raw)
+    if not m:
+        return None
+    return 99.0 if m.group(1) == "inf" else float(m.group(1))
+
+
+def sound_late_real_63(cfg, t):
+    """(63rd pass, mainjs; EXTRA: needs the real CS SD overlap cat of the 62nd,
+    M63_LO=<lo.ts>, the shape where 0.9.6 moves the join 0.6 s on.) The
+    editor on it: around the join the still saved at frame n is the output's
+    picture n (PSNR against n-2..n+2; the still is at the display aspect)."""
+    lo = os.environ.get("M63_LO")
+    if not lo or not os.path.exists(lo):
+        t.check("63r: material", False, "set M63_LO")
+        return
+    d = os.path.join(cfg.work, "m63mainjs")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "lo63.ts")
+    if not os.path.exists(path):
+        shutil.copyfile(lo, path)
+    with App(cfg, "sound_late_real_63", [{"path": path}]) as app:
+        _m59_open(app, 1, "lo63.ts")
+        st = app.state()
+        frames = st["frames"]
+        # The join, 0.9.6: the earlier recording kept to 172.806 s on the
+        # file's clock; its head at 0.868 s: output picture 5153.
+        at = int(os.environ.get("M63_JOIN", "5153"))
+        stills = {}
+        for n in range(at - 6, at + 7, 2):
+            app.goto(n)
+            to = os.path.join(d, f"still{n}.png")
+            if os.path.exists(to):
+                os.remove(to)
+            app.s.js("document.getElementById('still-save').click();")
+            try:
+                w = wait_for("the save dialog", lambda: (app.dialogs() or [None])[0], 15, 0.2)
+                time.sleep(0.8)
+                sh(f"xdotool windowactivate --sync {w}", app.env)
+                time.sleep(0.3)
+                sh("xdotool key --clearmodifiers ctrl+a", app.env)
+                sh(f"xdotool type --delay 5 '{to}'", app.env)
+                time.sleep(0.3)
+                sh("xdotool key --clearmodifiers Return", app.env)
+                wait_for("the still", lambda: os.path.exists(to) and os.path.getsize(to) > 0
+                         and "保存" in (app.state()["status"] or ""), 30, 0.2)
+                stills[n] = to
+            except Failure:
+                for w_ in app.dialogs():
+                    sh(f"xdotool windowactivate --sync {w_} key Escape", app.env)
+        app.escape(discard=True, expect_dialog=None)
+        app.gone(30)
+        files = [f for f in app.export(timeout=900) if not f.endswith(".log")]
+        out = files[0] if len(files) == 1 else None
+        n_out = None
+        if out:
+            raw = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+                                  "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", out],
+                                 capture_output=True, text=True).stdout.strip()
+            n_out = int(raw) if raw.isdigit() else raw
+        # Not held to the output's: on this channel the pictures do not keep
+        # to head + n / fps (the editor counts 8808 on the grid, the stream
+        # holds 8780; 0.9.5 the same). Said, not judged.
+        print(f"        lo: editor {frames} frames, output {n_out}", flush=True)
+        # The output's pictures around the join, once: decoded picture k is
+        # output frame k less however many pictures the stream is short of
+        # the grid before it (`offs`), which must be one number either side
+        # of the join -- a picture lost or repeated there moves it.
+        lo_k, hi_k = at - 40, at + 12
+        cand = {}
+        if out:
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", out, "-map", "0:v:0",
+                            "-fps_mode", "passthrough", "-vf", f"select=between(n\\,{lo_k}\\,{hi_k})",
+                            "-start_number", str(lo_k), os.path.join(d, "out%d.png")], check=False)
+            cand = {k: os.path.join(d, f"out{k}.png") for k in range(lo_k, hi_k + 1)
+                    if os.path.exists(os.path.join(d, f"out{k}.png"))}
+        found = {}
+        for n, s_ in sorted(stills.items()):
+            scores = {k: _r63_psnr(s_, f) for k, f in cand.items()}
+            scores = {k: v for k, v in scores.items() if v is not None}
+            if scores:
+                k = max(scores, key=scores.get)
+                found[n] = (k, round(scores[k], 1))
+        offs = {n - k for n, (k, _) in found.items()}
+        t.check("63r lo: the still at frame n is the output's picture at frame n, around the join",
+                len(found) >= 5 and len(offs) == 1 and all(v >= 30 for _, v in found.values()),
+                f"{len(stills)} stills, {len(cand)} output pictures; frame -> (picture, dB) {found}")
+        # M63_KEEP=<folder>: the stills and the output's pictures are moved
+        # there rather than deleted, to look at a low score by hand.
+        keep = os.environ.get("M63_KEEP")
+        if keep:
+            os.makedirs(keep, exist_ok=True)
+        for x in files + list(stills.values()) + [os.path.join(d, f) for f in os.listdir(d) if f.startswith("out")]:
+            if keep and os.path.exists(x) and x.endswith(".png"):
+                shutil.move(x, os.path.join(keep, os.path.basename(x)))
+            elif os.path.exists(x):
+                os.remove(x)
+
+
+EXTRA.append(sound_late_real_63)
+
+
 if __name__ == "__main__":
     sys.exit(main())
 

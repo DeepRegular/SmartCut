@@ -2328,6 +2328,28 @@ struct Bridge {
     /// has come near its start: what at its head only continues a unit of
     /// the recording before. See [`crate::restamp::Leads`].
     leads: Vec<Option<crate::restamp::Leads>>,
+    /// What the leads found here are kept under for every other open of the
+    /// same file in this process ([`LEADS_KEPT`]); `None` where what is
+    /// underneath is not a file of its own.
+    kept_as: Option<LeadsKey>,
+}
+
+/// A file, by its name, size and time, and the table it is read through.
+type LeadsKey = (String, u64, Option<std::time::SystemTime>, String);
+
+/// The leads of each join every [`Bridge`] of this process has read, with
+/// the piece they belong to: a cut opens the same joined file half a dozen
+/// times, and each open read the same 7 MB again near every join.
+static LEADS_KEPT: std::sync::Mutex<Vec<(LeadsKey, usize, crate::restamp::Leads)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many joins' leads [`LEADS_KEPT`] holds: a few files' worth.
+const LEADS_KEPT_MAX: usize = 256;
+
+/// [`Bridge::kept_as`] for `under` read through `table`.
+fn leads_key(under: &str, table: &Restamp) -> Option<LeadsKey> {
+    let meta = std::fs::metadata(under).ok().filter(|m| m.is_file())?;
+    Some((under.to_string(), meta.len(), meta.modified().ok(), table.encode()))
 }
 
 /// libavformat's two flags for a seek that is not a seek: one asks how long
@@ -2424,6 +2446,12 @@ impl Bridge {
                 self.leads.resize(i + 1, None);
             }
             if self.leads[i].is_none() {
+                if let Some(key) = &self.kept_as {
+                    let kept = LEADS_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+                    self.leads[i] = kept.iter().find(|k| k.0 == *key && k.1 == i).map(|k| k.2.clone());
+                }
+            }
+            if self.leads[i].is_none() {
                 // A read that failed is asked again next time rather than
                 // taken for a join with nothing to leave out.
                 let mut ahead = LEAD_SETTLED;
@@ -2440,6 +2468,15 @@ impl Bridge {
                     ahead = (ahead * 4).min(LEAD_SCAN);
                 };
                 let Some(found) = found else { continue };
+                if let Some(key) = &self.kept_as {
+                    let mut kept = LEADS_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+                    if !kept.iter().any(|k| k.0 == *key && k.1 == i) {
+                        if kept.len() >= LEADS_KEPT_MAX {
+                            kept.remove(0);
+                        }
+                        kept.push((key.clone(), i, found.clone()));
+                    }
+                }
                 self.leads[i] = Some(found);
             }
             if let Some(leads) = &self.leads[i] {
@@ -2527,11 +2564,13 @@ fn restamped(
         }
 
         let buffer = ff::ffi::av_malloc(BRIDGE_BUFFER) as *mut u8;
+        let kept_as = if table.found() { leads_key(under, &table) } else { None };
         let bridge = Box::into_raw(Box::new(Bridge {
             under: below,
             table,
             scratch: Vec::new(),
             leads: Vec::new(),
+            kept_as,
         }));
         let pb = ff::ffi::avio_alloc_context(
             buffer,
@@ -3595,6 +3634,7 @@ mod tests {
                 table: Restamp::default(),
                 scratch: Vec::new(),
                 leads: Vec::new(),
+                kept_as: None,
             }
         };
         let mut out = vec![0u8; 768];

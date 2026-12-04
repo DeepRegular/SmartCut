@@ -28,11 +28,16 @@ where there is one. The release notes link here rather than listing these.
   list again, and detect.
 - A 0.9.2 project that cut the second copy of an overlap by hand now loses that
   stretch altogether, because the first copy is now dropped as well.
+- On a file of overlapping recordings, a 0.9.5 project or queued job whose cut
+  ends just after the join loses the pictures between the cut's end and the
+  join, because 0.9.6 can place the join up to about 0.6 s later. The same goes
+  for `--cut` and `--keep` on the command line.
 - Joining recordings that were cut off partway through a packet loses one of
   the parts, with a note.
 - One picture just before a join can come out broken, where the earlier
   recording ends partway through a picture, and up to about 0.6 s of sound
-  before the join is silent. Where an overlap is dropped, the one or two B
+  before the join is silent or carries the later recording's opening sound.
+  Where an overlap is dropped, the one or two B
   pictures that lead the later recording's first picture are lost instead.
 - A `.ts` that carries its clock (PCR) only with the pictures, joined where the
   earlier recording's pictures stop before its sound does, loses the end of that

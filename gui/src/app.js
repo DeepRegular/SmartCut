@@ -811,7 +811,19 @@ if (listen) {
     // `runCm`): the finding this report carries is the visit's, older than
     // the row's, and the window was never told of the newer one, which the
     // row keeps (still owed to the editor). Taken, the lane's answer was lost.
-    const newer = clip !== editing && !!(clip.cmTaken && clip.cmTaken.newer);
+    // Except a finding run in the window AFTER that (`fresh`): not the
+    // visit's finding the removal took (`cmTaken.phase`), nor the row's own
+    // (the lane's, which the window may have been told of), nor what the
+    // window's last report already said. Passed by, the newest answer was
+    // lost and the next visit put the lane's back over it.
+    const taken = clip.cmTaken;
+    const fresh =
+      !!taken &&
+      !!state.cmNote &&
+      state.cmNote !== taken.phase &&
+      state.cmNote !== clip.cmPhase &&
+      !(clip.edit && state.cmNote === clip.edit.cmNote);
+    const newer = clip !== editing && !!(taken && taken.newer) && !fresh;
     const landed =
       !unaware &&
       !newer &&
@@ -893,6 +905,20 @@ if (listen) {
       // the timeline holds now, not the answer the row had before.
       if (typeof known.cm === "boolean") clip.cmInserts = known.cm;
       else if (!had || landed) clip.cmInserts = null;
+      // That fresh finding is now the answer the visit's reports carry: what a
+      // removal puts back for them (`editor-state` of a row taken out), and
+      // no longer passed by as older than the lane's (`newer`) -- its band in
+      // the next report read as a lane's answer of nothing still owed.
+      if (fresh && landed && clip.cmTaken) {
+        clip.cmTaken = {
+          state: clip.cmState,
+          phase: clip.cmPhase,
+          inserts: clip.cmInserts,
+          pending: clip.cmPending,
+          nothing: clip.cmNothingOwed,
+          source: clip.cmSource,
+        };
+      }
     }
     // A flat detection run in there, to the settings in force, is the row's
     // answer as much as one the lane made: the row says so, and does not

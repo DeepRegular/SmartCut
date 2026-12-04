@@ -3105,9 +3105,11 @@ const ENGINE = [
     (m) => ({ path: m[1], pos: m[2], at: m[3], latest: m[4] }),
   ],
   // The refusal of a file joined end to end whose two sides cannot be told
-  // apart, refused when it is opened (`Cat::Tangled` in restamp.rs).
+  // apart, refused when it is opened (`Cat::Tangled` in restamp.rs): a clock
+  // that goes back, or one that leaps forward onto a recording carried on
+  // other streams.
   [
-    /^([\s\S]*): (the clock of the pictures goes back[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined\.$/,
+    /^([\s\S]*): (the clock of the pictures (?:goes back|leaps forward)[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined\.$/,
     "engine.catTangled",
     (m) => ({ path: m[1], why: m[2] }),
   ],

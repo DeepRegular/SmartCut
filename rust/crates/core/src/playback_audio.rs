@@ -1614,7 +1614,14 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
                 if t + dur <= time {
                     continue;
                 }
-                let data = resample(&mut resampler, &mut resampled, &frame, audio.sample_rate, layout)?;
+                // A damaged frame read as some other number of channels is
+                // passed over, as `feed_from` passes it over: answered with the
+                // error, the meter said nothing at all for that moment.
+                let data = match resample(&mut resampler, &mut resampled, &frame, audio.sample_rate, layout) {
+                    Ok(data) => data,
+                    Err(_) if frame.channels() != audio.channels => continue,
+                    Err(e) => return Err(e),
+                };
                 // Only the samples inside the window, not every sample of every
                 // frame that overlaps it. A frame of AAC is 21 milliseconds and a
                 // picture is 33, so two or three frames reach into one picture's

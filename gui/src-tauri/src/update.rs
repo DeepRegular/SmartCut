@@ -271,6 +271,13 @@ fn fits(asset: &str, name: &str) -> bool {
     name.len() > tail.len() && name.ends_with(tail)
 }
 
+/// Whether `name`, in a staging folder, is a release file `fetch` put there
+/// to be unpacked or renamed into place (the installer's is kept on purpose,
+/// and read by `tidy` on its own).
+fn left_fetched(name: &str) -> bool {
+    plain_name(name) && ["windows-portable", "linux-tar", "appimage"].iter().any(|a| fits(a, name))
+}
+
 /// The manifest: `{"version": "0.9.1", "files": {"appimage": {"name": ...,
 /// "size": ...}, ...}}`. Anything else in it is ignored, so a later release
 /// can say more.
@@ -600,6 +607,8 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
     }
     let path = prepare(k, &dir, &file).inspect_err(|_| {
         let _ = std::fs::remove_file(&file);
+        // As a failed fetch leaves it (see `failed`).
+        let _ = std::fs::remove_dir(&dir);
     })?;
     // Which version the unpacked folder is, for a start after a way out that
     // could not put it in place (see `tidy`).
@@ -1203,6 +1212,14 @@ pub fn tidy(app: &tauri::AppHandle) {
             if stale(&path, 600) {
                 let _ = std::fs::remove_file(&path);
             }
+        } else if left_fetched(&name) {
+            // A whole file fetched and checked, whose unpacking never finished:
+            // the program was closed (or killed) while it was being made
+            // ready, and nothing else ever removes it. Not one another
+            // SmartCut is unpacking now.
+            if stale(&path, 3600) && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
         } else if matches!(kind(), Kind::WindowsSetup) && name.ends_with("-setup.exe") {
             // A version this one already is or has passed is of no more use.
             let version = name.split('_').nth(1).and_then(parse_version);
@@ -1291,6 +1308,14 @@ mod tests {
         assert!(fits("linux-tar", "SmartCut-0.9.1-linux-x86_64.tar.gz"));
         assert!(fits("windows-setup", "SmartCut_0.9.1_x64-setup.exe"));
         assert!(fits("windows-portable", "smartcut-portable-x64-0.9.1.zip"));
+        // What tidy takes for a fetched file left unprepared: the three that
+        // are unpacked or renamed, never the installer, a part or the rest.
+        assert!(left_fetched("SmartCut-0.9.7-linux-x86_64.tar.gz"));
+        assert!(left_fetched("SmartCut_0.9.7_amd64.AppImage"));
+        assert!(left_fetched("smartcut-portable-x64-0.9.7.zip"));
+        for other in ["SmartCut_0.9.7_x64-setup.exe", "SmartCut-0.9.7-linux-x86_64.tar.gz.12.part", "new", "new.version", ".tar.gz"] {
+            assert!(!left_fetched(other), "{other}");
+        }
     }
 
     #[test]

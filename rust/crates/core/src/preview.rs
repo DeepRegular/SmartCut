@@ -2500,6 +2500,7 @@ fn walk(
     // passed; `since`, where the stretch being read begins.
     let mut next_seam = 0usize;
     let mut since: Option<f64> = None;
+    let begins = stretch_begins(src);
     // Whether the decoder holds anything a drain would hand back.
     let mut fed = false;
     let quarter = src.video.frame_duration() / 4.0;
@@ -2553,8 +2554,8 @@ fn walk(
             let was = since;
             let ended = stops(next_seam);
             let mut crossed = false;
-            while let Some(j) = src.joins.get(next_seam).filter(|j| at >= j.at) {
-                since = Some(j.time);
+            while src.joins.get(next_seam).is_some_and(|j| at >= j.at) {
+                since = begins.get(next_seam).copied();
                 next_seam += 1;
                 crossed = true;
             }
@@ -2753,6 +2754,50 @@ fn off_stretch(t: f64, since: Option<f64>, stop: Option<f64>, quarter: f64, tol:
     since.is_some_and(|s| t < s - quarter) || stop.is_some_and(|e| t >= e - tol)
 }
 
+/// Where the pictures of the stretch after each of `src`'s seams begin, for
+/// [`walk`] and [`Stretches`]: the seam's instant -- unless the recording
+/// after a dropped overlap of a joined file begins later than that, at the
+/// first entry point it is cut from.
+///
+/// **The recording after an overlapped join can begin past its first
+/// picture.** Where its sound begins after that picture, the open moves the
+/// join on to the first entry point it has sound for and takes the entry
+/// points in front of that out (`sound_ready` in the crate root): the cut
+/// writes the recording before up to there, the hole no cut writes
+/// ([`Source::unwritten`]) ends there, and the editor's timeline leaves out
+/// what lies in front of it. Read from the seam's instant, the pictures of
+/// the recording after in front of that point -- the same stretch of the
+/// broadcast the cut keeps from the recording before -- were still handed
+/// on: a still in the hole was one of them, the thumbnail track held its
+/// first entry picture there, and the scene differences were measured from
+/// it, in the clock no cut writes (a CS channel's SD cat, about 0.6 s of
+/// such pictures).
+/// The same instant as the seam's on every other join: a recorder's seam is
+/// not looked at, and on a dropped overlap the open did not move, the first
+/// entry point is the seam's.
+fn stretch_begins(src: &Source) -> Vec<f64> {
+    let found = src.joins.iter().any(|j| j.ends < j.time) && src.input.found_joined().is_some();
+    begins_of(&src.joins, &src.points, found, src.video.frame_duration())
+}
+
+/// [`stretch_begins`] of `joins`, `found` where they were found by reading
+/// the stream, `points` the recording's entry points and `fd` its frame.
+fn begins_of(joins: &[crate::restamp::Seam], points: &[AccessPoint], found: bool, fd: f64) -> Vec<f64> {
+    joins
+        .iter()
+        .map(|j| {
+            if !(found && j.ends < j.time) {
+                return j.time;
+            }
+            // As [`Source::unwritten`] finds the end of the hole.
+            points
+                .iter()
+                .find(|p| p.time >= j.time - fd / 2.0)
+                .map_or(j.time, |p| p.time.max(j.time))
+        })
+        .collect()
+}
+
 /// Which stretch of a recorder's joined clip a read of its pictures is in,
 /// told by the bytes as [`walk`] tells it, for the readers that pick the
 /// entry pictures out of the packets without decoding the rest: the film
@@ -2770,6 +2815,8 @@ fn off_stretch(t: f64, since: Option<f64>, stop: Option<f64>, quarter: f64, tol:
 #[derive(Clone)]
 pub(crate) struct Stretches<'a> {
     joins: &'a [crate::restamp::Seam],
+    /// Where the stretch after each seam begins: see [`stretch_begins`].
+    begins: Vec<f64>,
     next: usize,
     since: Option<f64>,
     quarter: f64,
@@ -2779,12 +2826,16 @@ pub(crate) struct Stretches<'a> {
 impl<'a> Stretches<'a> {
     pub(crate) fn new(src: &'a Source) -> Self {
         let fd = src.video.frame_duration();
-        Self::of(&src.joins, fd)
+        Self {
+            begins: stretch_begins(src),
+            ..Self::of(&src.joins, fd)
+        }
     }
 
     fn of(joins: &'a [crate::restamp::Seam], fd: f64) -> Self {
         Self {
             joins,
+            begins: joins.iter().map(|j| j.time).collect(),
             next: 0,
             since: None,
             quarter: fd / 4.0,
@@ -2801,8 +2852,8 @@ impl<'a> Stretches<'a> {
             return false;
         }
         let was = self.next;
-        while let Some(j) = self.joins.get(self.next).filter(|j| pos as u64 >= j.at) {
-            self.since = Some(j.time);
+        while self.joins.get(self.next).is_some_and(|j| pos as u64 >= j.at) {
+            self.since = self.begins.get(self.next).copied();
             self.next += 1;
         }
         self.next != was
@@ -4112,6 +4163,48 @@ mod tests {
         let mut s = Stretches::of(&twins, fd);
         s.reach(100);
         assert!(s.outside(11.0) && !s.outside(12.0) && !s.outside(50.0));
+    }
+
+    /// The recording after a dropped overlap begins where it is cut from:
+    /// at its first entry point, which the open moved past the seam's
+    /// instant where its sound begins late. Every other seam begins at its
+    /// instant.
+    #[test]
+    fn a_moved_join_begins_at_its_entry_point() {
+        use crate::restamp::Seam;
+        let fd = 1.0 / 29.97;
+        let point = |time: f64, pos: i64| AccessPoint {
+            time,
+            lead_start: time,
+            lead_indices: Vec::new(),
+            droppable: false,
+            pos,
+            measured: true,
+        };
+        // The earlier recording's last entry points (one in the hole), then
+        // the later one's from 174.641: those at 174.041 were taken out.
+        let points = [point(172.205, 10), point(172.806, 20), point(173.774, 30), point(174.641, 50), point(175.609, 60)];
+        let joins = [
+            // A dropped overlap whose join the open moved on.
+            Seam { at: 40, time: 173.974, ends: 172.806 },
+            // A plain join further on.
+            Seam { at: 70, time: 200.0, ends: 200.0 },
+        ];
+        assert_eq!(begins_of(&joins, &points, true, fd), vec![174.641, 200.0]);
+        // A recorder's seam (not found in the stream) keeps its instant.
+        assert_eq!(begins_of(&joins, &points, false, fd), vec![173.974, 200.0]);
+        // A first entry point a hair before the instant does not move it
+        // earlier, and none at all leaves it where it is.
+        let near = [point(173.974 - fd / 4.0, 50)];
+        assert_eq!(begins_of(&joins[..1], &near, true, fd), vec![173.974]);
+        assert_eq!(begins_of(&joins[..1], &[], true, fd), vec![173.974]);
+        // Read through: the later recording's pictures in front of its entry
+        // point are outside, its entry picture and on are in.
+        let mut s = Stretches { begins: begins_of(&joins, &points, true, fd), ..Stretches::of(&joins, fd) };
+        s.reach(15);
+        assert!(!s.outside(172.772) && s.outside(172.806));
+        s.reach(45);
+        assert!(s.outside(174.041) && s.outside(174.608) && !s.outside(174.641) && !s.outside(180.0));
     }
 
     /// BT.709 red, white and grey come out as BT.601 has them: what a JPEG
