@@ -531,6 +531,12 @@ struct ClipInfo {
     /// in which case this cost a read and not a pass over the recording.
     cached: bool,
     seconds: f64,
+    /// The file's size and time as they were before this read began (see
+    /// [`clip_stamps`]): a run asks again and reads a row afresh where they
+    /// moved -- a recording still being written when it was added has grown
+    /// since, and its length here is the old one. `None` where the file
+    /// could not be weighed.
+    stamp: Option<String>,
     /// Bits a second the pictures take, and bits a second the sound takes.
     ///
     /// What the disc gauge on the output settings screen is drawn from. They
@@ -3678,6 +3684,9 @@ fn index_clip_now(
         return merged_clip_now(path, keeps, plays, app, began, &on, &stopped);
     }
 
+    // What the file weighs before it is read: grown during the read, the
+    // row's stamp is the older one and the next run reads it again.
+    let stamp = stamp_of(weigh(path));
     // A walk given up because the row was taken out of the list reads as the
     // stop it was, not as the recording failing to read.
     let (src, held, weighed) = scan_cached_reporting(app, path, Some(&on), Some(&stopped))
@@ -3703,6 +3712,7 @@ fn index_clip_now(
 
     say(tr!("完了", "Done"), 1.0);
     let mut info = clip_info_of(path, &src, cached, began.elapsed().as_secs_f64());
+    info.stamp = stamp;
     info.unplayed = smartcut_core::disc::unplayed_in(&src, plays);
     Ok(info)
 }
@@ -3752,7 +3762,23 @@ fn clip_info_of(path: &str, src: &Source, cached: bool, seconds: f64) -> ClipInf
         pictures: None,
         cached,
         seconds,
+        stamp: None,
     }
+}
+
+/// A [`Weight`] as the list keeps it: a string, because nanoseconds since
+/// 1970 do not fit a JavaScript number.
+fn stamp_of(w: Option<Weight>) -> Option<String> {
+    w.map(|(len, at)| format!("{len}:{at}"))
+}
+
+/// What each file weighs now, as [`ClipInfo::stamp`] says it: a stat each,
+/// nothing read. Asked by a run of every row it is about to write.
+#[tauri::command]
+async fn clip_stamps(paths: Vec<String>) -> Vec<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || paths.iter().map(|p| stamp_of(weigh(p))).collect())
+        .await
+        .unwrap_or_default()
 }
 
 /// Whether to read this recording once rather than twice, which nothing but
@@ -3810,6 +3836,7 @@ fn merged_clip_now(
     }
     remember(app, &src, Some(&track), weighed);
     let mut info = clip_info_of(path, &src, false, began.elapsed().as_secs_f64());
+    info.stamp = stamp_of(weighed);
     info.unplayed = smartcut_core::disc::unplayed_in(&src, plays);
     // Empty is what the list sends for a clip nothing has been cut out of,
     // because before this pass it had no exact length or first picture to
@@ -5185,6 +5212,13 @@ fn detection_path(
     // The key is still the recording's own name, so two on one disc do not
     // share a detection.
     let input = smartcut_core::input::Input::parse(src_path).map_err(|e| e.to_string())?;
+    // Nothing kept for a recording every open refuses (recordings joined end
+    // to end that cannot be told apart): what an older version kept for it
+    // read the file as one recording, and was served beside the refused row.
+    // Answered by what the parse above found (`cat_of` keeps it), no read.
+    if let Some(why) = input.tangled() {
+        return Err(why);
+    }
     let meta = std::fs::metadata(&input.file).map_err(|e| e.to_string())?;
     let mtime = meta
         .modified()
@@ -10838,6 +10872,7 @@ pub fn run() {
             save_frame,
             clip_glance,
             clip_gone,
+            clip_stamps,
             names_an_input,
             open_editor,
             open_cross,

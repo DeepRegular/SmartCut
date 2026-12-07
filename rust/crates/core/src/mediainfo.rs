@@ -41,7 +41,11 @@ pub struct MediaInfo {
 
 /// Read what the container states about `path`, and nothing further: no
 /// packet is read past the probe, so a recording on a share costs one open --
-/// and, for a transport stream, a read of its head for the service's name.
+/// and, for a transport stream, a read of its head for the service's name, and
+/// (once a process, in [`input::Input::parse`]) the look for recordings joined
+/// end to end: 64 small reads across a file of more than 16 MiB. A file found
+/// to be ones that cannot be told apart is not refused here: this is what the
+/// container states, and the row's open says why it cannot be cut.
 pub fn media_info(path: &str) -> Result<MediaInfo> {
     crate::init()?;
     let input = input::Input::parse(path)?;

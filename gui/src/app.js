@@ -175,7 +175,7 @@ function asAsked(saved) {
 function makeClip(found) {
   const { path, name, renamed, stem, home, chapters, dropPids, made, description,
           channel, channelNumber, programme, after, edited, audioChannels, ran,
-          plays, playsOwed } =
+          plays, playsOwed, cutEnd } =
     typeof found === "string" ? { path: found } : found;
   const played = playsFrom(plays);
   // A saved row can be a hand's work, and these go to the engine as strings
@@ -189,6 +189,10 @@ function makeClip(found) {
     // stopped being the same thing when clips became duplicable.
     id: nextId++,
     path,
+    /// Out of a project or a queued job: the length the row's last cut ran
+    /// to the end of when it was saved (`cutEnd`), which the row's first walk
+    /// measures against and then forgets; see `lastCutOn`.
+    cutFrom: Number.isFinite(cutEnd) && cutEnd > 0 ? cutEnd : undefined,
     name: text(name) || nameOf(path),
     /// What somebody renamed this row to, or null for the name it arrived
     /// with.
@@ -474,7 +478,12 @@ let editedBefore = false;
 /// would neither offer it again nor detect again. See `editor-state` and
 /// `editor-cancel`.
 let owedBack = null;
-/// What `before`, `editedBefore` and `owedBack` were for each row the window
+/// The end the row's last cut was to run on from (`cutFrom`, out of a
+/// project or a queued job the list had not read yet) when the visit began,
+/// which opening the row takes off it (`openEditor`): the visit's to hand
+/// back where it ends with that cut still there (`cutFromBack`).
+let cutBefore;
+/// What `before`, `editedBefore`, `owedBack` and `cutBefore` were for each row the window
 /// has left since it was opened, for an open that fails and leaves the row
 /// before it on screen: the window goes back to that row (`editor-back`),
 /// and so does what キャンセル puts back. Emptied when the window goes.
@@ -555,14 +564,28 @@ async function edit(clip) {
     before = clip.edit ? JSON.parse(JSON.stringify(clip.edit)) : null;
     editedBefore = clip.edited;
     owedBack = null;
+    // A window built again for the row it was on keeps the visit's.
+    if (!again) cutBefore = heldFrom;
   };
   const left = again ? null : editing;
   // With whether the playlist's cuts were still owed to it, which leaving it
   // settles below (`takePlays` on an edit the visit made): a visit put back
   // to no edit at all -- キャンセル over a next open that failed or had not
   // come up -- owes them again, or the row was written whole.
-  if (left) leftVisits.set(left.id, { before, editedBefore, owedBack, playsOwed: !!left.playsOwed });
+  if (left) leftVisits.set(left.id, { before, editedBefore, owedBack, playsOwed: !!left.playsOwed, cutFrom: cutBefore });
   editing = clip;
+  // The end the row's last cut runs to as the list reads it (`cutEndOf`):
+  // a project's `cutEnd` not walked yet, or the walk's, for the editor to run
+  // that cut on to its own end where the recording has grown since -- so the
+  // window shows what the run writes (`ranTo` in `tellEditor`).
+  if (!again) clip.ranTo = cutEndOf(clip);
+  // A row out of a project the editor opens before its walk: the window
+  // runs its last cut on itself (`ranTo`), and what is on screen is the edit.
+  // Kept for the visit (`cutBefore`): left with that cut where it was --
+  // キャンセル, or OK before the window's walk has landed -- the row still
+  // runs it on (`cutFromBack`).
+  const heldFrom = clip.cutFrom;
+  clip.cutFrom = undefined;
   // The window is told of the lane's newer answer now (`tellEditor`), and
   // what this visit finds is newer still: no longer passed by (`editor-state`).
   if (clip.cmTaken && clip.cmTaken.newer) delete clip.cmTaken;
@@ -576,6 +599,11 @@ async function edit(clip) {
   // leaves out. A report still on its way is the newer word and takes
   // them again on top of it (`editor-state`).
   if (left && clips.includes(left)) takePlays(left);
+  // And its last cut, where the visit left it at the end the row was saved
+  // with; see `cutFromBack`.
+  if (left && clips.includes(left)) cutFromBack(left, leftVisits.get(left.id).cutFrom);
+  // And whether its recording is still the one the row read; see `recheckLength`.
+  if (left && clips.includes(left)) recheckLength(left);
   // A lane in flight on this very clip is left alone. It used to be stopped
   // here -- the editor is about to make the same pass, and reading one file
   // twice at once is the thing most worth avoiding -- but that traded a real
@@ -687,6 +715,8 @@ function tellEditor(pressed = false) {
     // then on -- see `makeClip`.
     dropPids: editing.dropPids,
     saved: editing.edit,
+    // Where the row's last cut ran to the end the list read: see `openEditor`.
+    ranTo: Number.isFinite(editing.ranTo) ? editing.ranTo : undefined,
     // What the row has been detected with, so that window greys what would
     // only be asked again. Null where the row has no answer; see
     // `alreadyDetected` in both windows.
@@ -737,7 +767,10 @@ if (listen) {
 
   // The editor as it works, not only when it is done.
   listen("editor-state", (ev) => {
-    const { shown, walkOwed, ...state } = ev.payload;
+    const { shown, walkOwed, seen, ...state } = ev.payload;
+    // The length of the editor's timeline, kept beside the edit as
+    // `walkOwed` is; see `lastCutOn`.
+    const seenEnd = Number.isFinite(seen) && seen > 0 ? seen : undefined;
     const clip = byId(state.id);
     if (!clip) {
       // A row taken out of the list while the editor waited on its walk
@@ -750,15 +783,36 @@ if (listen) {
       // clock, which the output then took other pictures for.
       const gone = removedRow(state.id);
       if (gone && gone.walkOwed && !walkOwed) {
+        const took = gone.cmTaken;
+        // A finding run in the window while the row was out, as `fresh` is
+        // for a row in the list: not the visit's finding the removal took,
+        // nor the row's own (the lane's), nor what the edit already said.
+        // Put back by the removal's answer (or kept under the lane's), the
+        // newest answer was lost: the row said the older one over a
+        // timeline that held this one's band.
+        const fresh =
+          !!took &&
+          !!state.cmNote &&
+          state.cmNote !== took.phase &&
+          state.cmNote !== gone.cmPhase &&
+          !(gone.edit && state.cmNote === gone.edit.cmNote);
         if (state.touched) gone.edited = true;
         gone.edit = state;
+        gone.seen = seenEnd;
         gone.walkOwed = false;
         // With the commercial answer that edit took, where the removal put
         // the one from before the visit back (`cmTaken`, see `remove`): the
         // finding's marks are in this report, and the row came back still
         // owing them to the editor, which put them down again.
-        const took = gone.cmTaken;
-        if (took && took.newer) {
+        if (fresh) {
+          const known = state.detectedWith || {};
+          gone.cmState = "done";
+          gone.cmPhase = state.cmNote;
+          gone.cmInserts = typeof known.cm === "boolean" ? known.cm : null;
+          gone.cmPending = false;
+          gone.cmNothingOwed = false;
+          gone.cmSource = null;
+        } else if (took && took.newer) {
           // The lane's answer landed on the row while it was back in the
           // list, and was kept over the visit's finding (`remove`): what this
           // report's band says is older. One of nothing still has that band
@@ -837,11 +891,18 @@ if (listen) {
     // every detection are not edits, whichever window ran them.
     if (state.touched) clip.edited = true;
     clip.edit = state;
+    clip.seen = seenEnd;
     // The band of the older finding is in the edit now: a newer answer of
     // nothing owes the editor its taking down (see `runCm`).
     if (newer && !clip.cmPending && Array.isArray(state.cmBlocks) && state.cmBlocks.length) clip.cmNothingOwed = true;
     // Kept beside the edit, not in it: see `walkOwedRow`.
     clip.walkOwed = !!walkOwed;
+    // A cut to the window's end, where the list has read the recording
+    // longer since (`seenOn`): the list's copy runs on, as the run writes it.
+    if (!walkOwed) seenOn(clip);
+    // The last report of a visit the window has left: its last cut, where
+    // that visit left it at the end the row was saved with (`cutFromBack`).
+    if (visit && !walkOwed) cutFromBack(clip, visit.cutFrom);
     // Settled by this report where the row was put back before its walk
     // landed (`landed` above answers for the finding); see `remove`. Kept
     // where the lane's answer is the newer: the window repeats the visit's
@@ -1053,6 +1114,7 @@ if (listen) {
     // Kept beside the edit, not in it, as `editor-state` keeps it: put back
     // by キャンセル, it went into the row's edit and the project file.
     delete now.walkOwed;
+    delete now.seen;
     const was = clip === editing ? before : visit.before;
     let next = was;
     if (!state.touched) next = now;
@@ -1085,8 +1147,11 @@ if (listen) {
     const visit = shown && shown !== clip ? leftVisits.get(shown.id) : null;
     if (clip) putBack(clip, before, editedBefore, owedBack);
     owedBack = null;
+    // Its last cut, run on where the visit began owing that, goes with the
+    // window (`editor-closed`, `cutFromBack`); the row it was on before, here.
     if (visit) {
       putBack(shown, visit.before, visit.editedBefore, visit.owedBack, visit.playsOwed);
+      cutFromBack(shown, visit.cutFrom);
       leftVisits.delete(shown.id);
       // As `editor-closed` does for the row the window was on: the
       // playlist's cuts, where the visit is being let go of without them.
@@ -1143,6 +1208,8 @@ if (listen) {
     // the cache, and this is where the row goes and reads them.
     editing = null;
     before = null;
+    const from = cutBefore;
+    cutBefore = undefined;
     leftVisits.clear();
     // Nothing is owed by a window that is not there: every row, not only
     // the last one it was on -- a row it waited on while the list had moved
@@ -1163,6 +1230,11 @@ if (listen) {
     paintList();
     pump();
     if (was) restoreFlat(was);
+    // Its last cut, where the visit left it at the end the row was saved
+    // with: see `cutFromBack`.
+    if (was) cutFromBack(was, from);
+    // The recording the window had open, as it is now; see `recheckLength`.
+    if (was && clips.includes(was)) recheckLength(was);
   });
 
   // An open that failed before its recording came up: the window is still
@@ -1189,7 +1261,7 @@ if (listen) {
     if (!editing || editing.id !== id) return;
     const visit = leftVisits.get(id);
     if (!visit) return;
-    ({ before, editedBefore, owedBack } = visit);
+    ({ before, editedBefore, owedBack, cutFrom: cutBefore } = visit);
     if (visit.playsOwed) editing.playsOwed = true;
   });
 
@@ -1199,17 +1271,22 @@ if (listen) {
     const clip = byId(id);
     const visit = clip ? leftVisits.get(id) : null;
     const was = editing;
+    // The end the row that failed was saved with, which opening it took off
+    // it: handed back below, as `editor-closed` would (`cutFromBack`).
+    const held = cutBefore;
     if (!visit) {
       editing = null;
       before = null;
+      cutBefore = undefined;
       if (clips.includes(was)) takePlays(was);
+      cutFromBack(was, held);
       paintList();
       await invoke("close_editor");
       pump();
       return;
     }
     editing = clip;
-    ({ before, editedBefore, owedBack } = visit);
+    ({ before, editedBefore, owedBack, cutFrom: cutBefore } = visit);
     // Owed again for as long as the window is back on it, as on the visit
     // before: leaving it for the row that failed took them as handed over,
     // and キャンセル now puts it back to what that visit found.
@@ -1218,6 +1295,7 @@ if (listen) {
     invoke("retitle_editor", { title: t("editor.windowTitle", { clip: clipLabel(clip) }) });
     // The row that failed is left as `editor-closed` would leave it.
     if (clips.includes(was)) takePlays(was);
+    cutFromBack(was, held);
     tellFold();
     // A finding the list's pass made on this row while the window was on its
     // way to the other one: owed to the editor, and never told it -- `runCm`
@@ -2040,7 +2118,20 @@ async function runIndex(clip) {
     // And a disc title's playlist, which can be put on the recording's clock
     // now: what it leaves out becomes the row's first cuts.
     takePlays(clip);
+    // And a part of a divided row nobody has opened, on the length found.
+    partToEnd(clip);
+    // And a row out of a project or a queued job whose last cut ran to the
+    // end it had when saved (`cutEnd`): the end of a recording still being
+    // written then, which the cut still runs to (`lastCutOn`).
+    if (Number.isFinite(clip.cutFrom)) {
+      const from = clip.cutFrom;
+      clip.cutFrom = undefined;
+      lastCutOn(clip, from, clip.info.duration);
+    }
     clip.state = "ready";
+    // And one to the end of the editor's timeline, where this walk read the
+    // recording longer than the window did; see `seenOn`.
+    seenOn(clip);
     clip.progress = 1;
     clip.phase = indexNote(clip);
     if (clip.info.pictures) {
@@ -2116,6 +2207,255 @@ function dropBookings(clip) {
 /// one taken after it differ for a clip nobody has touched.
 const cutsSig = (clip) => JSON.stringify(clip.edit ? clip.edit.cuts : []);
 
+/// The reads `recheckLength` has under way, by row id: what a run waits for
+/// before it takes the rows' lengths.
+const rechecks = new Map();
+
+/// A row the editor has just let go of, asked whether its recording is still
+/// the one the walk read: a recording still being written when it was added
+/// (追っかけ編集) has grown since, and one replaced in place is another file.
+/// The row's length is the walk's (`keptRanges` takes `info.duration`), so a
+/// run wrote such a row only up to the old length -- the tail, and any cut
+/// made there in the editor, which had opened the file as it is now, lost.
+///
+/// Asked with the container's cheap look (`clip_outline`, one probe), against
+/// the one the row was added with: the same file answers the same, so an
+/// ordinary row costs one probe per visit and nothing else. Where it differs
+/// the row is walked again, here and not through the lane, which may be
+/// stopped -- a row put back to 解析待ち there was left out of the run.
+function recheckLength(clip) {
+  if (!invoke || !clip || clip.state !== "ready" || !clip.info || clip.walkOwed || clip === editing) return null;
+  // Not a title read out of an image or a disc's playlist, which nobody
+  // writes to while it is listed, and whose look is the dearer one.
+  if (/\.iso[\\/]|@\d+-\d+$/i.test(clip.path)) return null;
+  if (rechecks.has(clip.id)) return rechecks.get(clip.id);
+  const job = (async () => {
+    let now;
+    try {
+      now = await invoke("clip_outline", { path: clip.path });
+    } catch {
+      return;
+    }
+    const was = clip.outline;
+    if (!now || !Number.isFinite(now.duration)) return;
+    // No look to compare with: this one is the row's from now on.
+    if (!was || !Number.isFinite(was.duration)) {
+      clip.outline = now;
+      return;
+    }
+    if (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames) return;
+    clip.outline = now;
+    if (!clips.includes(clip) || clip.state !== "ready" || clip === editing) return;
+    await walkAgain(clip);
+  })().finally(() => rechecks.delete(clip.id));
+  rechecks.set(clip.id, job);
+  return job;
+}
+
+/// A part of a divided row nobody has opened since (`divideRows`, `fresh`),
+/// just walked: what it cuts away after itself -- the one of its own cuts
+/// (`partCuts`) that does not start at 0 -- is everything after the part,
+/// and runs to the length the walk found. Cut to the length the row had when
+/// it was divided, a recording still being written then and read again since
+/// (grown, `walkAgain`; or out of a project or a queued job opened later)
+/// kept the new tail in every part but the last, as well as in the last one.
+/// A cut made by hand is not one of these.
+function partToEnd(clip) {
+  const e = clip.edit;
+  const now = clip.info ? clip.info.duration : NaN;
+  if (!e || !e.fresh || !Array.isArray(e.partCuts) || !Array.isArray(e.cuts) || !Number.isFinite(now)) return;
+  const short = (r) => r.a > 1e-9 && r.b < now - 1e-6;
+  const ends = e.partCuts.filter(short).map((r) => r.b);
+  if (!ends.length) return;
+  e.partCuts = e.partCuts.map((r) => (short(r) ? { ...r, b: now } : r));
+  e.cuts = e.cuts.map((r) => (ends.some((b) => Math.abs(r.b - b) < 1e-6) && r.b < now ? { ...r, b: now } : r));
+}
+
+/// A row walked again because its recording changed under it (`recheckLength`,
+/// `restamp`): its last cut, where it ran to the end the row had, runs on to
+/// the new end (`lastCutOn`). A part of a divided row nobody has opened since
+/// is put right by the walk itself (`partToEnd`).
+async function walkAgain(clip) {
+  const facts = factsOf(clip);
+  const was = facts ? facts.duration : NaN;
+  await runIndex(clip);
+  // A re-read stopped (中止, after a visit or in the moments before a run)
+  // put the row back to 解析待ち, and a run, which takes only rows that are
+  // ready, then left it out. It still has the walk it had: written to that
+  // length, as it was before it was weighed, and weighed again by the next
+  // run (its stamp is still the old one).
+  if (clips.includes(clip) && clip.state === "queued" && clip.info) {
+    clip.state = "ready";
+    clip.progress = 1;
+    clip.phase = indexNote(clip);
+    paintRow(clip);
+    paintButtons();
+    paintQueueNote();
+    return;
+  }
+  const e = clip.edit;
+  const now = clip.info ? clip.info.duration : NaN;
+  if (!e || !Array.isArray(e.cuts)) return;
+  if (!Number.isFinite(was) || !Number.isFinite(now) || now <= was + 1e-6) return;
+  // A row the window is on (a run started with it up, `restamp`) or has
+  // left: what キャンセル puts back is on the old length too, and its cut to
+  // that end runs on with the row's. Left, キャンセル put back a cut to the
+  // old end over a row read to the new one, and the tail was written.
+  const visit = clip === editing ? null : leftVisits.get(clip.id);
+  const back = clip === editing ? before : visit ? visit.before : null;
+  if (back && Array.isArray(back.cuts)) lastCutOn({ edit: back, info: clip.info }, was, now);
+  if (!lastCutOn(clip, was, now, clip.seen)) return;
+  paintRow(clip);
+  paintTotals();
+}
+
+/// A row's last cut, where it reaches `was` (the end the row had when it was
+/// cut) or `seen` (the end of the editor's timeline it was cut on, read later
+/// and longer), run on to `now`: a cut to the end of a recording still being
+/// written takes what was written after it too, as 0.9.7 wrote it (the
+/// maintainer's choice), and so does a part's cut of everything after it,
+/// whether the editor has had its say on the part or not. The last cut only,
+/// and only where it ends at one of those two ends (within half a picture):
+/// one ending anywhere else is a cut inside the recording -- also one the
+/// editor, open on the grown recording, saw end past the row's old length
+/// and short of its own end, which run on lost every picture after it that
+/// the editor showed kept. Whether anything moved.
+function lastCutOn(clip, was, now, seen) {
+  const e = clip ? clip.edit : null;
+  if (!e || !Array.isArray(e.cuts) || !e.cuts.length || !Number.isFinite(was) || !Number.isFinite(now)) return false;
+  if (now <= was + 1e-6) return false;
+  const last = e.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity);
+  const half = halfPictureOf(clip);
+  const at = (end) => Number.isFinite(end) && Math.abs(last - end) <= half;
+  if (!(last < now) || !(at(was) || at(seen))) return false;
+  e.cuts = e.cuts.map((r) => (r.b >= last - 1e-9 ? { ...r, b: now } : r));
+  return true;
+}
+
+/// Half a picture of the row's recording, in seconds: how near a cut's end
+/// is to an end to be cut to it (`lastCutOn`, `cutEndOf`).
+function halfPictureOf(clip) {
+  const fps = clip && clip.info && clip.info.fps > 0 ? clip.info.fps : 30;
+  return 0.5 / fps;
+}
+
+/// A visit of a row out of a project or a queued job the list had not read
+/// yet (`cutBefore`), over: where the row's last cut still ends at the end
+/// it was saved with (`from`) -- the visit put back by キャンセル, or OK'd
+/// before the window's walk had run it on (`ranTo` in main.js) -- it runs on
+/// as it would have had the row not been opened: now, against the list's
+/// walk where that has landed, else when it does (`cutFrom`, `runIndex`).
+/// Opening the row had taken it off, and the tail written after the save
+/// went into the output under a cut the window had shown running to the end.
+/// A last cut ending anywhere else is the visit's own.
+///
+/// And a last cut the visit left at the end of the window's timeline
+/// (`seen`): a cut to the end as much as one to the end the row was saved
+/// with. On a row the list has read, it runs on where the list read the
+/// recording longer (`seenOn`); on one it has not, it is held as `cutFrom`
+/// for the walk, as a project's is -- which is what a project saved now
+/// would write (`cutEndOf`). Left to `seen`, the list's later walk of a
+/// recording grown since wrote the tail under it, and so did one after a
+/// キャンセル that put back a cut to an earlier visit's end. `gone`: a row
+/// taken out of the list with the window on it, which 削除を元に戻す can
+/// put back.
+function cutFromBack(clip, from, gone = false) {
+  if (!clip || clip === editing || (!gone && !clips.includes(clip))) return;
+  const e = clip.edit;
+  if (!e || !Array.isArray(e.cuts) || !e.cuts.length) return;
+  const last = e.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity);
+  const at = (end) => Number.isFinite(end) && end > 0 && Math.abs(last - end) <= halfPictureOf(clip);
+  if (clip.state === "ready" && clip.info) {
+    if ((at(from) && lastCutOn(clip, from, clip.info.duration)) || seenOn(clip)) {
+      paintRow(clip);
+      paintTotals();
+    }
+    return;
+  }
+  if (at(from)) clip.cutFrom = from;
+  else if (at(clip.seen) && !/\.iso[\\/]|@\d+-\d+$/i.test(clip.path)) clip.cutFrom = clip.seen;
+}
+
+/// A row the list has read longer than the editor's timeline ended
+/// (`seen`) -- its walk landed after the recording grew on, during the
+/// visit or after it, or a run read the row the window is on again
+/// (`restamp`) -- whose last cut ends at the window's end: a cut to the end,
+/// which runs on to the list's (`lastCutOn`). Not by a hair: the list and
+/// the window read one recording to the same length. Not a title read out
+/// of an image or a disc's playlist, which nobody writes to (and whose two
+/// readings can stand a field apart). Whether it moved.
+function seenOn(clip) {
+  const i = clip.info;
+  if (clip.state !== "ready" || !i || !Number.isFinite(clip.seen) || clip.seen <= 0) return false;
+  if (/\.iso[\\/]|@\d+-\d+$/i.test(clip.path)) return false;
+  if (!(i.duration > clip.seen + halfPictureOf(clip))) return false;
+  return lastCutOn(clip, clip.seen, i.duration);
+}
+
+/// The length a row's last cut is written down as running to the end of
+/// (`cutEnd` in a project): the one it came back with and has not been
+/// walked against yet, else the walk's -- or the editor's, longer and not
+/// walked by the list yet (`seen`) -- where the last cut ends there, else
+/// nothing: a row written as before.
+function cutEndOf(c) {
+  if (Number.isFinite(c.cutFrom)) return c.cutFrom;
+  if (!c.edit || !Array.isArray(c.edit.cuts) || !c.edit.cuts.length) return undefined;
+  // The list's length, where it has read the row. Not read yet -- a row out
+  // of a project opened in the editor before the list's walk -- the
+  // editor's alone answers: left out, a project saved then lost the cut's
+  // run to the end the window had shown it running to.
+  const len = c.info ? c.info.duration : NaN;
+  const last = c.edit.cuts.reduce((m, r) => Math.max(m, Number(r.b) || 0), 0);
+  const half = halfPictureOf(c);
+  if (Number.isFinite(len) && len > 0 && Math.abs(last - len) <= half) return len;
+  if (Number.isFinite(c.seen) && c.seen > 0 && !(c.seen <= len) && Math.abs(last - c.seen) <= half) return c.seen;
+  return undefined;
+}
+
+/// `cutEndOf` as a project, a queued job or the recovery copy writes it: for
+/// the row the editor is on, the end it was saved with (`cutBefore`) where
+/// its last cut still ends there -- the window has not run it on yet (its
+/// walk has not landed), and opening the row took `cutFrom` off it. Written
+/// in that moment, the file kept the cut at the old end and nothing to run
+/// it on from, and the next session wrote the tail.
+function savedCutEnd(c) {
+  if (c === editing && Number.isFinite(cutBefore) && c.edit && Array.isArray(c.edit.cuts) && c.edit.cuts.length) {
+    const last = c.edit.cuts.reduce((m, r) => Math.max(m, Number(r.b) || 0), 0);
+    if (Math.abs(last - cutBefore) <= halfPictureOf(c)) return cutBefore;
+  }
+  return cutEndOf(c);
+}
+
+/// The rows of `rows` whose file has moved since the walk read it (its size
+/// or time against `info.stamp`), walked again, here and not through the
+/// lane; see `recheckLength`. One stat a row, asked together.
+///
+/// The row the editor is on too: its visit has not ended, so nothing else
+/// reads it again before the run, and a recording still being written that
+/// the window shows whole was written up to the length the list had read.
+async function restamp(rows) {
+  const due = rows.filter(
+    (c) => c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path)
+  );
+  if (!due.length || !invoke) return;
+  let now;
+  try {
+    now = await invoke("clip_stamps", { paths: due.map((c) => c.path) });
+  } catch (e) {
+    jlog(`clip_stamps: ${e}`);
+    return;
+  }
+  const moved = due.filter((c, k) => Array.isArray(now) && typeof now[k] === "string" && now[k] !== c.info.stamp);
+  for (const c of moved) {
+    if (!clips.includes(c) || c.state !== "ready") continue;
+    if (!rechecks.has(c.id)) {
+      const job = walkAgain(c).finally(() => rechecks.delete(c.id));
+      rechecks.set(c.id, job);
+    }
+    await rechecks.get(c.id);
+  }
+}
+
 /// Put a finished picture pass on the row, whichever pass produced it: the
 /// pictures lane, or the walk itself where the recording was read only once.
 ///
@@ -2161,10 +2501,20 @@ async function runPictures(clip) {
   paintQueueNote();
   const keeps = rangesOf(clip);
   const was = cutsSig(clip);
+  // The walk these pictures are of: a row walked again while they were made
+  // (its recording grew or was replaced, `walkAgain`) has its own pictures
+  // pass booked by that walk, and these are of the file as it was.
+  const walk = clip.info;
   try {
-    takePictures(clip, await invoke("clip_pictures", { path: clip.path, keeps }), was);
+    const got = await invoke("clip_pictures", { path: clip.path, keeps });
+    if (clip.info === walk) takePictures(clip, got, was);
   } catch (e) {
-    if (String(e).includes("cancelled")) {
+    // Nor its failure: the file it failed on may be the one replaced since,
+    // and "no pictures" put over the pass the new walk booked left the row
+    // without them for good.
+    if (clip.info !== walk) {
+      jlog(`clip_pictures (of an earlier walk): ${e}`);
+    } else if (String(e).includes("cancelled")) {
       clip.pics = "queued";
       clip.phase = t("phase.stopped");
     } else {
@@ -2323,6 +2673,22 @@ async function runCm(clip) {
     // `remove`): neither that finding nor the answer from before the visit
     // is to be put back over this one.
     if (clip.cmTaken) clip.cmTaken.newer = true;
+    // And over the finding of a visit the window has left while it waits for
+    // the row's walk (`walkOwedRow`): its report as the walk lands carries
+    // that visit's finding, older than this one, and taken as a landing it
+    // put the visit's back over this answer. Passed by as `newer` is; a
+    // finding run in the window after this still lands (`fresh`).
+    else if (clip !== editing && clip.walkOwed && leftVisits.has(clip.id)) {
+      clip.cmTaken = {
+        state: clip.cmState,
+        phase: clip.cmPhase,
+        inserts: clip.cmInserts,
+        pending: clip.cmPending,
+        nothing: clip.cmNothingOwed,
+        source: clip.cmSource,
+        newer: true,
+      };
+    }
     // The marks themselves need to know where the material starts, which is
     // the editor's business; the list only carries the finding across.
     clip.cmPending = res.blocks.length > 0;
@@ -3548,6 +3914,10 @@ function duplicate(sources) {
     // you have to go looking in.
     clips.splice(clips.indexOf(src) + 1, 0, copy);
     made.push(copy);
+    // A copy of the row the editor is on, out of a project and not run on
+    // yet by the window: opening the row took its `cutFrom`, which the copy
+    // would have carried (`cutBefore`, `cutFromBack`).
+    if (src === editing) cutFromBack(copy, cutBefore);
     // A copy of a disc row whose playlist's cuts are still owed, made of a
     // row the editor is on (which takes them for that row, not for this
     // one) and already read through: nothing else is coming to take them
@@ -3930,7 +4300,9 @@ function divideRows(found) {
       row.posterSig = null;
     });
     clips.splice(clips.indexOf(clip) + 1, 0, ...rows.slice(1));
-    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode });
+    // With the length it had then, which 分割を元に戻す runs that edit's
+    // last cut on from (`undivide`).
+    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur });
     parts += rows.length;
   }
   if (!made.length) return;
@@ -3992,6 +4364,23 @@ async function undivide(taken) {
     m.clip.edit = m.edit;
     m.clip.reencode = m.reencode;
     m.clip.posterSig = null;
+    // Its last cut, where it ran to the end the row had when it was divided
+    // and the row has been read again longer since (a recording still being
+    // written, `walkAgain`): run on, as the parts' were and as the row's own
+    // would have been (`lastCutOn`). Put back at the old end on a row read
+    // to the new one, the grown tail was written under a cut to the end.
+    if (m.clip.info && Number.isFinite(m.length)) {
+      lastCutOn(m.clip, m.length, m.clip.info.duration);
+      // And, on a part nobody has opened (a row divided twice, put back
+      // once), what it cuts away to stay a part (`partCuts`), which its
+      // first visit merges a Trim line with: left at the old end, the merge
+      // gave the part the grown tail too.
+      const e = m.clip.edit;
+      if (e && e.fresh && Array.isArray(e.partCuts)) {
+        const part = { edit: { cuts: e.partCuts }, info: m.clip.info };
+        if (lastCutOn(part, m.length, m.clip.info.duration)) e.partCuts = part.edit.cuts;
+      }
+    }
   }
   clips.forEach((c) => (c.selected = false));
   const back = taken.divided.map((m) => m.clip).filter((c) => clips.includes(c));
@@ -4204,11 +4593,18 @@ async function remove(doomed, { undoable = true } = {}) {
     // pictures than the ones cut. The window stays on that row instead, as
     // when it is double-clicked again in the wait (`editor-stay`).
     const stay = clips.find((c) => c.walkOwed && leftVisits.has(c.id));
+    // Its last cut, as the visit's end would leave it (`cutFromBack`), for
+    // 削除を元に戻す to put back: taken out with the window, it came back
+    // with the end it was saved with forgotten and its tail was written.
+    const from = cutBefore;
+    cutBefore = undefined;
     if (stay) {
       await edit(stay);
+      cutFromBack(leaving, from, true);
     } else {
       editing = null;
       before = null;
+      cutFromBack(leaving, from, true);
       await invoke("close_editor");
     }
   }
@@ -10128,6 +10524,13 @@ async function startExport() {
   abort = false;
   // Nothing to collect from the editor first: it reports every change as it
   // makes it, so what the list holds is already what is on screen in there.
+  // Except a row's length, where its recording changed under it: read again
+  // after a visit (`recheckLength`), which the run waits for.
+  if (rechecks.size) await Promise.all([...rechecks.values()]);
+  // And a row nobody has opened since it was read: its file weighed again
+  // (a stat each), and read afresh where it moved -- a recording still being
+  // written when it was added, written now only up to the length it had then.
+  await restamp(ready());
   const list = ready();
   if (!list.length) return;
   // Nor while the row the editor is on was cut by hand before its walk
@@ -11173,6 +11576,11 @@ function captureProject(settled = outputSettled, forRun = false) {
       channelNumber: c.channelNumber ?? undefined,
       // And how long the listing said it ran, for the same reason.
       ran: c.ran ?? undefined,
+      // The length the row's last cut ran to the end of (`cutEndOf`): a
+      // recording still being written, opened again grown, keeps that cut
+      // running to the end (`lastCutOn`). Written every time, so a value an
+      // older file brought back is not shown through on a row cut otherwise.
+      cutEnd: savedCutEnd(c),
       programme: c.programme || undefined,
       // What the editor handed back the last time this row was in it: the
       // cuts, the marks, and where the playhead was left. Null for a row
@@ -13908,6 +14316,11 @@ async function walkQueue() {
         renderBatch();
         await listSettled();
         const list = ready();
+        // The rows of the project that could not be read (a file gone, one
+        // refused at open): left out of the run, and so not "done" -- marked
+        // done, the job was the one "出力済みのジョブを削除" takes away, with
+        // the only copy of those rows' cuts.
+        const unread = clips.filter((c) => c.state === "error").length;
         if (calledOff()) {
           // As above.
         } else if (batchStopped) {
@@ -13940,11 +14353,11 @@ async function walkQueue() {
             job.state = "error";
             job.note = t("batch.refused");
           } else {
-            const bad = list.filter((c) => c.out.state === "error").length;
+            const bad = list.filter((c) => c.out.state === "error").length + unread;
             const good = list.filter((c) => c.out.state === "done").length;
             job.state = bad ? "error" : "done";
             job.note = bad
-              ? t("batch.someFailed", { n: bad, all: list.length })
+              ? t("batch.someFailed", { n: bad, all: list.length + unread })
               : t("batch.wrote", { n: good });
           }
         }

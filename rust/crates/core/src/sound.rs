@@ -1800,8 +1800,10 @@ pub(crate) fn open_lost(url: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// The first frame a range laid: its instant, its length, and where the
-/// track's frame before it ended, where the read passed one over.
+/// The first frame a range laid: its instant (the range's start, for a
+/// dropout's frame that began before it and is counted from there), its
+/// length, and where the track's frame before it ended, where the read passed
+/// one over.
 type Opening = (f64, f64, Option<f64>);
 
 /// Read one range's sound and write it.
@@ -1914,6 +1916,8 @@ fn take_range(
         // Where the last of the track's frames passed over before the range
         // opens ended. See `head_owed`.
         let mut before: Option<f64> = None;
+        // Whether that frame was a dropout's (see `dur` below).
+        let mut dropped = false;
         // Where the last frame the range laid ended, where the latest of them
         // started, and the holes between its frames so far.
         let mut reached: Option<f64> = None;
@@ -2004,10 +2008,22 @@ fn take_range(
             // range, and the next range opened that much late (0.23 s).
             // Whether the range takes the frame at all is still asked of its
             // stated length (`whole`), as the cut with pictures asks it.
+            //
+            // And up to where the dropout ends, where that is inside the
+            // range: a range opening inside one (`--keep 8.7-12` of one from
+            // 8.49 to 9.45) counted the whole of it from the range's start,
+            // and every frame after it went down 0.21 s late against the
+            // cut, which puts the first of them at its own instant -- the
+            // rest of the file late by as much from a first range, the next
+            // range opening that much late (kept sound lost) from a later
+            // one. `at` is where the frame is counted from.
             let whole = dur;
-            let dur = match lengths.again(&packet) {
-                Some(own) if own > 0.0 && dur > 4.0 * own => dur.min(range.1 - t.max(range.0)).max(own),
-                _ => dur,
+            let (dur, at, long) = match lengths.again(&packet) {
+                Some(own) if own > 0.0 && dur > 4.0 * own => {
+                    let at = t.max(range.0);
+                    (((t + dur).min(range.1) - at).max(own), at, true)
+                }
+                _ => (dur, t, false),
             };
             if let Some(re) = recoder.as_deref_mut() {
                 // The re-encoder is handed every frame the range touches and
@@ -2039,6 +2055,7 @@ fn take_range(
             if t + whole / 2.0 <= pick_from {
                 if whole > 0.0 {
                     before = Some(t + whole);
+                    dropped = long;
                 }
                 continue;
             }
@@ -2055,7 +2072,33 @@ fn take_range(
                     kept_owed = true;
                 }
             }
-            first.get_or_insert((t, dur, before));
+            // **The rest of a dropout the range opens inside**, passed over
+            // above as starting more than half of itself before the range:
+            // the frame after it is put at its own instant by the cut with
+            // pictures, and here it went down where the range begins, the
+            // rest of the range that much early (0.24 s, `--keep 9.2-12` of
+            // an .mp4 whose sound drops out from 8.49 to 9.45 s) and the next
+            // range opening as early on the sound the cut took away. Laid as
+            // a hole at the range's head is where the file can keep one
+            // (see [`Gap`]); counted as the dropout running on into this
+            // frame (`head_owed`) either way, as it always was. Not at the
+            // head of the file, whose first frame is counted where it falls
+            // and laid with nothing before it (see `run`). Only where the
+            // dropout runs on into this frame, as an MP4's does: one that
+            // ends short of it is a hole `head_owed` takes off already, and
+            // laid here as well it was counted twice.
+            let runs_on = before.is_some_and(|end| end >= t - 2e-3);
+            if first.is_none() && dropped && runs_on && written > 0.0 {
+                let hole = t - pick_from;
+                if hole > dur / 2.0 + 1e-3 {
+                    let next = packet.data().unwrap_or(&[]);
+                    let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(next));
+                    if let Some(kept) = gap.lay(octx, hole, next, rewritten, track, written, clock)? {
+                        written += kept;
+                    }
+                }
+            }
+            first.get_or_insert((at, dur, before));
             // A frame that starts before one the range has laid already: the
             // track's timestamps stepped back (a second or so before some
             // recorder seams, by a fifth or a third of a second), and what
@@ -2141,9 +2184,9 @@ fn take_range(
             // and went down a frame late, and the rest of the range with it: a
             // frame late more for every such stamp.
             reached = Some(match reached {
-                Some(r) if stray || t <= r - dur / 2.0 => r + dur,
-                Some(r) => r.max(t + dur),
-                None => t + dur,
+                Some(r) if stray || at <= r - dur / 2.0 => r + dur,
+                Some(r) => r.max(at + dur),
+                None => at + dur,
             });
             if !stray {
                 latest = Some(latest.map_or(t, |l| l.max(t)));

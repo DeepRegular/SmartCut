@@ -2862,12 +2862,22 @@ pub fn boundary_patches(
     if matches!(framing, Some(Framing::Adts(f)) if f.channel_config == 0)
         || (framing.is_none() && params.id() == ff::codec::Id::AAC && theirs.is_some())
     {
+        // An encoder that writes a mono or stereo configuration writes the
+        // one element such an element names (see
+        // [`crate::adts::pce_for_config`]): a stereo .mp4 made with
+        // `-aac_pce` had its edges copied and its fade left off for want of
+        // this, where 0.9.6 rewrote them right. Not in ADTS, whose edges
+        // 0.9.6 copied for a configuration-0 stereo track as well, and still
+        // does: the output stays the one it was.
+        let raw = framing.is_none();
         // SAFETY: the encoder is open and its context is read, not kept.
         let ours = unsafe {
             let c = probe.as_ptr();
             ((*c).extradata_size > 0)
                 .then(|| std::slice::from_raw_parts((*c).extradata, (*c).extradata_size as usize))
-                .and_then(crate::adts::pce_in_asc)
+                .and_then(|asc| {
+                    crate::adts::pce_in_asc(asc).or_else(|| raw.then(|| crate::adts::pce_for_config(asc)).flatten())
+                })
         };
         let same = matches!((&theirs, &ours), (Some(a), Some(b)) if crate::adts::same_pce(a, b));
         if !same {

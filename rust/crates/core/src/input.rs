@@ -405,6 +405,13 @@ impl Input {
             .map(|(table, _)| table.encode())
     }
 
+    /// The file this is, where it is a file of its own read on the clock it
+    /// states: what [`crate::restamp::cat_of`] looked at, and a held index
+    /// may say it found one recording ([`crate::seek_index`]).
+    pub(crate) fn own_file(&self) -> Option<&Path> {
+        (on_its_own(self) && self.url == self.spec).then_some(self.file.as_path())
+    }
+
     /// Why this recording cannot be cut as one, where it is transport streams
     /// joined end to end whose clocks cannot be told apart. See
     /// [`crate::restamp::Cat::Tangled`].
@@ -425,6 +432,16 @@ impl Input {
             return None;
         }
         crate::restamp::confirm(&self.file, at)
+    }
+
+    /// The same, where a walk found stretches with no entry point many times
+    /// as long as the usual one, in the middle of which are `places` (see
+    /// [`crate::restamp::confirm_between`]).
+    pub fn rejoin_between(&self, places: &[u64]) -> Option<crate::restamp::Cat> {
+        if !on_its_own(self) || self.url != self.spec {
+            return None;
+        }
+        crate::restamp::confirm_between(&self.file, places)
     }
 
     /// Read this, from now on in this process, through `table`: the table an

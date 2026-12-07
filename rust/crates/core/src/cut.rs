@@ -2351,13 +2351,44 @@ impl Writer {
         self.lengths_of(url, stream).own(packet).unwrap_or(0.0)
     }
 
+    /// **One open for every sound track of a recording**, not one each: a
+    /// two-hour `.mp4` with three tracks read its index three times over
+    /// (28 MB more per cut than one open, 9.4 MB each), where one open has
+    /// every track's parameters. Each track's reading is still its own.
+    ///
+    /// Taken from the segment's own open where there is one (see
+    /// [`Self::lengths_from`]): the open here is only for a reading asked
+    /// before any. The parameters are copied, so the open is not held for
+    /// the rest of the cut.
     fn lengths_of(&mut self, url: &str, stream: usize) -> &mut crate::sound::Lengths {
-        self.lengths.entry((url.to_string(), stream)).or_insert_with(|| {
-            let par = crate::input::demux(url)
-                .ok()
-                .and_then(|probe| probe.stream(stream).map(|s| s.parameters()));
-            crate::sound::Lengths::new(par)
-        })
+        let key = (url.to_string(), stream);
+        if !self.lengths.contains_key(&key) {
+            if let Ok(probe) = crate::input::demux(url) {
+                for s in probe.streams() {
+                    if s.index() == stream || s.parameters().medium() == ff::media::Type::Audio {
+                        let at = (url.to_string(), s.index());
+                        self.lengths.entry(at).or_insert_with(|| crate::sound::Lengths::new(Some(s.parameters().clone())));
+                    }
+                }
+            }
+        }
+        self.lengths.entry(key).or_insert_with(|| crate::sound::Lengths::new(None))
+    }
+
+    /// **The readings of [`Self::lengths_of`] from the open a segment has
+    /// just made**, before it reads or seeks: the same open
+    /// ([`crate::input::demux`]) of the same recording, so the same
+    /// parameters, without one more open of its own: on a disc title read
+    /// through its image that open was 6 to 22 MB a cut, made for the first
+    /// sound frame that runs past a range's end.
+    fn lengths_from(&mut self, url: &str, ictx: &ff::format::context::Input) {
+        for s in ictx.streams() {
+            let par = s.parameters();
+            if par.medium() != ff::media::Type::Audio || self.lengths.contains_key(&(url.to_string(), s.index())) {
+                continue;
+            }
+            self.lengths.insert((url.to_string(), s.index()), crate::sound::Lengths::new(Some(par.clone())));
+        }
     }
 
     fn push_audio(
@@ -6412,6 +6443,7 @@ fn copy_segment(
     writer.next_segment();
     let (display_base, reframe, first_segment) = (ctx.display_base, ctx.reframe, ctx.first);
     let (mut ictx, ist_index) = open_input(&src.input.url)?;
+    writer.lengths_from(&src.input.url, &ictx);
     let in_tb = f64::from(ictx.stream(ist_index).unwrap().time_base());
     let fd = src.video.frame_duration();
     let field = ctx.grid.unit();
@@ -8806,6 +8838,16 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
         u32::from(*coded) != resolved as u32
             && u32::from(*coded) < ff::ffi::AVColorTransferCharacteristic::AVCOL_TRC_NB as u32
     });
+    // **A picture's Dolby Vision under a stream that declares none** -- an
+    // HLG .mp4 or .ts that SmartCut or ffmpeg wrote from an iPhone's, which
+    // keeps the RPUs on the pictures and has no record to say so -- is not
+    // handed on either: libx265, left to decide from what it is handed,
+    // turned Dolby Vision on and would not open ("Invalid data found when
+    // processing input"), and no range with a seam could be cut. The seams
+    // are the plain HLG under it, as the stream states it.
+    if !out.has_dovi {
+        out.side.retain(|(kind, _)| *kind != ff::ffi::AVFrameSideDataType::AV_FRAME_DATA_DOVI_METADATA);
+    }
     // Whether the encoder will take the Dolby Vision is settled here, once,
     // by asking it -- rather than at the first seam, by which time the
     // output's stream header has been written and cannot be taken back.
@@ -11035,6 +11077,7 @@ fn reencode_segment(
     writer.next_segment();
     let (display_base, reframe, first_segment) = (ctx.display_base, ctx.reframe, ctx.first);
     let (mut ictx, ist_index) = open_input(&src.input.url)?;
+    writer.lengths_from(&src.input.url, &ictx);
     let stream = ictx.stream(ist_index).unwrap();
     let in_tb = f64::from(stream.time_base());
     let params = stream.parameters();

@@ -272,6 +272,46 @@ pub fn pce_in_asc(asc: &[u8]) -> Option<Vec<u8>> {
     Some(w.finish())
 }
 
+/// The element ([`pce_of`]) that says what an AudioSpecificConfig naming a
+/// mono or stereo `channel_config` says: one front SCE or CPE, tag 0, no
+/// mixdown -- what FFmpeg's own encoder writes for the same channels when
+/// told to use an element (`-aac_pce`). `None` for every other
+/// configuration, whose element order is not one element.
+///
+/// **A mono or stereo frame decodes against such an element as it does
+/// against its configuration**: the one element, numbered 0. A stereo .mp4
+/// whose AudioSpecificConfig names its channels that way had the frames at
+/// its edges written here (configuration 2) decoding right among its own
+/// until 0.9.7, which then took "no element" for a different one, copied
+/// the edges and left the fade off.
+pub fn pce_for_config(asc: &[u8]) -> Option<Vec<u8>> {
+    let mut r = BitReader::new(asc);
+    let object = r.get(5)?;
+    let index = r.get(4)?;
+    let config = r.get(4)?;
+    // The element's own two bits hold object types 1..=4 (Main, LC, SSR, LTP).
+    if !(1..=4).contains(&object) || index == 15 || !(1..=2).contains(&config) {
+        return None;
+    }
+    let mut w = BitWriter::default();
+    w.put(ID_PCE, 3);
+    w.put(0, 4); // element_instance_tag
+    w.put(object - 1, 2);
+    w.put(index, 4);
+    w.put(1, 4); // one front element
+    w.put(0, 4); // side
+    w.put(0, 4); // back
+    w.put(0, 2); // lfe
+    w.put(0, 3); // assoc data
+    w.put(0, 4); // valid cc
+    w.put(0, 3); // no mono, stereo or matrix mixdown
+    w.put(u32::from(config == 2), 1);
+    w.put(0, 4); // its tag
+    w.align();
+    w.put(0, 8); // no comment
+    Some(w.finish())
+}
+
 /// Whether two program config elements ([`pce_of`]) name the same channels
 /// under the same element numbers: everything but their comments.
 pub fn same_pce(a: &[u8], b: &[u8]) -> bool {
@@ -391,7 +431,7 @@ struct BitWriter {
 impl BitWriter {
     fn put(&mut self, v: u32, n: u32) {
         for i in (0..n).rev() {
-            if self.bits % 8 == 0 {
+            if self.bits.is_multiple_of(8) {
                 self.bytes.push(0);
             }
             if (v >> i) & 1 == 1 {
@@ -539,5 +579,26 @@ mod tests {
         assert_eq!(wrapped.len(), 3 + HEADER_LEN);
         assert_eq!(AdtsFormat::parse(&wrapped).unwrap(), f);
         assert_eq!(&wrapped[HEADER_LEN..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn a_stereo_configuration_is_the_one_element_pce_names() {
+        // FFmpeg `-aac_pce` stereo, 48 kHz: front CPE 0, its comment, and
+        // the SBR sync extension after it.
+        let pce_asc = [
+            0x11, 0x80, 0x04, 0xC4, 0x00, 0x00, 0x20, 0x0D, b'L', b'a', b'v', b'c', b'6', b'1', b'.', b'1',
+            b'9', b'.', b'1', b'0', b'1', 0x56, 0xE5, 0x00,
+        ];
+        let theirs = pce_in_asc(&pce_asc).unwrap();
+        // The encoder's own: LC, 48 kHz, configuration 2 (and 1, mono).
+        let stereo = pce_for_config(&[0x11, 0x90, 0x56, 0xE5, 0x00]).unwrap();
+        assert!(same_pce(&theirs, &stereo));
+        let mono = pce_for_config(&[0x11, 0x88, 0x56, 0xE5, 0x00]).unwrap();
+        assert!(!same_pce(&theirs, &mono));
+        // Dual mono (two front SCEs) is not stereo.
+        let dual = pce_in_asc(&[0x11, 0x80, 0x04, 0xC8, 0x00, 0x00, 0x00, 0x10, 0x00]).unwrap();
+        assert!(!same_pce(&dual, &stereo));
+        // 5.1's configuration is not one element.
+        assert!(pce_for_config(&[0x11, 0xB0, 0x56, 0xE5, 0x00]).is_none());
     }
 }

@@ -273,9 +273,13 @@ fn fits(asset: &str, name: &str) -> bool {
 
 /// Whether `name`, in a staging folder, is a release file `fetch` put there
 /// to be unpacked or renamed into place (the installer's is kept on purpose,
-/// and read by `tidy` on its own).
+/// and read by `tidy` on its own). Named as a release names its files: the
+/// zip's staging folder is `.update` in the program's folder, a name another
+/// program kept in the same folder may use for its own downloads.
 fn left_fetched(name: &str) -> bool {
-    plain_name(name) && ["windows-portable", "linux-tar", "appimage"].iter().any(|a| fits(a, name))
+    plain_name(name)
+        && name.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("smartcut"))
+        && ["windows-portable", "linux-tar", "appimage"].iter().any(|a| fits(a, name))
 }
 
 /// The manifest: `{"version": "0.9.1", "files": {"appimage": {"name": ...,
@@ -1313,7 +1317,7 @@ mod tests {
         assert!(left_fetched("SmartCut-0.9.7-linux-x86_64.tar.gz"));
         assert!(left_fetched("SmartCut_0.9.7_amd64.AppImage"));
         assert!(left_fetched("smartcut-portable-x64-0.9.7.zip"));
-        for other in ["SmartCut_0.9.7_x64-setup.exe", "SmartCut-0.9.7-linux-x86_64.tar.gz.12.part", "new", "new.version", ".tar.gz"] {
+        for other in ["SmartCut_0.9.7_x64-setup.exe", "SmartCut-0.9.7-linux-x86_64.tar.gz.12.part", "new", "new.version", ".tar.gz", "other-tool-2.1.zip", "Smart.zip"] {
             assert!(!left_fetched(other), "{other}");
         }
     }

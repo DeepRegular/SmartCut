@@ -67,6 +67,13 @@ where there is one. The release notes link here rather than listing these.
   neighbouring picture, and a cut can lose one.
 - `.mkv` with B pictures made by ffmpeg's libxvid loses a picture at each seam.
   `--verify` shows it.
+- MP3 sound has about 43 ms of silence at the head of the output and at each
+  seam: the first frame after a cut keeps part of its data in the frame before.
+- In a join, "the clip after, fading in" (`--join-fade-in`) does not apply at
+  the head of a clip whose sound is AC-3, E-AC-3, MP3 or Opus.
+- Sound-only output to `.opus` of a range that opens in the second half of a
+  dropout in an `.mp4`'s sound plays 0.17-0.25 s of sound the cut removed at the
+  head of the range, then falls back into step.
 
 ## The GUI and previews
 
@@ -76,6 +83,11 @@ where there is one. The release notes link here rather than listing these.
   earlier can keep later fixes from applying. "Delete all" under
   [Preferences > Scratch files](gui.md#scratch-files) makes them again; on the
   command line, delete the file given to `--seek-index`.
+- A recording still being written, read from a share that stops answering
+  partway: what was read is taken as the recording's length. A cut to the end
+  of the editor's timeline runs on to the recording's real end, and a row whose
+  re-read in the list stopped short is written short. Once the share is back,
+  add the recording to the list again.
 - `--still` and `--preview` in the second half of a long still give the
   picture after it.
 - On recordings with reception damage, the start of a commercial break can be

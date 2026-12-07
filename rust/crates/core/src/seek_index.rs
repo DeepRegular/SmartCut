@@ -244,6 +244,11 @@ pub struct SeekIndex {
     /// a recording keeps the overlap twice, and where only an index names
     /// the table it would be taken as it is (see the build below).
     overlaps_read: bool,
+    /// What the index says of the look [`crate::restamp::cat_of`] takes at
+    /// the open: that it found one recording when the file was of this many
+    /// bytes, written at this time ([`LOOKED`]). Kept as read, and written
+    /// again with what is read.
+    looked: Option<(u8, u64, i64, u32)>,
 }
 
 /// What stands in front of [`SeekIndex::joined`] where it is written.
@@ -488,6 +493,11 @@ impl SeekIndex {
             sets_written: true,
             joined: src.input.cache_salt(),
             overlaps_read: true,
+            looked: src
+                .input
+                .own_file()
+                .and_then(crate::restamp::looked_one)
+                .and_then(|(len, mtime)| as_written(mtime).map(|(s, n)| (crate::restamp::CAT_RULES, len, s, n))),
         }
     }
 
@@ -590,6 +600,15 @@ impl SeekIndex {
             if self.overlaps_read {
                 w.u8(OVERLAPS_READ);
             }
+        } else if let Some((rules, len, secs, nanos)) = self.looked {
+            // And last of all, only for one recording, what the look found
+            // ([`LOOKED`]).
+            w.u8(LOOKED);
+            w.u8(rules);
+            w.u64(len);
+            w.i64(secs);
+            w.u32(nanos);
+            w.0.extend_from_slice(LOOKED_END);
         }
 
         // Through a temporary and renamed into place. This runs to tens of
@@ -750,6 +769,7 @@ impl SeekIndex {
                 .then(|| r.bytes().ok().and_then(|b| String::from_utf8(b.to_vec()).ok()))
                 .flatten(),
             overlaps_read: r.u8().ok() == Some(OVERLAPS_READ),
+            looked: looked_in(&raw),
         })
     }
 }
@@ -814,12 +834,22 @@ fn clone_track(t: &thumbs::Track) -> thumbs::Track {
 /// Keyed by the recording's path, size and modification time, so a file
 /// re-recorded under the same name gets a new index rather than the old one.
 pub fn cache_path(dir: &Path, src_path: &str) -> Result<PathBuf> {
+    // Where this process keeps indexes: where [`vouches`] looks, from the
+    // very next parse on (the one just below among them).
+    held_in(dir);
     // What is asked about is the file the bytes are in, which for a clip
     // inside a disc image is the image: a path into an image is not a path
     // the operating system knows. What is *keyed* on is still the name the
     // clip goes by, so two clips on one disc do not share an entry.
     let meta = std::fs::metadata(&crate::input::Input::parse(src_path)?.file)
         .with_context(|| format!("cannot stat {src_path}"))?;
+    Ok(cache_name(dir, src_path, &meta))
+}
+
+/// [`cache_path`] of a recording whose bytes are the file `src_path` names,
+/// stated as `meta`: without parsing the name, which is what asks
+/// [`crate::restamp::cat_of`] -- the one that asks this.
+fn cache_name(dir: &Path, src_path: &str, meta: &std::fs::Metadata) -> PathBuf {
     let mtime = meta
         .modified()
         .ok()
@@ -849,7 +879,205 @@ pub fn cache_path(dir: &Path, src_path: &str) -> Result<PathBuf> {
         .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
         .take(40)
         .collect();
-    Ok(dir.join(format!("{stem}-{h:016x}.scix")))
+    dir.join(format!("{stem}-{h:016x}.scix"))
+}
+
+/// **What a held index says of the look [`crate::restamp::cat_of`] takes**
+/// at every open of a large transport stream: that it was taken, by the
+/// rules of [`crate::restamp::CAT_RULES`], and found one recording, when the
+/// file was of `len` bytes and last written at the time given -- so that a
+/// process opening it again from the index need not take it again (a
+/// second or so of a cold open over a share, and 8 MiB in 128 reads).
+///
+/// The last bytes of the file, after everything any version reads: a mark
+/// ([`LOOKED`]), the rules, the length, the time as seconds and nanoseconds
+/// since 1970, and [`LOOKED_END`]. 0.9.7 and before read the mark where an
+/// index of recordings joined end to end has its table ([`JOINED`]) and the
+/// byte after it where the overlap mark goes ([`OVERLAPS_READ`]): neither,
+/// so they read the index as they always did. Only on an index of one
+/// recording, which has nothing there.
+const LOOKED: u8 = 0xCC;
+const LOOKED_END: &[u8; 4] = b"SCLK";
+const LOOKED_LEN: usize = 1 + 1 + 8 + 8 + 4 + 4;
+
+/// The time `mtime` as [`LOOKED`] writes it.
+fn as_written(mtime: std::time::SystemTime) -> Option<(i64, u32)> {
+    let d = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()))
+}
+
+fn looked_bytes(len: u64, mtime: std::time::SystemTime) -> Option<Vec<u8>> {
+    let (secs, nanos) = as_written(mtime)?;
+    let mut w = Writer(Vec::with_capacity(LOOKED_LEN));
+    w.u8(LOOKED);
+    w.u8(crate::restamp::CAT_RULES);
+    w.u64(len);
+    w.i64(secs);
+    w.u32(nanos);
+    w.0.extend_from_slice(LOOKED_END);
+    Some(w.0)
+}
+
+/// What the last bytes `tail` of an index say, where they are [`LOOKED`]'s:
+/// the rules, the length and the time.
+fn looked_in(tail: &[u8]) -> Option<(u8, u64, i64, u32)> {
+    let tail = tail.get(tail.len().checked_sub(LOOKED_LEN)?..)?;
+    if tail[0] != LOOKED || &tail[LOOKED_LEN - 4..] != LOOKED_END {
+        return None;
+    }
+    let mut r = Reader { raw: &tail[1..LOOKED_LEN - 4], at: 0 };
+    Some((r.u8().ok()?, r.u64().ok()?, r.i64().ok()?, r.u32().ok()?))
+}
+
+/// The folders this process keeps indexes in ([`cache_path`]), and the
+/// index named outright for a recording (`--seek-index`; [`held_at`]).
+static HELD_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static HELD_AT: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+fn held_in(dir: &Path) {
+    let mut dirs = HELD_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if !dirs.iter().any(|d| d == dir) && dirs.len() < 16 {
+        dirs.push(dir.to_path_buf());
+    }
+}
+
+/// Name the index kept for the recording `file` outside every folder
+/// [`cache_path`] knows: the command line's `--seek-index`. Before the
+/// recording is first parsed, for [`vouches`] to find it.
+pub fn held_at(file: &Path, index: &Path) {
+    let mut at = HELD_AT.lock().unwrap_or_else(|e| e.into_inner());
+    at.retain(|(f, _)| f != file);
+    if at.len() >= 16 {
+        at.remove(0);
+    }
+    at.push((file.to_path_buf(), index.to_path_buf()));
+}
+
+/// The indexes that may be kept for the recording `file`, stated as `meta`.
+fn held_for(file: &Path, meta: &std::fs::Metadata) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = HELD_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(f, _)| f == file)
+        .map(|(_, i)| i.clone())
+        .collect();
+    if let Some(name) = file.to_str() {
+        let dirs = HELD_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        out.extend(dirs.iter().map(|d| cache_name(d, name, meta)));
+    }
+    out
+}
+
+/// The last [`LOOKED_LEN`] bytes of the index at `at`, and whether it is an
+/// index of this version at all.
+fn tail_of(at: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(at).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC || head[4..8] != VERSION.to_le_bytes() {
+        return None;
+    }
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.checked_sub(LOOKED_LEN as u64)?)).ok()?;
+    let mut tail = vec![0u8; LOOKED_LEN];
+    f.read_exact(&mut tail).ok()?;
+    Some(tail)
+}
+
+/// Whether an index kept for the recording `file` says that
+/// [`crate::restamp::cat_of`]'s look, by the rules it looks by now, found it
+/// one recording when it was of `len` bytes, written at `mtime`.
+pub(crate) fn vouches(file: &Path, len: u64, mtime: std::time::SystemTime) -> bool {
+    let Ok(meta) = std::fs::metadata(file) else { return false };
+    let Some((secs, nanos)) = as_written(mtime) else { return false };
+    held_for(file, &meta).iter().any(|at| {
+        tail_of(at)
+            .and_then(|t| looked_in(&t))
+            .is_some_and(|said| said == (crate::restamp::CAT_RULES, len, secs, nanos))
+    })
+}
+
+/// An index of one recording of `len` bytes as 0.9.7 writes it -- nothing
+/// said of the look -- saved at `at`.
+#[cfg(test)]
+pub(crate) fn saved_as_before(at: &Path, len: u64) {
+    let ix = SeekIndex {
+        points: vec![AccessPoint {
+            time: 0.0,
+            lead_start: 0.0,
+            lead_indices: Vec::new(),
+            droppable: false,
+            pos: 0,
+            measured: true,
+        }],
+        leading_known: true,
+        end: Some(1.0),
+        pulldown: Some(false),
+        variable: Some(false),
+        bit_rate: None,
+        closest: None,
+        track: None,
+        identity: Some((len, 1)),
+        whole: true,
+        sets: Some(Vec::new()),
+        sets_written: true,
+        joined: None,
+        overlaps_read: true,
+        looked: None,
+    };
+    ix.save(at).unwrap();
+}
+
+/// The look a held index says was taken ([`LOOKED`]), as an index reads.
+#[cfg(test)]
+pub(crate) fn read_back(at: &Path) -> (bool, bool, bool) {
+    let ix = SeekIndex::load(at).unwrap();
+    (ix.looked.is_some(), ix.joined.is_some(), ix.overlaps_read)
+}
+
+/// Tell the indexes kept for the recording `file` that do not say so yet
+/// that its look found one recording ([`vouches`]): one written by 0.9.7 or
+/// before, so that it is not looked at again in every process. Only an index
+/// of this version that reads, of one recording, made from a recording of
+/// this length; added at its end, where no version reads.
+///
+/// **Its time is left as it was.** The command line takes a `--seek-index`
+/// older than the recording for one of a recording made again under the
+/// same name, and makes it again; and this runs at the open's first parse,
+/// before that test. Stamped now, an index of the recording as it was
+/// passed it. So the time is the one of the file opened, not of the name
+/// (another process can rename an index of its own over it meanwhile: one
+/// that is not the file read is left alone), and an index whose time cannot
+/// be set -- a share that refuses it to whoever does not own the file -- is
+/// not told at all: looked at in every process, as 0.9.7 did.
+pub(crate) fn mark_looked(file: &Path, meta: &std::fs::Metadata) {
+    let Ok(mtime) = meta.modified() else { return };
+    let Some(mark) = looked_bytes(meta.len(), mtime) else { return };
+    for at in held_for(file, meta) {
+        if !at.is_file() || tail_of(&at).is_some_and(|t| looked_in(&t).is_some()) {
+            continue;
+        }
+        let Ok(read) = std::fs::metadata(&at) else { continue };
+        let Ok(ix) = SeekIndex::load(&at) else { continue };
+        // Not on one written before the sets went with it (0.8.51 and
+        // before): the bytes after its identity are where those read the sets.
+        if !ix.sets_written || ix.joined.is_some() || ix.identity.is_some_and(|(len, _)| len != meta.len()) {
+            continue;
+        }
+        let _ = std::fs::OpenOptions::new().append(true).open(&at).and_then(|mut f| {
+            let opened = f.metadata()?;
+            let was = opened.modified()?;
+            if opened.len() != read.len() || read.modified().ok() != Some(was) {
+                return Ok(());
+            }
+            f.set_modified(was)?;
+            let wrote = std::io::Write::write_all(&mut f, &mark);
+            let kept = f.set_modified(was);
+            wrote.and(kept)
+        });
+    }
 }
 
 /// Delete the least recently used indexes in `dir` until at most `keep`
@@ -1185,6 +1413,7 @@ mod tests {
             sets_written: true,
             joined: None,
             overlaps_read: true,
+            looked: None,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-read-{}.scix", std::process::id()));
         ix.save(&at).unwrap();
@@ -1238,6 +1467,7 @@ mod tests {
             sets_written: true,
             joined: None,
             overlaps_read: true,
+            looked: None,
         };
         let at = dir.join("x.scix");
         ix(Some(of(&a))).save(&at).unwrap();
@@ -1276,6 +1506,7 @@ mod tests {
             sets_written: true,
             joined: None,
             overlaps_read: true,
+            looked: None,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-sets-{}.scix", std::process::id()));
         ix(Some(met.clone())).save(&at).unwrap();

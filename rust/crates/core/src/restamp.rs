@@ -571,13 +571,42 @@ struct Stream {
     packet: u64,
 }
 
+/// `pread` where there is one, so that a read is one request and threads
+/// sharing nothing but the file never move one another's place.
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, at)
+}
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    // Windows' positioned read moves the file's place too; nothing here
+    // relies on it.
+    std::os::windows::fs::FileExt::seek_read(file, buf, at)
+}
+
 impl Stream {
     /// Up to `n` bytes from `at`, fewer at the end of the file.
+    ///
+    /// **In one request where the file gives it**, not in the growing steps
+    /// `read_to_end` asks in (eight kilobytes, then the rest): on a share
+    /// each request is a round trip, and the places [`cat_of`] looks at on
+    /// every open of a large recording took two each -- 0.8 s of a cold
+    /// open over CIFS, as much again as the open without them.
     fn read(&mut self, at: u64, n: usize) -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        self.file.seek(SeekFrom::Start(at))?;
-        let mut buf = Vec::with_capacity(n);
-        (&mut self.file).take(n as u64).read_to_end(&mut buf)?;
+        // As much as asked, as before: a recording still being written can
+        // hold more than it did when `len` was taken.
+        let len = n;
+        let mut buf = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            match read_at(&self.file, &mut buf[got..], at + got as u64) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(got);
         Ok(buf)
     }
 
@@ -610,13 +639,8 @@ enum Sample {
     Unreadable,
 }
 
-/// The clock where `at` lands.
-fn sample(s: &mut Stream, at: u64) -> Sample {
-    sample_on(s, at).0
-}
-
-/// [`sample`], with the PID its clock came on and the PIDs that begin a
-/// picture or a sound unit in what was read ([`carriers`]).
+/// The clock where `at` lands, with the PID it came on and the PIDs that
+/// begin a picture or a sound unit in what was read ([`carriers`]).
 fn sample_on(s: &mut Stream, at: u64) -> (Sample, Option<u16>, Vec<(u16, Kind)>) {
     let mut read = CAT_WINDOW;
     loop {
@@ -1819,16 +1843,114 @@ pub fn cat_of(path: &std::path::Path) -> Cat {
         return Cat::One;
     }
     let stamp = (meta.len(), meta.modified().ok());
-    {
+    let kept_now = || {
         let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = kept.iter().find(|k| k.0 == path && (k.1, k.2) == stamp) {
-            return k.3.clone();
+        kept.iter().find(|k| k.0 == path && (k.1, k.2) == stamp).map(|k| k.3.clone())
+    };
+    if let Some(found) = kept_now() {
+        return found;
+    }
+    // **Once, where two ask at the same moment**: the list window opens a
+    // row's outline and its index on two threads at once, and each paid the
+    // places of a large file -- on a share, seconds of the open twice. The
+    // second waits for the first's answer.
+    let key: Stamp = (path.to_path_buf(), stamp.0, stamp.1);
+    {
+        let mut busy = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+        while busy.contains(&key) {
+            busy = LOOKED_AT.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(found) = kept_now() {
+            return found;
+        }
+        busy.push(key.clone());
+    }
+    /// Takes the file off [`LOOKING`] however the look ends.
+    struct Done(Stamp);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            LOOKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+            LOOKED_AT.notify_all();
         }
     }
-    let found = read_for_joins(path, meta.len());
+    let _done = Done(key.clone());
+    // **Or where an index of it kept from before says a look found one
+    // recording** in it as it is now, by the rules this version looks by
+    // ([`vouched`]): the same look would say the same, and on a share it
+    // was a second or so of every first open in a process.
+    if vouched(path, &meta) {
+        sure(&key);
+        keep(path, &meta, Cat::One);
+        return Cat::One;
+    }
+    #[cfg(test)]
+    LOOKS.lock().unwrap().push(path.to_path_buf());
+    let mut looked = false;
+    let found = read_for_joins_looked(path, meta.len(), &mut looked);
     keep(path, &meta, found.clone());
+    if looked && found == Cat::One {
+        sure(&key);
+        // An index kept from before that does not say so yet -- one written
+        // by 0.9.7 or earlier -- is told, so that the next process need not
+        // look again.
+        crate::seek_index::mark_looked(path, &meta);
+    }
     found
 }
+
+/// The rules [`cat_of`]'s look follows, as a held index records them
+/// ([`crate::seek_index`]): raised whenever the look comes to find more
+/// than it did, so that an index written under fewer rules vouches for
+/// nothing and the file is looked at again.
+pub(crate) const CAT_RULES: u8 = 1;
+
+/// The files whose look this process made, or took from a held index, and
+/// found one recording: what an index written now may vouch for.
+static SURE: std::sync::Mutex<Vec<Stamp>> = std::sync::Mutex::new(Vec::new());
+
+fn sure(stamp: &Stamp) {
+    let mut sure = SURE.lock().unwrap_or_else(|e| e.into_inner());
+    if !sure.contains(stamp) {
+        if sure.len() >= 1024 {
+            sure.remove(0);
+        }
+        sure.push(stamp.clone());
+    }
+}
+
+/// Whether `path`, as it is now, was found to be one recording by a whole
+/// look in this process and is still read as one: what an index written of
+/// it now may say ([`crate::seek_index`]). Never with the look switched off.
+pub(crate) fn looked_one(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    if crate::index::off("SMARTCUT_CAT_JOIN") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let stamp: Stamp = (path.to_path_buf(), meta.len(), Some(mtime));
+    let one = KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|k| k.0 == path && (k.1, k.2) == (stamp.1, stamp.2) && k.3 == Cat::One);
+    (one && SURE.lock().unwrap_or_else(|e| e.into_inner()).contains(&stamp)).then_some((meta.len(), mtime))
+}
+
+/// Whether a held index of `path` says a look by these rules found it one
+/// recording at its present size and time. Never with the look switched off.
+fn vouched(path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+    if crate::index::off("SMARTCUT_CAT_JOIN") || meta.len() <= CAT_WHOLE {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else { return false };
+    crate::seek_index::vouches(path, meta.len(), mtime)
+}
+
+/// The files [`cat_of`] is looking at now, and the signal that one is done.
+static LOOKING: std::sync::Mutex<Vec<Stamp>> = std::sync::Mutex::new(Vec::new());
+static LOOKED_AT: std::sync::Condvar = std::sync::Condvar::new();
+#[cfg(test)]
+static LOOKS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// What [`cat_of`] keeps: what was found for a file, against its size and
 /// time.
@@ -1919,6 +2041,16 @@ fn steady(clocks: &[(u64, i64)]) -> Vec<(u64, i64)> {
         .collect()
 }
 
+/// Whether `there` begins pictures, or sound, only on streams `head` does
+/// not ([`carriers`] of each).
+fn moved_from(head: &[(u16, Kind)], there: &[(u16, Kind)]) -> bool {
+    [Kind::Picture, Kind::Sound].into_iter().any(|kind| {
+        let of = |c: &[(u16, Kind)]| c.iter().filter(|c| c.1 == kind).map(|c| c.0).collect::<Vec<u16>>();
+        let (h, e) = (of(head), of(there));
+        !h.is_empty() && !e.is_empty() && !e.iter().any(|p| h.contains(p))
+    })
+}
+
 /// The PID the first clock reference in `buf` (read from `at`) comes on.
 fn first_clock_pid(s: &Stream, at: u64, buf: &[u8]) -> Option<u16> {
     s.packets(at, buf)
@@ -1927,7 +2059,16 @@ fn first_clock_pid(s: &Stream, at: u64, buf: &[u8]) -> Option<u16> {
         .map(|(_, ts)| (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16)
 }
 
+#[cfg(test)]
 fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
+    read_for_joins_looked(path, len, &mut false)
+}
+
+/// [`read_for_joins`], setting `looked` where it found one recording by
+/// looking at every one of its places -- every one read -- rather than by
+/// giving up on a read: the answer a held index may vouch for
+/// ([`vouched`]).
+fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) -> Cat {
     if crate::index::off("SMARTCUT_CAT_JOIN") {
         return Cat::One;
     }
@@ -1940,15 +2081,7 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
     let Some(first) = clocks(&s, 0, &head) else { return Cat::One };
     let head_pid = first_clock_pid(&s, 0, &head);
     let head_carries = carriers(&s, 0, &head);
-    // Whether `there` begins pictures, or sound, only on streams the head
-    // does not.
-    let moved = |there: &[(u16, Kind)]| {
-        [Kind::Picture, Kind::Sound].into_iter().any(|kind| {
-            let of = |c: &[(u16, Kind)]| c.iter().filter(|c| c.1 == kind).map(|c| c.0).collect::<Vec<u16>>();
-            let (h, e) = (of(&head_carries), of(there));
-            !h.is_empty() && !e.is_empty() && !e.iter().any(|p| h.contains(p))
-        })
-    };
+    let moved = |there: &[(u16, Kind)]| moved_from(&head_carries, there);
     // Without a reference a neighbour disagrees with: one hit by reception
     // damage made every parse read the whole file.
     let first = steady(&first);
@@ -1961,7 +2094,7 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
         (secs >= 0.5 && at1 > at0).then(|| (at1 - at0) as f64 / secs)
     });
     // The end, which the demuxer reads too, to say how long the recording is.
-    // From as far back as [`sample`] may have to read for a pair of clock
+    // From as far back as [`sample_on`] may have to read for a pair of clock
     // references: a window that starts closer to the end cannot grow, and a
     // broadcast whose references are further apart than the first window
     // (a third of the recordings measured) had no clock at its end at all.
@@ -2036,11 +2169,13 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
             s.grid(((i as f64 + jitter).max(0.0) / CAT_SAMPLES as f64 * len as f64) as u64)
         })
         .collect();
+    let mut every = true;
     for (seen, carries) in samples(path, &s, &places, short) {
         if moved(&carries) {
             return whole(&mut s);
         }
         if !short {
+            every &= !matches!(seen, Sample::Unreadable);
             continue;
         }
         match seen {
@@ -2054,6 +2189,7 @@ fn read_for_joins(path: &std::path::Path, len: u64) -> Cat {
             }
         }
     }
+    *looked = every;
     Cat::One
 }
 
@@ -2101,8 +2237,12 @@ fn samples(path: &std::path::Path, s: &Stream, places: &[u64], clock: bool) -> V
                         let (seen, _, carries) = sample_on(&mut own, *at);
                         (seen, carries)
                     } else {
-                        let buf = own.read(*at, CAT_WINDOW).unwrap_or_default();
-                        (Sample::Nothing, carriers(&own, *at, &buf))
+                        match own.read(*at, CAT_WINDOW) {
+                            Ok(buf) => (Sample::Nothing, carriers(&own, *at, &buf)),
+                            // Nothing seen, as before; said, so that the
+                            // answer is not kept as a look ([`vouched`]).
+                            Err(_) => (Sample::Unreadable, Vec::new()),
+                        }
                     });
                 }
             });
@@ -2132,7 +2272,7 @@ pub fn confirm(path: &std::path::Path, at: u64) -> Option<Cat> {
     }
     let mut s = stream(path, meta.len())?;
     let after = s.grid(at);
-    let Sample::Clock(b) = sample(&mut s, after) else { return None };
+    let (Sample::Clock(b), _, here) = sample_on(&mut s, after) else { return None };
     // **Looked for further back where the nearest place is on the same
     // clock.** `at` is the first entry point of the recording after the
     // join, and one that begins part-way through a GOP has its first one a
@@ -2166,7 +2306,15 @@ pub fn confirm(path: &std::path::Path, at: u64) -> Option<Cat> {
             break;
         }
         let before = s.grid(at.saturating_sub(far));
-        if matches!(sample(&mut s, before), Sample::Clock(a) if apart(b, a) < -CAT_BACK) {
+        // **Or where it begins pictures or sound only on streams the place
+        // does not**: another recording lies between, and its clock is no
+        // witness of the one the place goes back from. A recording of
+        // another channel longer than the furthest look, between two of one
+        // channel, had every look land in it, and the step back from the
+        // first to the third was read as damage: the third laid over the
+        // first, half an hour of pictures "could not be placed".
+        let (seen, _, there) = sample_on(&mut s, before);
+        if matches!(seen, Sample::Clock(a) if apart(b, a) < -CAT_BACK) || moved_from(&here, &there) {
             back = true;
         }
         if before == 0 {
@@ -2188,6 +2336,76 @@ pub fn confirm(path: &std::path::Path, at: u64) -> Option<Cat> {
     keep(path, &meta, found.clone());
     Some(found)
 }
+
+/// Read `path` whole for its joins after all, where a walk found its
+/// pictures' entry points far apart in bytes, and one of `places` (each in
+/// the middle of such a stretch) begins pictures or sound only on streams
+/// the head does not carry. Answers what was found when it is not
+/// [`Cat::One`].
+///
+/// **A recording on other streams too short for [`cat_of`]'s places**:
+/// `cat` of three recordings, the middle one a few minutes of another
+/// channel, falls between two of the [`CAT_SAMPLES`] places wherever it is
+/// shorter than their spacing -- a two-minute programme between two
+/// recordings of three hours -- and its clock, ahead or behind, was never
+/// looked at: the head and the end are the same channel, and the walk follows
+/// that channel's pictures, which only pause there. It was left out of every
+/// cut without a word. The walk sees the bytes it holds as a stretch with no
+/// entry point many times as long as the usual one, which an ordinary
+/// recording shows only where reception damage took its entry pictures; one
+/// small read at each such place, and the head, settle it. Once a file in a
+/// process.
+pub fn confirm_between(path: &std::path::Path, places: &[u64]) -> Option<Cat> {
+    if places.is_empty() || crate::index::off("SMARTCUT_CAT_JOIN") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    {
+        let mut looked = LOOKED_BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if looked.contains(&stamp) {
+            return None;
+        }
+        if looked.len() >= 1024 {
+            looked.remove(0);
+        }
+        looked.push(stamp.clone());
+    }
+    // Nor where [`confirm`] has read it whole already and found one
+    // recording: the same read would say the same.
+    if READ_WHOLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&stamp) {
+        return None;
+    }
+    // A file this small was read whole at the open.
+    if meta.len() <= CAT_WHOLE {
+        return None;
+    }
+    let mut s = stream(path, meta.len())?;
+    let head = s.read(0, CAT_HEAD).ok()?;
+    let head_carries = carriers(&s, 0, &head);
+    let moved = places.iter().take(CAT_SAMPLES as usize).any(|&at| {
+        let at = s.grid(at);
+        let buf = s.read(at, CAT_WINDOW).unwrap_or_default();
+        moved_from(&head_carries, &carriers(&s, at, &buf))
+    });
+    if !moved {
+        return None;
+    }
+    let found = whole(&mut s);
+    if found == Cat::One {
+        let mut read = READ_WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        if read.len() >= 64 {
+            read.remove(0);
+        }
+        read.push(stamp);
+        return None;
+    }
+    keep(path, &meta, found.clone());
+    Some(found)
+}
+
+/// The files [`confirm_between`] has looked at in this process.
+static LOOKED_BETWEEN: std::sync::Mutex<Vec<Stamp>> = std::sync::Mutex::new(Vec::new());
 
 /// How much of what comes before the place [`confirm`] is handed it reads
 /// whole for a reference ahead of the clock there, and how much after it for
@@ -3222,6 +3440,140 @@ mod tests {
         }
         near[at..at + middle.len()].copy_from_slice(&middle);
         assert!(matches!(cat_of_bytes("three-near", &near), Cat::Tangled(w) if w.contains("leaps forward")));
+    }
+
+    /// The same three, the middle one too short for any of the places to
+    /// land in: the walk's stretch with no entry point is looked at.
+    #[test]
+    fn a_short_middle_recording_on_other_streams_is_refused_after_the_walk() {
+        const N: usize = 60_000;
+        const M: usize = 600;
+        let mut middle = recording(126_000 + 3_600 * 90_000, M);
+        for k in (0..middle.len()).step_by(188) {
+            middle[k + 2] += 0x10;
+        }
+        let end = recording(126_000 + 7_200 * 90_000, N);
+        // The first one as long as puts the middle one between two places.
+        let (big, at) = (0..40)
+            .find_map(|k| {
+                let mut big = recording(126_000, N + 50 * k);
+                let at = big.len();
+                big.extend(middle.iter().copied());
+                big.extend(end.iter().copied());
+                let len = big.len() as u64;
+                let missed = (0..CAT_SAMPLES).all(|i| {
+                    let jitter = ((i as f64 * 0.618_034).fract() - 0.5) * 0.5;
+                    let p = ((i as f64 + jitter).max(0.0) / CAT_SAMPLES as f64 * len as f64) as u64 / 188 * 188;
+                    p + CAT_WINDOW as u64 <= at as u64 || p >= (at + middle.len()) as u64
+                });
+                missed.then_some((big, at))
+            })
+            .unwrap();
+        assert!(big.len() as u64 > CAT_WHOLE);
+        assert_eq!(cat_of_bytes("short-middle", &big), Cat::One);
+        let file = std::env::temp_dir().join(format!("smartcut-cat-between-{}.ts", std::process::id()));
+        std::fs::write(&file, &big).unwrap();
+        // Nowhere wide on the same streams: nothing read whole.
+        let found = confirm_between(&file, &[(at / 2) as u64]);
+        assert_eq!(found, None);
+        // Asked once a file in a process.
+        LOOKED_BETWEEN.lock().unwrap().retain(|k| k.0 != file);
+        let found = confirm_between(&file, &[(at + middle.len() / 2) as u64]);
+        let _ = std::fs::remove_file(&file);
+        assert!(matches!(found, Some(Cat::Tangled(w)) if w.contains("leaps forward")));
+    }
+
+    /// A recording on other streams longer than the furthest look back
+    /// [`confirm`] takes: every look lands in it, and its clock is no
+    /// witness of the step back from the one before it to the one after.
+    #[test]
+    fn a_long_middle_recording_on_other_streams_is_no_witness() {
+        let mut big = recording(126_000, 2_000);
+        let mut middle = recording(WRAP + 126_000 - 3_600 * 90_000, 100_000);
+        for k in (0..middle.len()).step_by(188) {
+            middle[k + 2] += 0x10;
+        }
+        big.extend(middle.iter().copied());
+        let at = big.len() as u64;
+        // Back into the middle of the first one's clock.
+        big.extend(recording(126_000 + 3 * 90_000, 2_000));
+        assert!(at > (32 << 20) + (2 << 20));
+        let file = std::env::temp_dir().join(format!("smartcut-cat-witness-{}.ts", std::process::id()));
+        std::fs::write(&file, &big).unwrap();
+        let found = confirm(&file, at);
+        let _ = std::fs::remove_file(&file);
+        assert!(matches!(found, Some(Cat::Tangled(_))), "{found:?}");
+    }
+
+    /// Two opens of one file at the same moment look at it once.
+    #[test]
+    fn a_file_asked_about_twice_at_once_is_looked_at_once() {
+        let mut big = recording(126_000, 40_000);
+        big.extend(recording(126_000 + 3_600 * 90_000, 40_000));
+        let file = std::env::temp_dir().join(format!("smartcut-cat-once-{}.ts", std::process::id()));
+        std::fs::write(&file, &big).unwrap();
+        let go = std::sync::Barrier::new(4);
+        let found: Vec<Cat> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                go.wait();
+                cat_of(&file)
+            })).collect();
+            all.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let _ = std::fs::remove_file(&file);
+        assert!(found.iter().all(|f| *f == Cat::One));
+        assert_eq!(LOOKS.lock().unwrap().iter().filter(|p| **p == file).count(), 1);
+    }
+
+    /// **A look a held index vouches for is not taken again**, in a later
+    /// process: once an index of 0.9.7 is told, from then on; never for a
+    /// file written since.
+    #[test]
+    fn a_look_a_held_index_vouches_for_is_not_taken_again() {
+        let dir = std::env::temp_dir().join(format!("smartcut-cat-held-{}", std::process::id()));
+        let held = dir.join("index");
+        std::fs::create_dir_all(&held).unwrap();
+        let file = dir.join("rec.ts");
+        let big = recording(126_000, 90_000);
+        assert!(big.len() as u64 > CAT_WHOLE);
+        std::fs::write(&file, &big).unwrap();
+        let name = file.to_str().unwrap().to_string();
+        let looks = || LOOKS.lock().unwrap().iter().filter(|p| **p == file).count();
+        // A process starting afresh: nothing kept.
+        let forget = || {
+            KEPT.lock().unwrap().retain(|k| k.0 != file);
+            SURE.lock().unwrap().retain(|k| k.0 != file);
+        };
+        // The folder is learnt where the index's name is asked for (the
+        // window does that for every row it lists), and that parse looks.
+        let at = crate::seek_index::cache_path(&held, &name).unwrap();
+        assert_eq!(looks(), 1);
+        assert!(looked_one(&file).is_some());
+        // An index 0.9.7 wrote: looked at again, and told.
+        crate::seek_index::saved_as_before(&at, big.len() as u64);
+        // Saved a while ago: told, it keeps that time (the command line
+        // makes one older than the recording again).
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&at).unwrap().set_modified(then).unwrap();
+        forget();
+        assert_eq!(cat_of(&file), Cat::One);
+        assert_eq!(looks(), 2);
+        assert_eq!(std::fs::metadata(&at).unwrap().modified().unwrap(), then);
+        // Read as every version reads it: one recording, no overlap mark.
+        assert_eq!(crate::seek_index::read_back(&at), (true, false, false));
+        // From then on the index says it.
+        forget();
+        assert_eq!(cat_of(&file), Cat::One);
+        assert_eq!(looks(), 2);
+        assert!(looked_one(&file).is_some());
+        // Not once the file is written again.
+        let later = std::fs::metadata(&file).unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        forget();
+        assert_eq!(cat_of(&file), Cat::One);
+        assert_eq!(looks(), 3);
+        forget();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A packet with a PES header in it: a payload unit starting, with a

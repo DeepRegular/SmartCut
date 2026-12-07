@@ -72,10 +72,15 @@ impl Used {
 /// that packet cannot be renumbered -- every number of a kind taken (16
 /// video or sequence sets, 64 picture sets), a set or slice written with a
 /// syntax this does not read (the screen content and multi-layer
-/// extensions), or a buffering period or active parameter sets SEI, which
-/// name a sequence set too (libx265 writes them only with `hrd` or
-/// `interlace`, which a seam never asks for) -- the seam is written as the
-/// encoder wrote it, as it was before this existed. Once renumbering has
+/// extensions), or an SEI naming a set in a form this does not rewrite (a
+/// scalable nesting, a buffering period with alternative parameters) -- the
+/// seam is written as the encoder wrote it, as it was before this existed.
+///
+/// **The buffering period and active parameter sets SEI are rewritten too.**
+/// They name a sequence set, and libx265 writes them at every key picture
+/// once it has an HRD, which a seam of a Dolby Vision recording always asks
+/// for (x265 hangs the vision data on it). Left as a reason to stop, every
+/// iPhone HDR video's seams kept the encoder's numbers. Once renumbering has
 /// begun, a packet that cannot be renumbered is an error rather than a
 /// picture read by the recording's sets.
 pub(crate) struct Renumber {
@@ -153,12 +158,7 @@ impl Renumber {
                 34 => out.extend_from_slice(&self.picture_set(nal)?),
                 0..=9 | 16..=21 => out.extend_from_slice(&self.slice(nal, kind)?),
                 10..=15 | 22..=31 => return None,
-                39 | 40 => {
-                    if !sei_names_no_set(nal) {
-                        return None;
-                    }
-                    out.extend_from_slice(nal);
-                }
+                39 | 40 => out.extend_from_slice(&self.sei(nal)?),
                 _ => out.extend_from_slice(nal),
             }
         }
@@ -253,6 +253,114 @@ impl Renumber {
         out.extend_from_slice(payload.get(escaped_index(payload, data)?..)?);
         Some(out)
     }
+
+    /// An SEI NAL of the encoder's: as it is where it names no set, else
+    /// with its buffering period and active parameter sets messages naming
+    /// the sets as they were written.
+    fn sei(&self, nal: &[u8]) -> Option<Vec<u8>> {
+        if sei_names_no_set(nal) {
+            return Some(nal.to_vec());
+        }
+        let rbsp = Rbsp::new(nal.get(2..)?).data;
+        let mut w = Vec::with_capacity(rbsp.len() + 4);
+        let mut i = 0;
+        loop {
+            if i + 1 == rbsp.len() && rbsp[i] == 0x80 {
+                break;
+            }
+            let kind = sei_number(&rbsp, &mut i)?;
+            let size = sei_number(&rbsp, &mut i)?;
+            let payload = rbsp.get(i..i.checked_add(size)?)?;
+            i += size;
+            let payload = match kind {
+                0 => self.buffering_period(payload)?,
+                129 => self.active_sets(payload)?,
+                133 => return None,
+                _ => payload.to_vec(),
+            };
+            for v in [kind, payload.len()] {
+                w.extend(std::iter::repeat_n(0xFF, v / 255));
+                w.push((v % 255) as u8);
+            }
+            w.extend_from_slice(&payload);
+        }
+        w.push(0x80);
+        let mut out = nal[..2].to_vec();
+        escape(&w, &mut out);
+        Some(out)
+    }
+
+    /// `active_parameter_sets()` (D.2.21), single layer: the video set and
+    /// every sequence set it lists, as written.
+    fn active_sets(&self, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut r = Rbsp { data: payload.to_vec(), pos: 0 };
+        let vps = r.u(4)?;
+        let flags = r.u(2)?;
+        let n = r.ue()?;
+        if n > 15 {
+            return None;
+        }
+        let mut w = Out::default();
+        w.put(u32::from((*self.vps.get(vps as usize)?)?), 4);
+        w.put(flags, 2);
+        w.ue(n);
+        for _ in 0..=n {
+            let sps = r.ue()?;
+            w.ue(u32::from((*self.sps.get(sps as usize)?)?));
+        }
+        only_alignment(&r).then(|| w.payload())
+    }
+
+    /// `buffering_period()` (D.2.2): its sequence set as written. The rest
+    /// is copied; its length comes from that set's HRD.
+    fn buffering_period(&self, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut r = Rbsp { data: payload.to_vec(), pos: 0 };
+        let sps = r.ue()?;
+        let after = r.position();
+        let hrd = self.seq.get(&sps)?.hrd.as_ref()?;
+        let irap = !hrd.sub_pic && r.u(1)? == 1;
+        if irap {
+            r.skip(hrd.au_length + hrd.dpb_length)?;
+        }
+        r.skip(1 + hrd.au_length)?; // concatenation_flag, au_cpb_removal_delay_delta_minus1
+        let each = if hrd.sub_pic || irap { 4 } else { 2 };
+        let parts = usize::from(hrd.nal) + usize::from(hrd.vcl);
+        r.skip(parts * hrd.cpb_count * each * hrd.initial_length)?;
+        // Anything more (use_alt_cpb_params_flag, an extension) is not
+        // rewritten.
+        if !only_alignment(&r) {
+            return None;
+        }
+        let mut w = Out::default();
+        w.ue(u32::from((*self.sps.get(sps as usize)?)?));
+        w.copy(&r, after, r.position());
+        Some(w.payload())
+    }
+}
+
+/// An SEI message's type or size: 0xFF bytes, each 255, then the rest.
+fn sei_number(rbsp: &[u8], i: &mut usize) -> Option<usize> {
+    let mut v = 0usize;
+    while rbsp.get(*i) == Some(&0xFF) {
+        v += 255;
+        *i += 1;
+    }
+    v += usize::from(*rbsp.get(*i)?);
+    *i += 1;
+    Some(v)
+}
+
+/// Whether an SEI payload read up to `r`'s position holds nothing more than
+/// its alignment: a one and zeros to the byte where the position is not on
+/// one, else nothing at all.
+fn only_alignment(r: &Rbsp) -> bool {
+    let at = r.position();
+    let len = r.data.len() * 8;
+    if at.is_multiple_of(8) {
+        return at == len;
+    }
+    let end = (at / 8 + 1) * 8;
+    end == len && r.bit(at) == Some(1) && (at + 1..end).all(|b| r.bit(b) == Some(0))
 }
 
 /// The encoder's number `old` as written, given the lowest number from one
@@ -456,6 +564,16 @@ impl Out {
         }
     }
 
+    /// An SEI payload: these bits, and where they do not end on a byte, a
+    /// one and zeros to it (`payload_bit_equal_to_one`).
+    fn payload(mut self) -> Vec<u8> {
+        if !self.bits.is_multiple_of(8) {
+            self.put(1, 1);
+            self.align();
+        }
+        self.bytes
+    }
+
     /// A parameter set: these bits, which end on its stop bit, padded and
     /// escaped behind `head`.
     fn nal(mut self, head: &[u8]) -> Vec<u8> {
@@ -533,6 +651,110 @@ struct Seq {
     long_term: Option<Vec<bool>>,
     temporal_mvp: bool,
     sao: bool,
+    /// Where the set describes an HRD: what its buffering period SEI is
+    /// read against.
+    hrd: Option<Hrd>,
+}
+
+/// The lengths a buffering period SEI is written in, from `hrd_parameters()`
+/// (E.2.2) of the sequence set it names.
+struct Hrd {
+    nal: bool,
+    vcl: bool,
+    sub_pic: bool,
+    initial_length: usize,
+    au_length: usize,
+    dpb_length: usize,
+    cpb_count: usize,
+}
+
+/// The HRD of a sequence set, read from just past
+/// `sps_temporal_mvp_enabled_flag`; `None` where it has none, or one this
+/// does not read (sub-layers that count their buffers differently).
+fn vui_hrd(r: &mut Rbsp, sub_layers: usize) -> Option<Hrd> {
+    r.skip(1)?; // strong_intra_smoothing_enabled_flag
+    if r.u(1)? == 0 {
+        return None; // vui_parameters_present_flag
+    }
+    if r.u(1)? == 1 && r.u(8)? == 255 {
+        r.skip(32)?; // sar_width, sar_height
+    }
+    if r.u(1)? == 1 {
+        r.skip(1)?; // overscan_appropriate_flag
+    }
+    if r.u(1)? == 1 {
+        r.skip(4)?; // video_format, video_full_range_flag
+        if r.u(1)? == 1 {
+            r.skip(24)?; // colour_primaries, transfer, matrix
+        }
+    }
+    if r.u(1)? == 1 {
+        r.ue()?;
+        r.ue()?; // chroma_sample_loc_type top and bottom
+    }
+    r.skip(3)?; // neutral_chroma_indication, field_seq, frame_field_info_present
+    if r.u(1)? == 1 {
+        for _ in 0..4 {
+            r.ue()?; // default display window
+        }
+    }
+    if r.u(1)? == 0 {
+        return None; // vui_timing_info_present_flag
+    }
+    r.skip(64)?; // num_units_in_tick, time_scale
+    if r.u(1)? == 1 {
+        r.ue()?; // num_ticks_poc_diff_one_minus1
+    }
+    if r.u(1)? == 0 {
+        return None; // vui_hrd_parameters_present_flag
+    }
+    let nal = r.u(1)? == 1;
+    let vcl = r.u(1)? == 1;
+    let (mut sub_pic, mut initial_length, mut au_length, mut dpb_length) = (false, 24, 24, 24);
+    if nal || vcl {
+        sub_pic = r.u(1)? == 1;
+        if sub_pic {
+            r.skip(8 + 5 + 1 + 5)?;
+        }
+        r.skip(8)?; // bit_rate_scale, cpb_size_scale
+        if sub_pic {
+            r.skip(4)?; // cpb_size_du_scale
+        }
+        initial_length = r.u(5)? as usize + 1;
+        au_length = r.u(5)? as usize + 1;
+        dpb_length = r.u(5)? as usize + 1;
+    }
+    let mut counts = Vec::with_capacity(sub_layers);
+    for _ in 0..sub_layers {
+        let within = r.u(1)? == 1 || r.u(1)? == 1; // fixed_pic_rate general, within CVS
+        let low_delay = if within {
+            r.ue()?; // elemental_duration_in_tc_minus1
+            false
+        } else {
+            r.u(1)? == 1
+        };
+        let count = if low_delay { 1 } else { r.ue()? as usize + 1 };
+        if count > 32 {
+            return None;
+        }
+        for _ in 0..usize::from(nal) + usize::from(vcl) {
+            for _ in 0..count {
+                r.ue()?;
+                r.ue()?;
+                if sub_pic {
+                    r.ue()?;
+                    r.ue()?;
+                }
+                r.skip(1)?; // cbr_flag
+            }
+        }
+        counts.push(count);
+    }
+    let cpb_count = *counts.first()?;
+    if counts.iter().any(|&c| c != cpb_count) {
+        return None;
+    }
+    Some(Hrd { nal, vcl, sub_pic, initial_length, au_length, dpb_length, cpb_count })
 }
 
 /// What a slice header of the encoder's is read against, from its picture set.
@@ -628,6 +850,9 @@ fn read_seq(r: &mut Rbsp, profile: u32, sub_layers: usize) -> Option<Seq> {
         None
     };
     let temporal_mvp = r.u(1)? == 1;
+    // On a copy: a set whose VUI this cannot read is renumbered as before,
+    // only its buffering periods cannot be.
+    let hrd = vui_hrd(&mut r.clone(), sub_layers);
     let side = 1u64 << ctb;
     let ctbs = width.div_ceil(side) * height.div_ceil(side);
     Some(Seq {
@@ -639,6 +864,7 @@ fn read_seq(r: &mut Rbsp, profile: u32, sub_layers: usize) -> Option<Seq> {
         long_term,
         temporal_mvp,
         sao,
+        hrd,
     })
 }
 
@@ -1221,6 +1447,142 @@ mod tests {
             let before: Vec<Vec<u8>> = packets.iter().map(|p| with_sets_after(p, &foreign)).collect();
             assert!(decode(&before) != plain, "{params}: the case did not fail before");
         }
+    }
+
+    /// Every number a set can be given, each shifting the headers behind it
+    /// by its own length: some of them come out with `00 00 0x` in the
+    /// rewritten bits, which must be escaped and still decode.
+    #[test]
+    fn every_number_decodes_as_it_was_written() {
+        let _ = ff::init();
+        let Some(packets) = encode("bframes=3:keyint=10:min-keyint=10", 352, 288, 30) else {
+            return;
+        };
+        let packets: Vec<Vec<u8>> = packets.iter().map(|p| p.data().unwrap().to_vec()).collect();
+        let plain = decode(&packets);
+        let prevention = |p: &[u8]| p.windows(3).filter(|w| *w == [0, 0, 3]).count();
+        let before: usize = packets.iter().map(|p| prevention(p)).sum();
+        let mut escaped = 0;
+        for k in 1..64u32 {
+            let low = |n: u32| (1u64 << n) - 1;
+            let used = Used { vps: low(k % 16) as u16, sps: low((k * 7) % 16) as u16, pps: low(k) };
+            let mut renumber = Renumber::new(used);
+            let written: Vec<Vec<u8>> =
+                packets.iter().map(|p| renumber.rewrite(p).unwrap().unwrap()).collect();
+            let ids = ids_in(&written);
+            assert_eq!(ids.pps, 1 << k, "{k}");
+            assert!(decode(&written) == plain, "{k}: renumbered pictures differ");
+            if written.iter().map(|p| prevention(p)).sum::<usize>() > before {
+                escaped += 1;
+            }
+        }
+        eprintln!("numbers whose rewrite added emulation prevention: {escaped} of 63");
+    }
+
+    /// The SEI messages of a packet, as (type, payload) in RBSP.
+    fn messages(packet: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        for nal in crate::bitstream::nal_payloads(packet, crate::bitstream::NalFraming::AnnexB) {
+            if !matches!((nal[0] >> 1) & 0x3F, 39 | 40) {
+                continue;
+            }
+            let rbsp = Rbsp::new(&nal[2..]).data;
+            let mut i = 0;
+            while i + 1 < rbsp.len() {
+                let kind = sei_number(&rbsp, &mut i).unwrap();
+                let size = sei_number(&rbsp, &mut i).unwrap();
+                out.push((kind, rbsp[i..i + size].to_vec()));
+                i += size;
+            }
+        }
+        out
+    }
+
+    /// `n` bits of an SEI payload from `from`.
+    fn bits(payload: &[u8], from: usize, n: usize) -> Vec<u32> {
+        let r = Rbsp { data: payload.to_vec(), pos: 0 };
+        (from..from + n).map(|at| r.bit(at).unwrap()).collect()
+    }
+
+    /// What a seam of a Dolby Vision recording is encoded with: an HRD, and
+    /// so a buffering period and active parameter sets at every key picture,
+    /// both naming a sequence set. Each message in an SEI of its own, as
+    /// libx265 writes them by default, and all of a picture's in one SEI
+    /// beside messages that name no set (`single-sei`, with the encoder's
+    /// own user data in front).
+    #[test]
+    fn an_hrd_s_messages_name_the_sets_as_written() {
+        let _ = ff::init();
+        for extra in ["", ":single-sei=1:info=1"] {
+            hrd_messages(extra);
+        }
+    }
+
+    fn hrd_messages(extra: &str) {
+        let Some(packets) = encode(
+            &format!("hrd=1:vbv-maxrate=3000:vbv-bufsize=3000:keyint=10:min-keyint=10:bframes=3{extra}"),
+            352,
+            288,
+            30,
+        ) else {
+            return;
+        };
+        let keys: Vec<bool> = packets.iter().map(|p| p.is_key()).collect();
+        let packets: Vec<Vec<u8>> = packets.iter().map(|p| p.data().unwrap().to_vec()).collect();
+        let mut renumber = Renumber::new(Used { vps: 1, sps: 1, pps: 1 });
+        let written: Vec<Vec<u8>> = packets.iter().map(|p| renumber.rewrite(p).unwrap().unwrap()).collect();
+        assert_eq!(renumber.state, State::On);
+        assert_eq!(ids_in(&written), Used { vps: 1 << 1, sps: 1 << 1, pps: 1 << 1 });
+        assert!(decode(&written) == decode(&packets), "renumbered pictures differ");
+        if !extra.is_empty() {
+            // The key picture's messages really are in one SEI together.
+            let seis = crate::bitstream::nal_payloads(&written[0], crate::bitstream::NalFraming::AnnexB)
+                .into_iter()
+                .filter(|nal| (nal[0] >> 1) & 0x3F == 39)
+                .count();
+            let kinds: Vec<usize> = messages(&written[0]).iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(seis, 1, "{kinds:?}");
+            assert!([5, 129, 0].iter().all(|k| kinds.contains(k)), "{kinds:?}");
+        }
+        let (mut periods, mut actives) = (0, 0);
+        for ((a, b), key) in packets.iter().zip(&written).zip(&keys) {
+            // libx265's `single-sei` leaves stray bytes ahead of the timing
+            // message of a picture that is not a key (its own SEI cannot be
+            // read; it names no set and is passed on as it is): only the key
+            // pictures' are compared there.
+            if !extra.is_empty() && !key {
+                continue;
+            }
+            let (a, b) = (messages(a), messages(b));
+            assert_eq!(a.len(), b.len());
+            for ((kind, a), (other, b)) in a.iter().zip(&b) {
+                assert_eq!(kind, other);
+                let (mut ra, mut rb) =
+                    (Rbsp { data: a.clone(), pos: 0 }, Rbsp { data: b.clone(), pos: 0 });
+                match kind {
+                    0 => {
+                        assert_eq!((ra.ue(), rb.ue()), (Some(0), Some(1)));
+                        // Everything but the last byte is the message's own
+                        // (its alignment is at most seven bits), and moved
+                        // along by the two bits the number grew by.
+                        let n = a.len() * 8 - 8;
+                        assert_eq!(bits(a, 1, n), bits(b, 3, n));
+                        assert!(b.len() >= a.len() && b.len() <= a.len() + 1);
+                        periods += 1;
+                    }
+                    129 => {
+                        assert_eq!((ra.u(4), rb.u(4)), (Some(0), Some(1)));
+                        assert_eq!(ra.u(2), rb.u(2));
+                        assert_eq!((ra.ue(), rb.ue()), (Some(0), Some(0)));
+                        assert_eq!((ra.ue(), rb.ue()), (Some(0), Some(1)));
+                        assert!(only_alignment(&ra) && only_alignment(&rb));
+                        actives += 1;
+                    }
+                    _ => assert_eq!(a, b),
+                }
+            }
+        }
+        assert!(periods >= 3 && actives >= 3, "{extra}: {periods} buffering periods, {actives} active sets");
     }
 
     #[test]

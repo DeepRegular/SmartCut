@@ -7515,7 +7515,7 @@ let outlineLeft = null;
 /// `clip-renamed`).
 let arrivingName = null;
 
-async function openPath(picked, saved, side, name, chapters, dropPids, detected, plays) {
+async function openPath(picked, saved, side, name, chapters, dropPids, detected, plays, ranTo) {
   jlog(`openPath ${picked}`);
   // A part of a divided row that has not been in here yet arrives with its
   // cuts and nothing else, and everything a first visit does is still owed:
@@ -7903,7 +7903,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     // where a cut is free, how the strip divides, and a stage picture that is
     // the frame asked for rather than the nearest one a container seek could
     // find.
-    await pointsArrived(exact, picked);
+    await pointsArrived(exact, picked, ranTo);
     if (overtaken()) return;
     if (readEarly) await recountEarly(readEarly);
     if (overtaken()) return;
@@ -8048,7 +8048,7 @@ function rejoinedOnto(old, full) {
 /// `picked` is checked against what came back because a second recording can
 /// be opened in this window while the first one's walk is still running, and
 /// the answer then belongs to nobody.
-async function pointsArrived(exact, picked) {
+async function pointsArrived(exact, picked, ranTo) {
   const gen = openGen;
   let full;
   try {
@@ -8227,6 +8227,30 @@ async function pointsArrived(exact, picked) {
     }
     // The same cut, not an edit -- for the reason `openPath` gives above.
     settleMark();
+  }
+  // And a last cut that ran to the end the LIST had read (`ranTo`, from
+  // `editor-open`): a recording still being written when the list read it,
+  // which has grown since. The list writes that cut run on to the new end
+  // (`lastCutOn` in app.js, the maintainer's choice), so this window shows
+  // it that way too -- shown ending at the old end, the grown tail looked
+  // kept and was not written. Only the last cut, and only where it ends
+  // there (within half a picture); a cut ending anywhere else is a cut
+  // inside the recording, and a shorter recording moves nothing.
+  const half = frame() / 2;
+  if (Number.isFinite(ranTo) && full.duration > ranTo + half) {
+    const runOn = (list) => {
+      const last = list.reduce((m, c) => Math.max(m, c.b), -Infinity);
+      if (!(Math.abs(last - ranTo) <= half)) return false;
+      for (const c of list) if (c.b >= last - 1e-9) c.b = full.duration;
+      return true;
+    };
+    let moved = runOn(cuts);
+    runOn(partCuts);
+    for (const step of past.concat(undone)) if (runOn(step.cuts)) moved = true;
+    if (moved) {
+      stepsAtEnd = endSteps;
+      settleMark();
+    }
   }
   rejoined = src.joined === false && full.joined === true;
   src = full;
@@ -10176,6 +10200,11 @@ function captureEdit(waited = false) {
     // The head IN and OUT were measured from, where that is an outline and
     // not a walked timeline; absent otherwise. See `selFrom`.
     selOutline: selOutlineOf(held),
+    // The end of the timeline these cuts were made on, once the walk has
+    // given it: not part of the edit (the list keeps it beside it). A row
+    // read by the list while its recording was still being written is told
+    // by it which of its cuts ran to the end (`lastCutOn` in app.js).
+    seen: walked() ? src.duration : undefined,
   };
   // Said, so that the list can pass over one for a row it has divided or put
   // back together since the window left it (see `editor-state` in app.js).
@@ -10526,7 +10555,8 @@ if (listen) {
       editedWhileArriving = false;
       walkWaived = null;
       try {
-        await openPath(path, saved, side, name, chapters, dropPids, ev.payload.detected, plays);
+        await openPath(path, saved, side, name, chapters, dropPids, ev.payload.detected, plays,
+          Number.isFinite(ev.payload.ranTo) ? ev.payload.ranTo : undefined);
       } catch (e) {
         // `openPath` has put the reason on the status line already. Being
         // sent this row again is then another attempt (`failedId`).

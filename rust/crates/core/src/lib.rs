@@ -1496,6 +1496,14 @@ fn scan_once(
     assemble(path, outline, idx, source.name())
 }
 
+/// How many times the usual stretch of bytes between two entry points one
+/// has to be, and the least it has to be, for [`assemble`] to look in its
+/// middle for a recording on other streams.
+const BETWEEN_WIDE: i64 = 8;
+const BETWEEN_FLOOR: i64 = 4 << 20;
+/// The same for the time between them, and the least, in seconds.
+const BETWEEN_LEAP: f64 = 3.0;
+
 /// A walk found a transport stream to be recordings joined end to end that
 /// the look [`input::Input::parse`] takes had missed, and the recording is
 /// to be read again: every open after this one reads it on one clock. Only
@@ -1778,6 +1786,51 @@ fn assemble(
         };
         if let Some((pos, _, _)) = index::clock_restart(&points).or_else(again) {
             match input.rejoin(pos as u64) {
+                Some(restamp::Cat::Joined(_)) => return Err(anyhow::Error::new(Rejoined { walk: true })),
+                Some(restamp::Cat::Tangled(why)) => {
+                    return Err(anyhow!(
+                        "{path}: {why}. It holds more than one recording one after another -- files \
+                         joined end to end (cat, copy /b) -- and cannot be cut as one. Open each \
+                         recording on its own: the files as they were before they were joined."
+                    ))
+                }
+                _ => {}
+            }
+        }
+        // **Or where the bytes between two entry points are many times what
+        // they usually are**: a recording on other streams can lie there,
+        // too short for the open's places, while the pictures the walk follows
+        // only pause across it ([`restamp::confirm_between`]). **Or where
+        // the pictures' time leaps on there** by many times the usual step:
+        // a recording too short to hold more bytes than a few GOPs shows the
+        // walk nothing else. Looked at a quarter, half and three quarters in.
+        let mut at: Vec<(i64, f64)> = points.iter().filter(|p| p.pos >= 0).map(|p| (p.pos, p.time)).collect();
+        at.sort_by_key(|p| p.0);
+        at.dedup_by_key(|p| p.0);
+        let usual = |mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            all.get(all.len() / 2).copied()
+        };
+        let bytes = usual(at.windows(2).map(|w| (w[1].0 - w[0].0) as f64).collect());
+        let step = usual(at.windows(2).map(|w| w[1].1 - w[0].1).collect());
+        if let (Some(bytes), Some(step)) = (bytes, step) {
+            let wide = (bytes * BETWEEN_WIDE as f64).max(BETWEEN_FLOOR as f64);
+            let leap = (step * BETWEEN_WIDE as f64).max(BETWEEN_LEAP);
+            // The stretches holding the most bytes first: only so many places
+            // are looked at, and a recording that lost its signal many times
+            // over shows a stretch at every loss -- with fewer bytes than the
+            // usual one, where a recording on other streams brings its own.
+            let mut wide_ones: Vec<(i64, i64)> = at
+                .windows(2)
+                .filter(|w| (w[1].0 - w[0].0) as f64 > wide || w[1].1 - w[0].1 > leap)
+                .map(|w| (w[0].0, w[1].0))
+                .collect();
+            wide_ones.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
+            let places: Vec<u64> = wide_ones
+                .into_iter()
+                .flat_map(|(a, b)| (1..4).map(move |k| (a + (b - a) * k / 4) as u64))
+                .collect();
+            match input.rejoin_between(&places) {
                 Some(restamp::Cat::Joined(_)) => return Err(anyhow::Error::new(Rejoined { walk: true })),
                 Some(restamp::Cat::Tangled(why)) => {
                     return Err(anyhow!(

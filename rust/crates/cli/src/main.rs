@@ -1444,6 +1444,12 @@ fn run() -> Result<()> {
         smartcut_core::input::refuse_url_output(at)?;
     }
     let seek_index = written_to(seek_index)?;
+    // Where the open may find what the look at a large transport stream
+    // found last time (`seek_index::held_at`): told before anything parses
+    // the recording.
+    if let Some(ix) = &seek_index {
+        smartcut_core::seek_index::held_at(std::path::Path::new(&input), std::path::Path::new(ix));
+    }
     // The still laid over a crossing is read the same way, and only once the
     // first crossing is written: a name that was mistyped, or a share named
     // as it is written down, failed with "No such file or directory" after
@@ -2168,7 +2174,7 @@ fn run() -> Result<()> {
         if src.read_whole {
             match smartcut_core::SeekIndex::of(&src, None).save(p) {
                 Err(e) if remade_joined => {
-                    smartcut_core::say!("note: {} was not made again: {e}", p.display())
+                    smartcut_core::say!("note: {} was not made again: {e:#}", p.display())
                 }
                 saved => saved?,
             }
@@ -2542,7 +2548,7 @@ fn run() -> Result<()> {
                 // it was, and the scenes found are still the answer.
                 match (saved, &writing) {
                     (Err(e), _) if writing.is_none() || remade_joined => smartcut_core::say!(
-                        "note: {} was not given the thumbnail track: {e}",
+                        "note: {} was not given the thumbnail track: {e:#}",
                         p.display()
                     ),
                     (saved, _) => {
