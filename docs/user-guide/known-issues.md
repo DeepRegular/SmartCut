@@ -71,9 +71,10 @@ where there is one. The release notes link here rather than listing these.
   seam: the first frame after a cut keeps part of its data in the frame before.
 - In a join, "the clip after, fading in" (`--join-fade-in`) does not apply at
   the head of a clip whose sound is AC-3, E-AC-3, MP3 or Opus.
-- Sound-only output to `.opus` of a range that opens in the second half of a
-  dropout in an `.mp4`'s sound plays 0.17-0.25 s of sound the cut removed at the
-  head of the range, then falls back into step.
+- Sound-only output to `.opus` or `.ogg`, or FLAC copied to `.flac`, of a range
+  that opens in the second half of a dropout in an `.mp4`'s sound plays
+  0.17-0.25 s of sound the cut removed at the head of the range, then falls back
+  into step.
 
 ## The GUI and previews
 
