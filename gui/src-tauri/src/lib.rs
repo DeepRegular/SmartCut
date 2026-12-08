@@ -2208,8 +2208,9 @@ fn without_proxy(
     // The sound outlined on the way past, where nothing has outlined it yet:
     // the editor's waveform is then waiting for nothing but this pass.
     let sound = wave_wanted(app, &src.path);
-    // See [`remember_wave`].
-    let before = weigh(&src.path);
+    // See [`remember_wave`]: the open's own weight where it walked the file,
+    // as in [`clip_pictures_now`] -- the outline is of `src`.
+    let before = open_weighed(generation).or_else(|| weigh(&src.path));
     let (mut track, wave) = smartcut_core::thumbs::build_with_sound(
         src,
         thumb_opts,
@@ -3913,8 +3914,11 @@ fn clip_pictures_now(
     // recording -- which is what makes the two halves affordable as two.
     let (src, _, weighed) = scan_cached_reporting(app, path, None, None)?;
     // What the recording weighs before the read the outline comes out of:
-    // see [`remember_wave`].
-    let before = weigh(path);
+    // see [`remember_wave`]. The walk's own weight where this open walked
+    // it: the pictures and the outline are of `src`, and a recording that
+    // grew during the walk and then stopped was weighed here as finished --
+    // the outline of the walked part kept under the whole file's key.
+    let before = weighed.or_else(|| weigh(path));
     let reporter = app.clone();
     let owned = path.to_string();
     let watcher = app.clone();
@@ -5261,7 +5265,18 @@ fn detection_path(
 ///
 /// A failure is not worth stopping for: the answer is in the window either
 /// way, and all that is lost is having it again tomorrow.
-fn remember_cm(app: &tauri::AppHandle, src_path: &str, res: &CmResult) {
+///
+/// `before` is what the recording weighed before the detection read it
+/// ([`weigh`]): an answer about a file that changed while it was read -- a
+/// recording still being written, finished part way through -- is shown and
+/// not kept, as [`remember_wave`] keeps no outline of one. Filed under the
+/// finished file's size and time, it was served to every later session as
+/// the whole recording's, its tail never looked at.
+fn remember_cm(app: &tauri::AppHandle, src_path: &str, res: &CmResult, before: Option<Weight>) {
+    if before.is_some_and(|w| weigh(src_path) != Some(w)) {
+        eprintln!("cm: {src_path} changed while it was read; not kept");
+        return;
+    }
     let Ok(file) = cm_path(app, src_path) else { return };
     match serde_json::to_vec(res) {
         Ok(json) => {
@@ -5378,6 +5393,8 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         // The stop first: where the recording has to be walked to know its
         // clock (see [`unopened_source`]), closing the window stops that too.
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        // See [`remember_cm`].
+        let before = weigh(&path);
         let src = match opened_clone(&app, &path) {
             Some(src) => src,
             None => unopened_source(&app, &path)?,
@@ -5414,7 +5431,7 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         let mut res = res;
         res.partial |= smartcut_core::input::reads_failed();
         if !res.partial {
-            remember_cm(&app, &path, &res);
+            remember_cm(&app, &path, &res, before);
         }
         Ok(res)
     })
@@ -5467,6 +5484,8 @@ async fn detect_cm_at(path: String, app: tauri::AppHandle) -> Result<CmResult, S
         if stopped() {
             return Err("cancelled".into());
         }
+        // See [`remember_cm`].
+        let before = weigh(&path);
         let (src, _) = scan_cached(&app, &path)?;
         let reporter = app.clone();
         let owned = path.clone();
@@ -5493,7 +5512,7 @@ async fn detect_cm_at(path: String, app: tauri::AppHandle) -> Result<CmResult, S
         let mut res = res;
         res.partial |= smartcut_core::input::reads_failed();
         if !res.partial {
-            remember_cm(&app, &path, &res);
+            remember_cm(&app, &path, &res, before);
         }
         Ok(res)
     })
@@ -5578,6 +5597,9 @@ async fn detect_blank(
     let mine = app.state::<BatchStop>().editor.load(Ordering::SeqCst);
     off_thread_behind(move || {
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        // What the recording weighs before anything of it is read -- the
+        // source as much as the pass: see [`remember_flat`].
+        let before = weigh(&path);
         let src = flat_source(&app, &path)?;
         let reporter = app.clone();
         let say = move |done: f64| {
@@ -5594,6 +5616,7 @@ async fn detect_blank(
             levels,
             asked_for_threads(),
             say,
+            before,
         )
         .map(FlatPass::read)
     })
@@ -5622,12 +5645,15 @@ async fn detect_silence(
     let mine = app.state::<BatchStop>().editor.load(Ordering::SeqCst);
     off_thread_behind(move || {
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        // What the recording weighs before anything of it is read -- the
+        // source as much as the pass: see [`remember_flat`].
+        let before = weigh(&path);
         let src = flat_source(&app, &path)?;
         let reporter = app.clone();
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("quiet", done));
         };
-        quiet_now(&app, &src, &path, min_seconds, threshold_db, say).map(FlatPass::read)
+        quiet_now(&app, &src, &path, min_seconds, threshold_db, say, before).map(FlatPass::read)
     })
     .await
 }
@@ -5756,12 +5782,13 @@ async fn read_wave(path: String, app: tauri::AppHandle) -> Result<WaveOut, Strin
         }
         // The stop first, as [`detect_blank`] has it: see [`unopened_source`].
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
+        // What the recording weighs before anything of it is read -- the
+        // source as much as the pass: see [`remember_wave`].
+        let before = weigh(&path);
         let src = flat_source(&app, &path)?;
         if src.audio.is_none() {
             return Err(tr!("音声がありません", "no audio").to_string());
         }
-        // See [`remember_wave`].
-        let before = weigh(&path);
         let reporter = app.clone();
         let owned = path.clone();
         let say = move |done: f64| {
@@ -5881,7 +5908,20 @@ fn flat_path(
 
 /// Write a half down, so the next window to ask does not read the recording
 /// again. A failure is not worth stopping for, as with a detection.
-fn remember_flat(app: &tauri::AppHandle, src_path: &str, quiet: bool, saved: &FlatSaved) {
+///
+/// Not one read from a file that changed while it was read: see
+/// [`remember_cm`], and `before` there.
+fn remember_flat(
+    app: &tauri::AppHandle,
+    src_path: &str,
+    quiet: bool,
+    saved: &FlatSaved,
+    before: Option<Weight>,
+) {
+    if before.is_some_and(|w| weigh(src_path) != Some(w)) {
+        eprintln!("flat: {src_path} changed while it was read; not kept");
+        return;
+    }
     let Ok(file) = flat_path(app, src_path, quiet) else {
         return;
     };
@@ -6065,6 +6105,7 @@ fn blank_now(
     levels: Levels,
     threads: usize,
     say: impl FnMut(f64) + Send + 'static,
+    before: Option<Weight>,
 ) -> Result<Vec<FlatRun>, String> {
     let opts = smartcut_core::BlankOptions {
         min_seconds,
@@ -6109,6 +6150,7 @@ fn blank_now(
                 threshold_db: 0.0,
                 runs: runs.clone(),
             },
+            before,
         );
     }
     Ok(runs)
@@ -6122,6 +6164,7 @@ fn quiet_now(
     min_seconds: f64,
     threshold_db: f64,
     say: impl FnMut(f64) + Send + 'static,
+    before: Option<Weight>,
 ) -> Result<Vec<FlatRun>, String> {
     let opts = smartcut_core::DetectOptions {
         threshold_db,
@@ -6173,6 +6216,7 @@ fn quiet_now(
                 threshold_db,
                 runs: runs.clone(),
             },
+            before,
         );
     }
     Ok(runs)
@@ -6271,6 +6315,9 @@ async fn detect_blank_at(
                 });
             }
         }
+        // What the recording weighs before anything of it is read -- the
+        // source as much as the pass: see [`remember_flat`].
+        let before = weigh(&path);
         let src = flat_source(&app, &path)?;
         let reporter = app.clone();
         let owned = path.clone();
@@ -6288,6 +6335,7 @@ async fn detect_blank_at(
             levels,
             background_threads(&app),
             say,
+            before,
         )?;
         if stopped() {
             return Err("cancelled".into());
@@ -6329,6 +6377,9 @@ async fn detect_quiet_at(
                 });
             }
         }
+        // What the recording weighs before anything of it is read -- the
+        // source as much as the pass: see [`remember_flat`].
+        let before = weigh(&path);
         let src = flat_source(&app, &path)?;
         if src.audio.is_none() {
             return Err(tr!("音声がありません", "no audio").to_string());
@@ -6338,7 +6389,7 @@ async fn detect_quiet_at(
         let say = move |done: f64| {
             let _ = reporter.emit("clip-quiet-progress", (owned.clone(), done));
         };
-        let runs = quiet_now(&app, &src, &path, min_seconds, threshold_db, say)?;
+        let runs = quiet_now(&app, &src, &path, min_seconds, threshold_db, say, before)?;
         if stopped() {
             return Err("cancelled".into());
         }
@@ -10262,6 +10313,10 @@ fn set_prefs(want: PrefsIn) -> Result<(), String> {
     // platform gives, which is where they were before anybody chose, and the
     // refusal is reported.
     let dir = asked.as_ref().ok().and_then(|d| d.clone());
+    // And the chosen folder's indexes, as `run`'s setup tells the platform's.
+    if let Some(d) = &dir {
+        seek_index::held_in(&d.join("index"));
+    }
     let mut settled = locked(&SETTLED);
     if *settled < ticket {
         *settled = ticket;
@@ -10731,6 +10786,15 @@ pub fn run() {
             // What the three windows were last left at, before there is a
             // window on screen to put it on. See [`geometry`].
             geometry::load(app.handle());
+            // Where this program keeps its seek indexes, told to the engine
+            // before any recording is parsed: a .scix there can vouch that a
+            // file was looked at and found to be one recording, but only in a
+            // folder the engine knows of -- learnt until now from the first
+            // `seek_index::cache_path`, which the list's first outline came
+            // before, so that row paid the 64 places a kept index answers.
+            if let Ok(dir) = index_dir(app.handle()) {
+                seek_index::held_in(&dir);
+            }
             // What the last update renamed aside, and an installer fetched
             // last time and not yet run. The list window's: the batch tool
             // never updates, and two processes clearing one folder at once

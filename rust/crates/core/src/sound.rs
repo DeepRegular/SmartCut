@@ -2098,7 +2098,47 @@ fn take_range(
                     }
                 }
             }
-            first.get_or_insert((at, dur, before));
+            // **And a dropout kept as a gap in the stamps**, which ends short
+            // of this frame: an OBS .mkv whose microphone drops out, AC-3 or
+            // E-AC-3 in an .mp4 (whose frames libavformat states at their
+            // own length, the dropout left between them). The cut with
+            // pictures puts this frame at its own instant, after the
+            // silence; `head_owed` counted the silence off, so here the
+            // frame went down where the range begins and the rest of the
+            // file ran early by it (1.1 s, `--keep 2-5 --keep 6.4-10` of an
+            // .mkv whose sound drops out from 6.0 to 7.5 s). Laid as a hole
+            // where the file can keep one, and then not counted off: the
+            // opening is told the frame before ran on into this one. Where
+            // the file cannot keep it, closed up and counted as before. Only
+            // for a gap inside the track (a frame of it passed over before
+            // the range), not for a track that starts after its pictures,
+            // and not for a frame whose stamp alone is out of place (the
+            // frame after it starts before its middle: see `stray` below).
+            let mut opening = (at, dur, before);
+            if first.is_none() && !runs_on && before.is_some() && written > 0.0 {
+                let hole = t - pick_from;
+                if hole > dur / 2.0 + 1e-3 {
+                    while due.is_empty() && !read_over {
+                        read_on(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track.stream_index, src.start_time, range.1);
+                    }
+                    let stray = due
+                        .front()
+                        .and_then(|p| p.pts())
+                        .is_some_and(|after| (after as f64 * in_tb - src.start_time) < t + dur / 2.0);
+                    if !stray {
+                        let next = packet.data().unwrap_or(&[]);
+                        let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(next));
+                        if let Some(kept) = gap.lay(octx, hole, next, rewritten, track, written, clock)? {
+                            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                                crate::say!("  sound head hole {:.4}-{:.4} in range {:.4}-{:.4} kept", pick_from, t, range.0, range.1);
+                            }
+                            written += kept;
+                            opening.2 = Some(t);
+                        }
+                    }
+                }
+            }
+            first.get_or_insert(opening);
             // A frame that starts before one the range has laid already: the
             // track's timestamps stepped back (a second or so before some
             // recorder seams, by a fifth or a third of a second), and what

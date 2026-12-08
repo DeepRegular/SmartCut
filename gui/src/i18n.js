@@ -934,6 +934,8 @@ const CATALOG = {
     "out.idle": "出力するクリップを一覧に追加してください",
     "out.walkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから出力を始めてください。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
+    "out.notReadAgain":
+      "「{name}」の録画が変わっていたので読み直していましたが、途中で止まりました。まだ何も書いていません。もう一度「出力開始」を押してください",
     "out.needDiscFolder":
       "BDAV 出力にはディスクを作成する場所が必要です。出力先フォルダーを選んでください",
     "out.madeUnreadable":
@@ -2404,6 +2406,8 @@ const CATALOG = {
     "out.idle": "Add clips to the list to export them",
     "out.walkOwed":
       "\"{name}\" is still being read in the editor. Start the output once it has been read to the end; OK in the editor hands your edits over once it has (or press \"Hand over now\" there not to wait)",
+    "out.notReadAgain":
+      "\"{name}\" had changed and was being read again when that was stopped. Nothing has been written: press \"Start export\" again",
     "out.needDiscFolder": "A BDAV disc needs somewhere to be built: choose an output folder",
     "out.madeUnreadable":
       "{name}: that is not a moment a playlist can carry. Write it as YYYY-MM-DD HH:MM:SS",

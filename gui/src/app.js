@@ -1916,6 +1916,10 @@ let resumeAfterRun = false;
 /// started a second run over the same list.
 let starting = false;
 
+/// The rows' re-reads a run waits for before it starts (`restamp`): what
+/// 中止 pressed in those seconds stops.
+let rereading = false;
+
 /// The last thing worth saying that was not a lane saying it -- an error, or
 /// what 中止 did. Shown when no lane has anything to report.
 let sticky = "";
@@ -2104,6 +2108,14 @@ async function runIndex(clip) {
   // it", and the Rust side fills it in.
   const keeps = clip.edit && clip.edit.cuts.length ? rangesOf(clip) : [];
   const was = cutsSig(clip);
+  // The length an earlier walk gave the row, where it had one: a row read
+  // again here that was not read again through `walkAgain` -- a copy made,
+  // or a row taken out and put back, while that re-read was under way,
+  // which comes back to the lane on the old walk -- still runs its last cut
+  // to that end on to the new one (`lastCutOn`). Left there, the grown tail
+  // was written under a cut to the end.
+  const had = clip.info && Number.isFinite(clip.info.duration) ? clip.info.duration : NaN;
+  const hadStamp = clip.info && typeof clip.info.stamp === "string" ? clip.info.stamp : null;
   try {
     // And a disc title's play items, which come back as what the playlist
     // leaves out, put on the pictures the walk found (`unplayed`).
@@ -2127,6 +2139,17 @@ async function runIndex(clip) {
       const from = clip.cutFrom;
       clip.cutFrom = undefined;
       lastCutOn(clip, from, clip.info.duration);
+    }
+    if (Number.isFinite(had)) lastCutOn(clip, had, clip.info.duration);
+    // A row read again because its file changed (grown, replaced in place):
+    // a detection it already has is of the file as it was -- the commercials
+    // and flat stretches of the old length only, or of another recording.
+    // Still shown, but no longer the answer that greys the pass (as one a
+    // share cut short is not; see `alreadyDetected`), so it can be asked
+    // again of the file as it is now.
+    const nowStamp = typeof clip.info.stamp === "string" ? clip.info.stamp : null;
+    if (Number.isFinite(had) && ((hadStamp && nowStamp && hadStamp !== nowStamp) || Math.abs(clip.info.duration - had) > halfPictureOf(clip))) {
+      staleAnswers(clip);
     }
     clip.state = "ready";
     // And one to the end of the editor's timeline, where this walk read the
@@ -2182,7 +2205,17 @@ async function runIndex(clip) {
   // them is up: a row read while 出力 was on show stayed off its list --
   // the run wrote it all the same -- until something else drew the screen.
   if (screen === "outset") renderOutset();
+  else followCross();
   if (screen === "out") renderOutScreen();
+}
+
+/// A row's detections made before its file changed under it (`runIndex`):
+/// kept on show, no longer taken as answered. See `alreadyDetected`.
+function staleAnswers(clip) {
+  if (clip.cmState === "done") clip.cmInserts = null;
+  for (const which of ["blank", "quiet"]) {
+    if (clip[`${which}State`] === "done") clip[`${which}Short`] = true;
+  }
 }
 
 /// A detection reserved on a recording that cannot be read is not work
@@ -2246,6 +2279,20 @@ function recheckLength(clip) {
     if (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames) return;
     clip.outline = now;
     if (!clips.includes(clip) || clip.state !== "ready" || clip === editing) return;
+    // And the file weighed, where the walk kept its stamp: a look that
+    // differs over a file that did not change is the look's own -- a cat
+    // only the walk found, which the next look reads on the joined clock --
+    // and the row is not read whole again for it. Unweighable: read again.
+    if (clip.info && typeof clip.info.stamp === "string") {
+      let stamps = null;
+      try {
+        stamps = await invoke("clip_stamps", { paths: [clip.path] });
+      } catch {
+        stamps = null;
+      }
+      if (Array.isArray(stamps) && stamps[0] === clip.info.stamp) return;
+      if (!clips.includes(clip) || clip.state !== "ready" || clip === editing) return;
+    }
     await walkAgain(clip);
   })().finally(() => rechecks.delete(clip.id));
   rechecks.set(clip.id, job);
@@ -2259,12 +2306,20 @@ function recheckLength(clip) {
 /// it was divided, a recording still being written then and read again since
 /// (grown, `walkAgain`; or out of a project or a queued job opened later)
 /// kept the new tail in every part but the last, as well as in the last one.
-/// A cut made by hand is not one of these.
+/// A cut made by hand is not one of these, and nor is a stretch a disc's
+/// playlist leaves out (`unplayed`), which `takePlays` keeps among them too:
+/// one inside the recording -- a recorder's title with a break in it -- does
+/// not start at 0 either, and run on to the end it took everything after
+/// that break out of a title nobody had opened.
 function partToEnd(clip) {
   const e = clip.edit;
   const now = clip.info ? clip.info.duration : NaN;
   if (!e || !e.fresh || !Array.isArray(e.partCuts) || !Array.isArray(e.cuts) || !Number.isFinite(now)) return;
-  const short = (r) => r.a > 1e-9 && r.b < now - 1e-6;
+  // As they stand and as `partCuts` holds them (merged where two touch).
+  const raw = Array.isArray(e.unplayed) ? e.unplayed.filter((u) => u && Number.isFinite(u.a) && Number.isFinite(u.b)) : [];
+  const played = raw.concat(normalise(raw));
+  const theirs = (r) => played.some((u) => u && Math.abs(u.a - r.a) < 1e-6 && Math.abs(u.b - r.b) < 1e-6);
+  const short = (r) => r.a > 1e-9 && r.b < now - 1e-6 && !theirs(r);
   const ends = e.partCuts.filter(short).map((r) => r.b);
   if (!ends.length) return;
   e.partCuts = e.partCuts.map((r) => (short(r) ? { ...r, b: now } : r));
@@ -2275,10 +2330,19 @@ function partToEnd(clip) {
 /// `restamp`): its last cut, where it ran to the end the row had, runs on to
 /// the new end (`lastCutOn`). A part of a divided row nobody has opened since
 /// is put right by the walk itself (`partToEnd`).
+///
+/// False where the re-read was stopped and the row kept its old walk (see
+/// below), which a run about to write it must not take as read; true
+/// otherwise.
 async function walkAgain(clip) {
   const facts = factsOf(clip);
   const was = facts ? facts.duration : NaN;
   await runIndex(clip);
+  // The container's look the row was added with is of the file as it was:
+  // compared with the next visit's (`recheckLength`), the row was read whole
+  // once more for a change this walk has already taken. Forgotten, the next
+  // look is the row's from then on.
+  if (clip.state === "ready") clip.outline = null;
   // A re-read stopped (中止, after a visit or in the moments before a run)
   // put the row back to 解析待ち, and a run, which takes only rows that are
   // ready, then left it out. It still has the walk it had: written to that
@@ -2291,12 +2355,12 @@ async function walkAgain(clip) {
     paintRow(clip);
     paintButtons();
     paintQueueNote();
-    return;
+    return false;
   }
   const e = clip.edit;
   const now = clip.info ? clip.info.duration : NaN;
-  if (!e || !Array.isArray(e.cuts)) return;
-  if (!Number.isFinite(was) || !Number.isFinite(now) || now <= was + 1e-6) return;
+  if (!e || !Array.isArray(e.cuts)) return true;
+  if (!Number.isFinite(was) || !Number.isFinite(now) || now <= was + 1e-6) return true;
   // A row the window is on (a run started with it up, `restamp`) or has
   // left: what キャンセル puts back is on the old length too, and its cut to
   // that end runs on with the row's. Left, キャンセル put back a cut to the
@@ -2304,9 +2368,10 @@ async function walkAgain(clip) {
   const visit = clip === editing ? null : leftVisits.get(clip.id);
   const back = clip === editing ? before : visit ? visit.before : null;
   if (back && Array.isArray(back.cuts)) lastCutOn({ edit: back, info: clip.info }, was, now);
-  if (!lastCutOn(clip, was, now, clip.seen)) return;
+  if (!lastCutOn(clip, was, now, clip.seen)) return true;
   paintRow(clip);
   paintTotals();
+  return true;
 }
 
 /// A row's last cut, where it reaches `was` (the end the row had when it was
@@ -2433,11 +2498,42 @@ function savedCutEnd(c) {
 /// The row the editor is on too: its visit has not ended, so nothing else
 /// reads it again before the run, and a recording still being written that
 /// the window shows whole was written up to the length the list had read.
+///
+/// The rows whose re-read was stopped before it landed (`walkAgain`): still
+/// on the walk of the file as it was, which the run must not write them by.
+/// The re-read shares the walk lane's stop, and taking out another row that
+/// was being read, 分割を元に戻す, or 解析を中止 in those seconds stopped it
+/// too: the run then wrote a grown recording to its old length, the tail and
+/// the edits made there lost, with nothing said.
 async function restamp(rows) {
-  const due = rows.filter(
-    (c) => c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path)
-  );
-  if (!due.length || !invoke) return;
+  const stopped = [];
+  // The rows settled here: weighed and found as walked, read again, or
+  // found walked again since they were weighed. A row the list took ready
+  // while this went on -- a copy made of a grown row (`copyRow` keeps its
+  // walk and stamp), one put back by 削除を元に戻す or 分割を元に戻す, one
+  // taken out while its turn came and put back after -- is weighed in a
+  // round of its own: the run takes `ready()` the moment this returns, and
+  // it wrote such a row to the length it had, its tail lost with nothing said.
+  // Each row is settled once, so a recording still being written is not read
+  // again and again.
+  const settled = new Set();
+  let round = rows;
+  while (round.length && invoke && !abort) {
+    for (const c of round) settled.add(c);
+    const due = round.filter(
+      (c) => c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path)
+    );
+    if (due.length) await restampRound(due, stopped, settled);
+    round = ready().filter((c) => !settled.has(c));
+  }
+  return stopped;
+}
+
+/// One round of `restamp`: `due` weighed together, and each row moved read
+/// again. A row not settled after all (out of the list, or not ready, when
+/// its turn came) is taken off `settled`, to be weighed again if the list
+/// holds it ready once this round is over.
+async function restampRound(due, stopped, settled) {
   let now;
   try {
     now = await invoke("clip_stamps", { paths: due.map((c) => c.path) });
@@ -2445,14 +2541,40 @@ async function restamp(rows) {
     jlog(`clip_stamps: ${e}`);
     return;
   }
-  const moved = due.filter((c, k) => Array.isArray(now) && typeof now[k] === "string" && now[k] !== c.info.stamp);
+  const weighed = new Map();
+  const moved = due.filter((c, k) => {
+    if (!Array.isArray(now) || typeof now[k] !== "string" || now[k] === c.info.stamp) return false;
+    weighed.set(c, now[k]);
+    return true;
+  });
   for (const c of moved) {
-    if (!clips.includes(c) || c.state !== "ready") continue;
-    if (!rechecks.has(c.id)) {
-      const job = walkAgain(c).finally(() => rechecks.delete(c.id));
-      rechecks.set(c.id, job);
+    // 中止 pressed while an earlier row was read again: that read stopped,
+    // and the run turns back (`startExport`). The rows after it are not
+    // read again for a run that is not coming -- each one was minutes on a
+    // share, with the button greyed over 中止しています.
+    if (abort) break;
+    if (!clips.includes(c)) {
+      settled.delete(c);
+      continue;
     }
-    await rechecks.get(c.id);
+    // A re-read after a visit (`recheckLength`) begun since the run waited
+    // for those: it answers nothing, and one that was stopped -- or that
+    // found the container's look unchanged and read nothing -- left the row
+    // on the walk with the stamp weighed as moved. Waited for, then read
+    // here as any other row whose walk has not landed since it was weighed.
+    // Nor one whose walk has landed on the file exactly as it was weighed --
+    // a visit ended while an earlier row was read here.
+    const stamp = c.info.stamp;
+    if (rechecks.has(c.id)) await rechecks.get(c.id);
+    if (abort) break;
+    if (!clips.includes(c) || c.state !== "ready" || !c.info) {
+      settled.delete(c);
+      continue;
+    }
+    if (c.info.stamp !== stamp || c.info.stamp === weighed.get(c)) continue;
+    const job = walkAgain(c).finally(() => rechecks.delete(c.id));
+    rechecks.set(c.id, job);
+    if ((await job) === false && clips.includes(c)) stopped.push(c);
   }
 }
 
@@ -10043,6 +10165,12 @@ el("run-export").addEventListener("click", () => {
   // A check under way stops at once: it writes nothing, so there is nothing
   // for it to finish first.
   invoke("stop_verify").catch(() => {});
+  // And a row being read again before the run starts (`restamp`), which the
+  // run otherwise waited out -- minutes for a long recording on a share --
+  // before it turned back. The walks of other rows stopped with it go back
+  // to 解析待ち and are taken again (`walkAgain` puts a stopped re-read back
+  // on its old walk).
+  if (rereading) invoke("stop_batch", { lane: "walk" }).catch(() => {});
   el("out-state").textContent = t("out.aborting");
   paintExportButton();
 });
@@ -10526,11 +10654,26 @@ async function startExport() {
   // makes it, so what the list holds is already what is on screen in there.
   // Except a row's length, where its recording changed under it: read again
   // after a visit (`recheckLength`), which the run waits for.
-  if (rechecks.size) await Promise.all([...rechecks.values()]);
-  // And a row nobody has opened since it was read: its file weighed again
-  // (a stat each), and read afresh where it moved -- a recording still being
-  // written when it was added, written now only up to the length it had then.
-  await restamp(ready());
+  rereading = true;
+  let stopped = [];
+  try {
+    if (rechecks.size) await Promise.all([...rechecks.values()]);
+    // And a row nobody has opened since it was read: its file weighed again
+    // (a stat each), and read afresh where it moved -- a recording still being
+    // written when it was added, written now only up to the length it had then.
+    stopped = await restamp(ready());
+  } finally {
+    rereading = false;
+  }
+  // 中止 pressed while they were read: nothing has been written, nothing
+  // taken (the lanes are not stood aside yet).
+  if (abort) return;
+  // A re-read stopped before it landed: not written on the old walk. The
+  // row is ready again, and the next 出力開始 weighs it and reads it again.
+  if (stopped.length) {
+    sayNote("out.notReadAgain", { name: clipLabel(stopped[0]) });
+    return;
+  }
   const list = ready();
   if (!list.length) return;
   // Nor while the row the editor is on was cut by hand before its walk
@@ -14090,6 +14233,9 @@ el("batch-stop-all").addEventListener("click", () => {
   // is halfway through finish would be a stop nobody asked for.
   abort = true;
   invoke("stop_verify").catch(() => {});
+  // And a grown row being read again before the job's run (`restamp`), as
+  // 出力中止 stops it: the job turned back only once that read was over.
+  if (rereading) invoke("stop_batch", { lane: "walk" }).catch(() => {});
   // Said on the row it is about. The one being written takes a moment to
   // stop -- it finishes the recording in hand -- and a row that went on
   // saying what it was writing would look like one that had not been told.
@@ -14144,6 +14290,7 @@ el("batch-list").addEventListener("click", (ev) => {
   if (running) {
     abort = true;
     invoke("stop_verify").catch(() => {});
+    if (rereading) invoke("stop_batch", { lane: "walk" }).catch(() => {});
     if (exporting) el("out-state").textContent = t("out.aborting");
   }
   renderBatch();
@@ -14353,7 +14500,11 @@ async function walkQueue() {
             job.state = "error";
             job.note = t("batch.refused");
           } else {
-            const bad = list.filter((c) => c.out.state === "error").length + unread;
+            // And a row of the list that the run's own weighing found moved
+            // and could not read again (`restamp`): left out of the run, not
+            // written, and no more "done" than one that was never read.
+            const lost = list.filter((c) => c.state === "error" && c.out.state !== "error").length;
+            const bad = list.filter((c) => c.out.state === "error").length + unread + lost;
             const good = list.filter((c) => c.out.state === "done").length;
             job.state = bad ? "error" : "done";
             job.note = bad

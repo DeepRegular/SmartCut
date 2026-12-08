@@ -934,7 +934,10 @@ fn looked_in(tail: &[u8]) -> Option<(u8, u64, i64, u32)> {
 static HELD_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 static HELD_AT: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
 
-fn held_in(dir: &Path) {
+/// Learnt from [`cache_path`]; said outright by a caller that knows its
+/// folder before it asks for any index's name (the window, at its start:
+/// the list's first outline parses a row before its first walk does).
+pub fn held_in(dir: &Path) {
     let mut dirs = HELD_DIRS.lock().unwrap_or_else(|e| e.into_inner());
     if !dirs.iter().any(|d| d == dir) && dirs.len() < 16 {
         dirs.push(dir.to_path_buf());
@@ -1043,6 +1046,13 @@ pub(crate) fn read_back(at: &Path) -> (bool, bool, bool) {
 /// of this version that reads, of one recording, made from a recording of
 /// this length; added at its end, where no version reads.
 ///
+/// **And one that says something else there**: a look by other rules (a
+/// later version raising [`crate::restamp::CAT_RULES`] met every index this
+/// one told, and passed over them all, looking at every file in every process
+/// for good), or of the file at another time (an index carried to another
+/// machine with its recording, whose times are kept to another precision).
+/// Told again after what it said: only the last is read.
+///
 /// **Its time is left as it was.** The command line takes a `--seek-index`
 /// older than the recording for one of a recording made again under the
 /// same name, and makes it again; and this runs at the open's first parse,
@@ -1051,28 +1061,36 @@ pub(crate) fn read_back(at: &Path) -> (bool, bool, bool) {
 /// (another process can rename an index of its own over it meanwhile: one
 /// that is not the file read is left alone), and an index whose time cannot
 /// be set -- a share that refuses it to whoever does not own the file -- is
-/// not told at all: looked at in every process, as 0.9.7 did.
+/// not told at all: looked at in every process, as 0.9.7 did. Asked before
+/// the index is read: one that cannot be written to (a read-only file, a
+/// share refusing the time) was read whole in every process for nothing.
 pub(crate) fn mark_looked(file: &Path, meta: &std::fs::Metadata) {
     let Ok(mtime) = meta.modified() else { return };
     let Some(mark) = looked_bytes(meta.len(), mtime) else { return };
+    let says = looked_in(&mark);
     for at in held_for(file, meta) {
-        if !at.is_file() || tail_of(&at).is_some_and(|t| looked_in(&t).is_some()) {
+        if !at.is_file() || tail_of(&at).is_some_and(|t| looked_in(&t) == says) {
             continue;
         }
-        let Ok(read) = std::fs::metadata(&at) else { continue };
-        let Ok(ix) = SeekIndex::load(&at) else { continue };
-        // Not on one written before the sets went with it (0.8.51 and
-        // before): the bytes after its identity are where those read the sets.
-        if !ix.sets_written || ix.joined.is_some() || ix.identity.is_some_and(|(len, _)| len != meta.len()) {
-            continue;
-        }
-        let _ = std::fs::OpenOptions::new().append(true).open(&at).and_then(|mut f| {
+        // Read as well: on Windows a handle opened to append alone holds no
+        // right to read the file's attributes, which its length and time are.
+        let _ = std::fs::OpenOptions::new().read(true).append(true).open(&at).and_then(|mut f| {
             let opened = f.metadata()?;
             let was = opened.modified()?;
+            f.set_modified(was)?;
+            // The file read is the one open, as far as its length and time
+            // tell: renamed over meanwhile, it is left alone.
+            let Ok(ix) = SeekIndex::load(&at) else { return Ok(()) };
+            let read = std::fs::metadata(&at)?;
             if opened.len() != read.len() || read.modified().ok() != Some(was) {
                 return Ok(());
             }
-            f.set_modified(was)?;
+            // Not on one written before the sets went with it (0.8.51 and
+            // before): the bytes after its identity are where those read the
+            // sets.
+            if !ix.sets_written || ix.joined.is_some() || ix.identity.is_some_and(|(len, _)| len != meta.len()) {
+                return Ok(());
+            }
             let wrote = std::io::Write::write_all(&mut f, &mark);
             let kept = f.set_modified(was);
             wrote.and(kept)
@@ -1565,5 +1583,34 @@ mod tests {
         assert_eq!(as_opened(&name), Some(identity(&name)));
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    /// **An index that says another look than this version's is told
+    /// again**, once, its time kept: one told by rules a later version left
+    /// behind, or of the file at another time.
+    #[test]
+    fn another_look_said_is_told_again_once() {
+        let dir = std::env::temp_dir().join(format!("smartcut-scix-told-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("rec.ts");
+        std::fs::write(&rec, vec![0x47u8; 4096]).unwrap();
+        let meta = std::fs::metadata(&rec).unwrap();
+        let at = dir.join("rec.scix");
+        saved_as_before(&at, meta.len());
+        let mut other = looked_bytes(meta.len(), meta.modified().unwrap()).unwrap();
+        other[1] = crate::restamp::CAT_RULES.wrapping_add(1);
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&at).unwrap(), &other).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&at).unwrap().set_modified(then).unwrap();
+        held_at(&rec, &at);
+        assert!(!vouches(&rec, meta.len(), meta.modified().unwrap()));
+        mark_looked(&rec, &meta);
+        assert!(vouches(&rec, meta.len(), meta.modified().unwrap()));
+        let told = std::fs::metadata(&at).unwrap();
+        assert_eq!(told.modified().unwrap(), then);
+        // Read as every version reads it, and told no more.
+        assert_eq!(read_back(&at), (true, false, false));
+        mark_looked(&rec, &meta);
+        assert_eq!(std::fs::metadata(&at).unwrap().len(), told.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

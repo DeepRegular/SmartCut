@@ -3609,6 +3609,32 @@ fn run_range(frames: &[Decoded], edge: i64, is_head: bool, reach: i64) -> Option
         // for at all, and there is nothing to write.
         None if !is_head && at >= last.first + last.len() as i64 => frames.len() - 1,
         None if is_head && at < frames[0].first => 0,
+        // **An edge between two frames, where a fade runs in from it.** A
+        // clock in milliseconds (Matroska) rounds each frame's start, so
+        // AAC's 21.33 ms frames leave a few samples between some of them, and
+        // an edge on a whole millisecond can fall there: a join's fade-out
+        // at `--keep 2-8` of an .mkv ended on nothing, and the fade was left
+        // off. The frame beside the edge on the kept side stands in for the
+        // one it is in; with no fade there is nothing to trim, as before.
+        //
+        // **Only a gap shorter than a frame**, which is what rounding
+        // leaves. An edge inside a dropout (a call recording's sound gone
+        // for a second and a half, a range ending in that stretch) is not
+        // that: the frame before the hole lies wholly before the fade, and
+        // standing it in for the edge's frame faded it to silence.
+        None if reach > 0 => {
+            let after = frames.iter().position(|f| f.first > at)?;
+            let before = after.checked_sub(1)?;
+            let len = frames[before].len() as i64;
+            if frames[after].first - (frames[before].first + len) >= len {
+                return None;
+            }
+            if is_head {
+                after
+            } else {
+                before
+            }
+        }
         None => return None,
     };
     if reach <= 0 && straddler(frames, edge, is_head).is_none() {
@@ -3734,8 +3760,21 @@ fn patch_run(
     // opening a file is in the same position. That is where a fade in at the
     // head of a clip lands -- a range that begins at the recording's first
     // sample -- and it was doing nothing at all there.
-    let starts_track =
-        is_head && emit_first == 0 && frames.first().is_some_and(|f| f.first >= window.0);
+    //
+    // And where that first sample is stamped before the recording's zero, so
+    // the range opens inside the track's first frame: Matroska keeps AAC's
+    // priming as a frame at -21 ms (an `ffmpeg` or OBS .mkv), and the fade
+    // in at the head of a recording joined on from its first picture was
+    // left off, the frame the edge is in having none before it. **Only for a
+    // fade in at that edge**: with none, that frame is the head of the whole
+    // output (a range kept from a broadcast's first picture, its sound a few
+    // milliseconds ahead of it), and a fade at the range's other end alone
+    // had it written again from a cold encoder where 0.9.8 copied it.
+    let starts_track = is_head
+        && emit_first == 0
+        && frames
+            .first()
+            .is_some_and(|f| f.first >= window.0 || (f.first <= 0 && fades.head > 0));
     let lead = match emit_first.checked_sub(1) {
         Some(lead) => lead,
         None if starts_track && fades.any() => 0,
@@ -3937,7 +3976,15 @@ fn patch_run(
             continue;
         }
         let i = (k / size as i64) as usize + lead;
-        if i < emit_first || i > emit_last {
+        // **And the frame before a faded head**, which the run encodes as
+        // the silence before the range anyway: a writer whose sound has
+        // fallen behind by more than half a frame opens the range on it
+        // (the sound of the recording before a join ending short of where
+        // the next one's pictures begin), and copied it was 30 ms at full
+        // level in front of the fade-in (a dissolve between two .mkv).
+        // Looked up only where a range opens on it.
+        let opens_early = is_head && fades.head > 0 && i == lead && lead + 1 == emit_first;
+        if (i < emit_first && !opens_early) || i > emit_last {
             continue;
         }
         let bytes = match framing {
@@ -4434,6 +4481,35 @@ mod tests {
         let (first, last) = run_range(&frames, 20 * 1024, false, 4096).expect("a run");
         assert_eq!(last, 19);
         assert!(first <= 15, "the fade reaches four frames back, got {first}");
+    }
+
+    #[test]
+    fn a_fade_from_an_edge_between_two_frames_still_runs() {
+        // A millisecond clock: AAC frames 1024 samples long, each starting on
+        // a whole millisecond at 48 kHz, leave a few samples between some.
+        let frames: Vec<Decoded> =
+            (0..40).map(|i| decoded(((i * 1024) as f64 / 48.0).round() as i64 * 48, 1024)).collect();
+        // The edge in one of those gaps.
+        let gap = (10..30)
+            .find(|&i| frames[i - 1].first + 1024 < frames[i].first)
+            .expect("a gap");
+        let edge = frames[gap].first;
+        assert_eq!(run_range(&frames, edge, false, 0), None);
+        let (first, last) = run_range(&frames, edge, false, 4096).expect("a fade-out");
+        assert_eq!(last, gap - 1);
+        assert!(first + 4 <= last);
+        let (first, last) = run_range(&frames, edge - 1, true, 4096).expect("a fade-in");
+        assert_eq!(first, gap);
+        assert!(last >= first + 4);
+        // Without a fade there is nothing to trim, as before.
+        assert_eq!(run_range(&frames, edge - 1, true, 0), None);
+        // An edge inside a dropout -- a gap of a frame or more -- is not
+        // a rounding gap: nothing stands in for it, as before.
+        let mut holed: Vec<Decoded> = (0..20).map(|i| decoded(i * 1024, 1024)).collect();
+        holed.extend((20..40).map(|i| decoded(i * 1024 + 72_000, 1024)));
+        let inside = 20 * 1024 + 30_000;
+        assert_eq!(run_range(&holed, inside, false, 4096), None);
+        assert_eq!(run_range(&holed, inside, true, 4096), None);
     }
 
     #[test]

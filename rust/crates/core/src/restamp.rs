@@ -472,6 +472,11 @@ const CAT_HOLD: usize = 3;
 /// stretch are measured.
 const CAT_SANE: (i64, i64) = (-90_000, 5 * 90_000);
 
+/// How many units a picture or sound PID has to begin in [`whole`]'s read
+/// for its span to say where a recording on it begins and ends: a second of
+/// pictures or of sound, which no packet damage makes of a PID.
+const CAT_MOVE_UNITS: u32 = 48;
+
 /// How many runs of PIDs [`whole`] keeps to say what lies between two leaps
 /// of the clock: a few for each reference off the clock, which an ordinary
 /// recording sends a handful of.
@@ -674,6 +679,12 @@ fn sample_on(s: &mut Stream, at: u64) -> (Sample, Option<u16>, Vec<(u16, Kind)>)
 fn carriers(s: &Stream, at: u64, buf: &[u8]) -> Vec<(u16, Kind)> {
     let mut out: Vec<(u16, Kind)> = Vec::new();
     for (_, ts) in s.packets(at, buf).map_while(|p| p) {
+        // Not a packet the receiver marked damaged: its PID can be another
+        // than it was sent on, and a look in a dropout that met only that
+        // one read the whole file in every process.
+        if ts[1] & 0x80 != 0 {
+            continue;
+        }
         if let Some((_, _, kind)) = stamp_in(ts) {
             let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
             if kind != Kind::Other && !out.contains(&(pid, kind)) && out.len() < 64 {
@@ -1025,6 +1036,10 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     // `leaps` below.
     let mut leaps: Vec<u64> = Vec::new();
     let mut stamped: Vec<(u16, Kind, u64, u64)> = Vec::new();
+    // And every picture and sound PID's first and last stamp in the file,
+    // whatever clock it was sent with, and how many it sent: see `moves`
+    // below.
+    let mut spans: Vec<(u16, Kind, u64, u64, u32)> = Vec::new();
     // And each picture and sound PID's stamps on the clock they were sent
     // with, once per run of bytes from one reference off the clock to the
     // next (where it was first met in it, and how many times): what lies
@@ -1106,6 +1121,15 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                 // of every cut as before. Judged by the reference met last,
                 // the one before's, they are seconds or hours off.
                 if kind != Kind::Other {
+                    match spans.iter().position(|k| k.0 == pid && k.1 == kind) {
+                        _ if ts[1] & 0x80 != 0 => {}
+                        Some(i) => {
+                            spans[i].3 = at;
+                            spans[i].4 = spans[i].4.saturating_add(1);
+                        }
+                        None if spans.len() < 64 => spans.push((pid, kind, at, at, 1)),
+                        None => {}
+                    }
                     match stamped.iter().position(|k| k.0 == pid && k.1 == kind) {
                         Some(i) => {
                             stamped[i].3 = at;
@@ -1429,8 +1453,47 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
             }
         }
     }
+    // **Or where the pictures, or the sound, move to other streams with no
+    // leap of the clock to say so**: two channels a broadcaster sends on one
+    // clock (two of its channels' references within a few hundredths of a
+    // second of each other all week), recorded back to back on other PIDs
+    // and joined, step by no more than the margins of the two reservations
+    // -- a second or two back, or less than one on -- which is read as one
+    // clock, above, and every cut kept the first channel's streams alone:
+    // the later recording left out without a word. Where every PID of a
+    // kind that sent a run of units ([`CAT_MOVE_UNITS`]) ends before the
+    // first of another begins, the file holds two recordings one after the
+    // other, whatever the clock did between them. A track that comes and
+    // goes while the main one runs on (a second audio, a described-video
+    // track) lies inside the main one's span; a packet whose PID reception
+    // damage changed sends no run.
+    let moves = || -> Option<Cat> {
+        for (what, kind) in [("pictures", Kind::Picture), ("sound", Kind::Sound)] {
+            let mut runs: Vec<(u64, u64, u16)> =
+                spans.iter().filter(|k| k.1 == kind && k.4 >= CAT_MOVE_UNITS).map(|k| (k.2, k.3, k.0)).collect();
+            runs.sort_unstable();
+            let mut reach = 0u64;
+            for (i, &(first, last, _)) in runs.iter().enumerate() {
+                if i > 0 && first > reach {
+                    let name = |mut p: Vec<u16>| {
+                        p.sort_unstable();
+                        p.iter().map(|p| format!("0x{p:04x}")).collect::<Vec<_>>().join(", ")
+                    };
+                    return Some(Cat::Tangled(format!(
+                        "the clock of the pictures goes back, or leaps forward, by too little to tell at \
+                         byte {first}, where a recording begins that carries its {what} on other streams \
+                         ({}) than the one before it ({}), so a cut would keep only one of them",
+                        name(runs[i..].iter().map(|r| r.2).collect()),
+                        name(runs[..i].iter().map(|r| r.2).collect()),
+                    )));
+                }
+                reach = reach.max(last);
+            }
+        }
+        None
+    };
     if stretches.len() < 2 {
-        return Cat::One;
+        return moves().unwrap_or(Cat::One);
     }
     // **Each recording carries its own streams**, and a cut carries the ones
     // the first names: two stations' recordings joined, or a camera's with a
@@ -1464,6 +1527,11 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                 name(first),
             ));
         }
+    }
+    // A step too small to tell the two sides apart by, inside a stretch
+    // (above), after the larger ones are answered.
+    if let Some(moved) = moves() {
+        return moved;
     }
     // **Or carries them coded another way under the same PID**: `cat` of an
     // H.264 file and an MPEG-2 one, both written with ffmpeg's PIDs. The
@@ -2074,7 +2142,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
     }
     let Some(mut s) = stream(path, len) else { return Cat::One };
     if len <= CAT_WHOLE {
-        return whole(&mut s);
+        return whole_noted(path, &mut s);
     }
     // The head: its clock, whether it goes back inside it, and its pace.
     let Ok(head) = s.read(0, CAT_HEAD) else { return Cat::One };
@@ -2086,7 +2154,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
     // damage made every parse read the whole file.
     let first = steady(&first);
     if goes_back(&first) {
-        return whole(&mut s);
+        return whole_noted(path, &mut s);
     }
     let Some(&(at0, p0)) = first.first() else { return Cat::One };
     let pace = first.last().and_then(|&(at1, p1)| {
@@ -2118,7 +2186,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
                     tail > at1 && (tail - at1) as f64 / pace * TICK > (back + WRAP / 2) as f64
                 });
                 if back < -CAT_BACK && !ahead {
-                    return whole(&mut s);
+                    return whole_noted(path, &mut s);
                 }
                 // **Or where the end's clock comes on another PID than the
                 // head's**: two stations' recordings joined, the later one's
@@ -2132,7 +2200,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
                 // recording measured changes either within itself, so an
                 // ordinary one is not read whole for it.
                 if head_pid.is_some_and(|h| end_pid.is_some_and(|e| e != h)) || moved(&end_carries) {
-                    return whole(&mut s);
+                    return whole_noted(path, &mut s);
                 }
                 far = ahead;
             }
@@ -2172,7 +2240,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
     let mut every = true;
     for (seen, carries) in samples(path, &s, &places, short) {
         if moved(&carries) {
-            return whole(&mut s);
+            return whole_noted(path, &mut s);
         }
         if !short {
             every &= !matches!(seen, Sample::Unreadable);
@@ -2183,7 +2251,7 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
             Sample::Nothing => {}
             Sample::Clock(v) => {
                 if last.is_some_and(|l| apart(v, l) < -CAT_BACK) {
-                    return whole(&mut s);
+                    return whole_noted(path, &mut s);
                 }
                 last = Some(v);
             }
@@ -2191,6 +2259,32 @@ fn read_for_joins_looked(path: &std::path::Path, len: u64, looked: &mut bool) ->
     }
     *looked = every;
     Cat::One
+}
+
+/// [`whole`], from [`cat_of`]'s look, noting a file it finds one recording
+/// in as [`confirm`] does: the walk of the same open can ask again
+/// ([`confirm`], [`confirm_between`]), and read the whole file a second time
+/// for the same answer.
+fn whole_noted(path: &std::path::Path, s: &mut Stream) -> Cat {
+    // **As the file was when the read began**, and only where that is all
+    // the read covers: a recording still being written is longer once the
+    // read is over, and noted then, a look of [`confirm_between`] at bytes
+    // this read never reached was passed over as read.
+    let before = std::fs::metadata(path).ok().filter(|m| m.len() == s.len);
+    let found = whole(s);
+    if found == Cat::One {
+        if let Some(meta) = before {
+            let stamp = (path.to_path_buf(), meta.len(), meta.modified().ok());
+            let mut read = READ_WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+            if !read.contains(&stamp) {
+                if read.len() >= 64 {
+                    read.remove(0);
+                }
+                read.push(stamp);
+            }
+        }
+    }
+    found
 }
 
 /// Take the table an index made of `path` was read through, where this
@@ -2363,14 +2457,40 @@ pub fn confirm_between(path: &std::path::Path, places: &[u64]) -> Option<Cat> {
     let stamp = (path.to_path_buf(), meta.len(), meta.modified().ok());
     {
         let mut looked = LOOKED_BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if looked.contains(&stamp) {
-            return None;
+        if looked.iter().any(|k| k.0 == stamp) {
+            // **Asked again, maybe while the first look is still reading**:
+            // the list's walk of a row and the editor's open of it can reach
+            // here at the same moment, and the second, answered `None`
+            // while the first read the file whole, opened the recording as
+            // one -- its middle left out -- where the first refused it.
+            // The first one's answer, once it has one.
+            while looked.iter().any(|k| k.0 == stamp && k.1) {
+                looked = BETWEEN_DONE.wait(looked).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(looked);
+            let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            return kept
+                .iter()
+                .find(|k| k.0 == stamp.0 && (k.1, k.2) == (stamp.1, stamp.2) && k.3 != Cat::One)
+                .map(|k| k.3.clone());
         }
         if looked.len() >= 1024 {
             looked.remove(0);
         }
-        looked.push(stamp.clone());
+        looked.push((stamp.clone(), true));
     }
+    /// Says the look is over however it ends.
+    struct Over(Stamp);
+    impl Drop for Over {
+        fn drop(&mut self) {
+            let mut looked = LOOKED_BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for k in looked.iter_mut().filter(|k| k.0 == self.0) {
+                k.1 = false;
+            }
+            BETWEEN_DONE.notify_all();
+        }
+    }
+    let _over = Over(stamp.clone());
     // Nor where [`confirm`] has read it whole already and found one
     // recording: the same read would say the same.
     if READ_WHOLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&stamp) {
@@ -2404,8 +2524,10 @@ pub fn confirm_between(path: &std::path::Path, places: &[u64]) -> Option<Cat> {
     Some(found)
 }
 
-/// The files [`confirm_between`] has looked at in this process.
-static LOOKED_BETWEEN: std::sync::Mutex<Vec<Stamp>> = std::sync::Mutex::new(Vec::new());
+/// The files [`confirm_between`] has looked at in this process, each with
+/// whether it is looking at it still, and the signal that a look is over.
+static LOOKED_BETWEEN: std::sync::Mutex<Vec<(Stamp, bool)>> = std::sync::Mutex::new(Vec::new());
+static BETWEEN_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// How much of what comes before the place [`confirm`] is handed it reads
 /// whole for a reference ahead of the clock there, and how much after it for
@@ -3372,6 +3494,50 @@ mod tests {
         assert!(matches!(cat_of_bytes("pids", &both), Cat::Tangled(w) if w.contains("pictures")));
     }
 
+    /// **Two channels a broadcaster sends on one clock**, recorded back to
+    /// back on other PIDs and joined: the step is no more than the margins,
+    /// read as one clock -- and the later recording was left out of every
+    /// cut. On the same streams it is still one recording.
+    #[test]
+    fn channels_on_one_clock_on_other_streams_are_refused() {
+        let other = |mut b: Vec<u8>| {
+            for k in (0..b.len()).step_by(188) {
+                if b[k + 2] == 0x00 {
+                    b[k + 2] = 0x11;
+                }
+            }
+            b
+        };
+        let end = 126_000 + 300 * 3_000;
+        for (step, name) in [(45_000i64, "on"), (-180_000, "back"), (0, "meet")] {
+            let mut both = recording(126_000, 300);
+            both.extend(other(recording(end + step, 200)));
+            let found = cat_of_bytes(&format!("clock-{name}"), &both);
+            assert!(matches!(&found, Cat::Tangled(w) if w.contains("too little") && w.contains("0x0111")), "{name}: {found:?}");
+            let mut same = recording(126_000, 300);
+            same.extend(recording(end + step, 200));
+            assert!(!matches!(cat_of_bytes(&format!("same-{name}"), &same), Cat::Tangled(_)), "{name}");
+        }
+        // A second sound for a while, the main one running on: one recording.
+        let mut one = recording(126_000, 300);
+        let mut mid = recording(end, 100);
+        for k in (0..mid.len()).step_by(188) {
+            if mid[k + 2] == 0x01 {
+                mid[k + 2] = 0x02;
+            }
+        }
+        let mut with = Vec::new();
+        for (a, b) in mid.chunks(188).zip(recording(end, 100).chunks(188)) {
+            with.extend_from_slice(b);
+            if a[2] == 0x02 {
+                with.extend_from_slice(a);
+            }
+        }
+        one.extend(with);
+        one.extend(recording(end + 100 * 3_000, 100));
+        assert_eq!(cat_of_bytes("second-sound", &one), Cat::One);
+    }
+
     /// And so can they where the later one's clock is ahead: read as one
     /// recording paused, the later one was left out of every cut. A leap on
     /// the same streams is still a pause.
@@ -3477,10 +3643,27 @@ mod tests {
         let found = confirm_between(&file, &[(at / 2) as u64]);
         assert_eq!(found, None);
         // Asked once a file in a process.
-        LOOKED_BETWEEN.lock().unwrap().retain(|k| k.0 != file);
+        LOOKED_BETWEEN.lock().unwrap().retain(|k| k.0 .0 != file);
         let found = confirm_between(&file, &[(at + middle.len() / 2) as u64]);
-        let _ = std::fs::remove_file(&file);
         assert!(matches!(found, Some(Cat::Tangled(w)) if w.contains("leaps forward")));
+        // Two opens asking at the same moment both have the answer: the
+        // second waits for the first's look rather than reading on as one.
+        LOOKED_BETWEEN.lock().unwrap().retain(|k| k.0 .0 != file);
+        KEPT.lock().unwrap().retain(|k| k.0 != file);
+        let go = std::sync::Barrier::new(2);
+        let both: Vec<Option<Cat>> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        go.wait();
+                        confirm_between(&file, &[(at + middle.len() / 2) as u64])
+                    })
+                })
+                .collect();
+            all.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let _ = std::fs::remove_file(&file);
+        assert!(both.iter().all(|f| matches!(f, Some(Cat::Tangled(w)) if w.contains("leaps forward"))), "{both:?}");
     }
 
     /// A recording on other streams longer than the furthest look back

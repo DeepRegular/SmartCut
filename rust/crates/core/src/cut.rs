@@ -9820,6 +9820,38 @@ mod mpeg4_vol_tests {
     }
 }
 
+/// **The same answers with the Dolby Vision left out**, for pictures that
+/// carry no RPU of their own: a transition's (made here, out of one picture
+/// or two), a reel written afresh into a Dolby Vision master's shape, and the
+/// seams of a joined reel whose stream declares none. libx265 opened to write
+/// Dolby Vision wants each picture's metadata and stopped the cut at the first
+/// picture without it ("Invalid data found when processing input"); every
+/// join of an iPhone's HDR clip with a transition, or with a clip of another
+/// shape, ended there. Those pictures are the base layer under the Dolby
+/// Vision instead, as at a seam where the encoder refuses it.
+fn without_dovi(s: &Signalling) -> Signalling {
+    let mut plain = s.clone();
+    plain.dovi = false;
+    // And not handed over either: left there, libx265's own default turns
+    // Dolby Vision on from it. See [`signalling_of`].
+    plain
+        .side
+        .retain(|(kind, _)| *kind != ff::ffi::AVFrameSideDataType::AV_FRAME_DATA_DOVI_METADATA);
+    plain
+}
+
+/// Said where [`without_dovi`] is used, once for each recording: the same
+/// thing the notes of [`signalling_of`] say where the encoder refuses Dolby
+/// Vision, which these pictures lose as quietly otherwise.
+fn say_without_dovi(path: &str) {
+    crate::note_once(format!(
+        "note: {path}: the pictures written afresh from it here (a transition, a recording of \
+         another shape or colour than the master, or one without Dolby Vision of its own) carry \
+         no Dolby Vision RPU, so the Dolby Vision stops for those pictures and a player shows \
+         their base layer; copied pictures keep whatever RPUs they have."
+    ));
+}
+
 /// Build an encoder whose output splices onto the copied pictures.
 ///
 /// Each candidate from [`encoders_for`] is tried in turn, because an encoder
@@ -11081,6 +11113,18 @@ fn reencode_segment(
     let stream = ictx.stream(ist_index).unwrap();
     let in_tb = f64::from(stream.time_base());
     let params = stream.parameters();
+    // A joined reel whose stream declares no Dolby Vision, under a master
+    // that does: its pictures bring no RPU to write. See [`without_dovi`].
+    // The master itself declares it wherever `dovi` is set (see
+    // [`signalling_of`]), and is told what it always was.
+    let plain_seams;
+    let signalling = if ctx.signalling.dovi && !declares_dovi(&params) {
+        plain_seams = without_dovi(ctx.signalling);
+        say_without_dovi(&src.path);
+        &plain_seams
+    } else {
+        ctx.signalling
+    };
     let fd = src.video.frame_duration();
     let field = ctx.grid.unit();
     // A range bound often lands exactly on a picture's timestamp. Compare
@@ -11129,7 +11173,7 @@ fn reencode_segment(
             Pictures::open_into(video, bit_rate, params, opts, signalling)
         }
     };
-    let mut encoder = open_pictures(&params, &src.video, ctx.signalling)?;
+    let mut encoder = open_pictures(&params, &src.video, signalling)?;
     // **The pictures' own shape, where it is not the record's.** Two encodes
     // spliced into one transport stream (`ffmpeg -f concat -c copy`) can
     // differ in chroma format or depth, and the record is the first one's:
@@ -11317,7 +11361,7 @@ fn reencode_segment(
                 let config = vol_fed.iter().rev().find(|(at, _)| *at <= t + tol).and_then(|(_, c)| c.as_ref());
                 if let Some(config) = config {
                     let own = with_mpeg4_config(&params, config);
-                    encoder = open_pictures(&own, &src.video, ctx.signalling)?;
+                    encoder = open_pictures(&own, &src.video, signalling)?;
                     vol_params = Some(own);
                 }
             }
@@ -11364,7 +11408,7 @@ fn reencode_segment(
                 let record_sar = unsafe { (*params.as_ptr()).sample_aspect_ratio };
                 let new_aspect = !new_size
                     && matches!(src.video.codec.as_str(), "mpeg2video" | "h264" | "hevc")
-                    && restated_sar(ctx.signalling, &src.video.codec, record_sar, src.video.width, src.video.height)
+                    && restated_sar(signalling, &src.video.codec, record_sar, src.video.width, src.video.height)
                         .is_none()
                     && own_sar.num > 0
                     && own_sar.den > 0
@@ -11438,7 +11482,7 @@ fn reencode_segment(
                     }
                     // Nor the record's aspect to restate, nor its MPEG-2 rate
                     // and buffer: those are the other part's.
-                    let mut told = ctx.signalling.clone();
+                    let mut told = signalling.clone();
                     if new_aspect {
                         // The copy keeps its own aspect, and so does this.
                         told.restate_sar = None;

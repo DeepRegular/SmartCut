@@ -983,6 +983,11 @@ fn swap_folder(root: &Path, new: &Path) -> Result<(), String> {
 /// The names at the top of the tar.gz's folder, in every release so far: the
 /// release's, never the user's. A release that adds a name at the top adds it
 /// here too, or its old copy is left aside at every update (kept, not lost).
+/// But a name added here is also removed from what an OLDER release's swap
+/// left aside: a user's own file of that name in the old folder clashed with
+/// the new release's and stayed aside (`keep_theirs`), and the first start of
+/// the release that lists it would remove it. So the top of the folder does
+/// not change between releases.
 const TAR_TOP: [&str; 5] = ["LICENSE", "README.txt", "app", "smartcut", "smartcut-cli"];
 
 fn is_release_name(name: &std::ffi::OsStr) -> bool {

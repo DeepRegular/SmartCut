@@ -253,6 +253,38 @@ fn pictures_afresh(
     let mut untimed = crate::preview::Untimed::knowing(&src.video, &params);
     // See [`crate::cut::Mpeg4LeadingB`].
     let mut leading_b = crate::cut::Mpeg4LeadingB::new(&params);
+    // **No Dolby Vision for pictures that bring no RPU.** A transition's are
+    // made here, and a reel of another shape is scaled or converted into a
+    // frame of its own; neither carries the metadata a Dolby Vision encoder
+    // wants with every picture, and the cut stopped at the first of them. A
+    // reel of the master's own size and format that declares Dolby Vision
+    // hands its pictures over as they were decoded, RPUs and all, and is
+    // written as it always was. See [`without_dovi`].
+    //
+    // Nor a reel whose matrix or range is not the master's: [`reshape`]
+    // converts every one of its pictures into a frame of its own as well. A
+    // profile 5 or 8.2 reel joined onto an iPhone's 8.4 at the same size
+    // stopped the cut there, as the transition did. The matrix as
+    // [`matrices`] reads it for `reshape` (an unstated one by the picture's
+    // size, BT.2020's two as one): compared as numbers, a reel stating none
+    // beside a master stating the one that size reads as lost its RPUs with
+    // its pictures passed through unchanged.
+    let plain;
+    let signalling = if ctx.signalling.dovi
+        && (retouch.is_some()
+            || !declares_dovi(&params)
+            || unsafe { (*params.as_ptr()).format != (*into.params.as_ptr()).format }
+            || (src.video.width, src.video.height) != (into.video.width, into.video.height)
+            || crate::conform::read_matrix(src.video.shape.matrix, src.video.width, src.video.height)
+                != crate::conform::read_matrix(into.video.shape.matrix, into.video.width, into.video.height)
+            || src.video.shape.full_range() != into.video.shape.full_range())
+    {
+        plain = without_dovi(ctx.signalling);
+        say_without_dovi(&src.path);
+        &plain
+    } else {
+        ctx.signalling
+    };
 
     let mut decoder = crate::video_decoder(params)?;
     // Which masters lay a reel's pictures at their own instants; see below.
@@ -276,7 +308,7 @@ fn pictures_afresh(
         into.bit_rate,
         into.params,
         opts,
-        ctx.signalling,
+        signalling,
     )?;
     // A master whose container reported the field order of a first picture
     // that happened to be film is encoded progressive, and libavcodec then

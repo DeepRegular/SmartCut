@@ -1447,8 +1447,15 @@ fn run() -> Result<()> {
     // Where the open may find what the look at a large transport stream
     // found last time (`seek_index::held_at`): told before anything parses
     // the recording.
+    // Under the name the open looks under (`Input::parse`): a recording
+    // named `file:a.ts` is looked at as `a.ts`, and under the name as typed
+    // its index was never found, so the 64 places were paid at every run.
     if let Some(ix) = &seek_index {
-        smartcut_core::seek_index::held_at(std::path::Path::new(&input), std::path::Path::new(ix));
+        let ix = std::path::Path::new(ix);
+        smartcut_core::seek_index::held_at(std::path::Path::new(&input), ix);
+        if let Some(file) = input.strip_prefix("file:").filter(|f| std::path::Path::new(f).is_file()) {
+            smartcut_core::seek_index::held_at(std::path::Path::new(file), ix);
+        }
     }
     // The still laid over a crossing is read the same way, and only once the
     // first crossing is written: a name that was mistyped, or a share named

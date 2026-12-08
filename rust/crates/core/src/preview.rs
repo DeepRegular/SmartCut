@@ -2772,9 +2772,12 @@ fn off_stretch(t: f64, since: Option<f64>, stop: Option<f64>, quarter: f64, tol:
 /// first entry picture there, and the scene differences were measured from
 /// it, in the clock no cut writes (a CS channel's SD cat, about 0.6 s of
 /// such pictures).
-/// The same instant as the seam's on every other join: a recorder's seam is
-/// not looked at, and on a dropped overlap the open did not move, the first
-/// entry point is the seam's.
+/// The seam's own instant on a join that dropped no overlap, and on a
+/// recorder's seam, which is not looked at. On a dropped overlap the open did
+/// not move it is still the first entry point at or past the seam -- which
+/// need not be on the seam: the GOP the later recording was cut into can end
+/// a second or more past it -- and so where [`Source::unwritten`] ends the
+/// hole.
 fn stretch_begins(src: &Source) -> Vec<f64> {
     let found = src.joins.iter().any(|j| j.ends < j.time) && src.input.found_joined().is_some();
     begins_of(&src.joins, &src.points, found, src.video.frame_duration())

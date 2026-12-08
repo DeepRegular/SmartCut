@@ -184,6 +184,10 @@ pub struct Input {
     /// a folder rather than an image. Empty for everything else, which is
     /// every case where [`Input::file`] is the whole answer.
     pub parts: Vec<PathBuf>,
+    /// What [`cat`] said of the file when this was parsed, where it was
+    /// asked: [`Input::tangled`] answers from it rather than looking again.
+    /// `None` where it was not asked.
+    looked: Option<Option<String>>,
 }
 
 impl Input {
@@ -281,6 +285,7 @@ impl Input {
                 len: range.len,
             }),
             parts: Vec::new(),
+            looked: None,
         }))
     }
 
@@ -294,6 +299,7 @@ impl Input {
             file: PathBuf::from(spec),
             range: None,
             parts: Vec::new(),
+            looked: None,
         }
     }
 
@@ -365,7 +371,12 @@ fn joined(mut input: Input) -> Input {
 /// joined end to end ([`cat`]) is read through the table that puts them on
 /// one clock. Everything else comes back as it went in.
 fn cat_joined(mut input: Input) -> Input {
-    if let crate::restamp::Cat::Joined(table) = cat(&input) {
+    let found = cat(&input);
+    input.looked = Some(match &found {
+        crate::restamp::Cat::Tangled(why) => Some(why.clone()),
+        _ => None,
+    });
+    if let crate::restamp::Cat::Joined(table) = found {
         input.url = format!("{RESTAMP}{}{UNDER}{}", table.encode(), input.url);
     }
     input
@@ -415,7 +426,14 @@ impl Input {
     /// Why this recording cannot be cut as one, where it is transport streams
     /// joined end to end whose clocks cannot be told apart. See
     /// [`crate::restamp::Cat::Tangled`].
+    ///
+    /// **As the parse found it**, where it asked: a recording still being
+    /// written is longer by the time this is asked, and asked again, its
+    /// places were all looked at a second time for every open.
     pub fn tangled(&self) -> Option<String> {
+        if let Some(found) = &self.looked {
+            return found.clone();
+        }
         match cat(self) {
             crate::restamp::Cat::Tangled(why) => Some(why),
             _ => None,
@@ -2127,8 +2145,17 @@ fn open_with(
     // A broadcast recording -- the one kind of file opened with the deeper
     // probe -- is read through the copy of its head the last open kept. See
     // [`HeadReader`].
-    if probe == Some(DEEP_PROBE) && Path::new(url).is_file() {
-        return open_through_head(Path::new(url), &as_local(url), opts);
+    //
+    // **`file:` in front of a file too**, which is that file ([`Input::parse`]):
+    // opened by the protocol instead, its 32 MiB head was read again at every
+    // open, ~70 MB more a run than the same recording named bare.
+    if probe == Some(DEEP_PROBE) {
+        let local = Some(url)
+            .filter(|u| Path::new(u).is_file())
+            .or_else(|| url.strip_prefix("file:").filter(|r| Path::new(r).is_file()));
+        if let Some(local) = local {
+            return open_through_head(Path::new(local), &as_local(url), opts);
+        }
     }
     Ok(Demux::plain(input_stoppable(&as_local(url), opts)?))
 }
@@ -2985,6 +3012,7 @@ fn clip_sequence(spec: &str, base: &str, first: u64, last: u64) -> Result<Input>
             len: range.len,
         }),
         parts: Vec::new(),
+        looked: None,
     })
 }
 
@@ -3024,6 +3052,7 @@ fn dvd_title(spec: &str, base: &str, first: u64, last: u64) -> Result<Input> {
                     len: range.len,
                 }),
                 parts: Vec::new(),
+                looked: None,
             })
         }
         // On a folder they are nine files, and putting them back together is
@@ -3070,6 +3099,7 @@ fn dvd_title(spec: &str, base: &str, first: u64, last: u64) -> Result<Input> {
                 file: parts[0].0.clone(),
                 range: Some(range),
                 parts: parts.into_iter().map(|(p, _)| p).collect(),
+                looked: None,
             })
         }
     }
@@ -3595,6 +3625,7 @@ mod tests {
             file: path.clone(),
             range: Some(Range { at: 4, len: 11 }),
             parts: Vec::new(),
+            looked: None,
         };
         let mut r = input.open().unwrap();
         let mut buf = [0u8; 32];

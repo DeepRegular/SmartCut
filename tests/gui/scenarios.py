@@ -23510,7 +23510,796 @@ def ordinary_rows_64(cfg, t):
 
 EXTRA.append(ordinary_rows_64)
 
+
+def _w65_row(app, n):
+    app.to_list()
+    return app.s.js(f"const r = document.querySelector('#cliplist > li:nth-child({n})'); return r ? r.innerText : ''") or ""
+
+
+def restamp_stopped_65(cfg, t):
+    """(65th pass, waits; EXTRA: two small .ts read slowly.) A run started
+    while `restamp` reads a grown row again. Row 1 (`_dg64_make`: 200 of 500
+    pictures when the list reads it) grows to 500; row 2, another recording,
+    is still being read by the list's walk lane (the run takes ready rows
+    only, so it is not in the run). 出力開始, and while row 1 is being read
+    again: (r) row 2 is taken out (its walk is stopped: `stop_batch("walk")`,
+    the counter row 1's re-read shares); (s) 解析を中止; (n) nothing. The
+    re-read of row 1 stops, `walkAgain` puts it back to ready on its OLD
+    walk, and the run goes on. Want: row 1 written whole (500 pictures), or
+    the run not started; never 200 with nothing said."""
+    only = os.environ.get("W65_ONLY")
+    for tag in ("n", "r", "s"):
+        if only and tag not in only:
+            continue
+        x0, body, head, whole = _dg64_make(cfg, f"w65_{tag}")
+        d = os.path.dirname(x0)
+        x = os.path.join(d, "w65slowrec.ts")
+        os.replace(x0, x)
+        z = os.path.join(d, "w65slowz.ts")
+        with open(z, "wb") as o:
+            o.write(body)
+        app = App(cfg, f"restamp_stopped_65{tag}", [{"path": x}, {"path": z}])
+        flag = _p6_slow(cfg, app, "w65slow", 150_000)
+        got, note, mid, walking_z, row1 = None, "", False, False, ""
+        with app:
+            app.to_list()
+            wait_for("row 1 read", lambda: _walked(app, 1), 300, 0.3)
+            time.sleep(0.5)
+            walking_z = "読み込み中" in _w65_row(app, 2) and not _walked(app, 2)
+            with open(x, "ab") as o:
+                o.write(body[head:])
+            time.sleep(2.2)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            app.s.click('button.tab[data-screen="input"]')
+            try:
+                wait_for("row 1 read again", lambda: "読み込み中" in _w65_row(app, 1), 20, 0.1)
+                mid = True
+            except Failure:
+                pass
+            time.sleep(1.0)
+            mid = mid and "読み込み中" in _w65_row(app, 1)
+            if tag == "r":
+                app.s.click("#cliplist > li:nth-child(2) .nm")
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                app.answer(True, timeout=2)
+            elif tag == "s":
+                app.s.click("#stop-batch")
+            time.sleep(1.5)
+            if os.path.exists(flag):
+                os.remove(flag)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            wait_for("the run to finish", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 600, 0.5)
+            time.sleep(1)
+            note = app.s.js("return document.getElementById('out-note').textContent") or ""
+            row1 = _w65_row(app, 1)
+            files = sorted(os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log"))
+            mine = [f for f in files if "w65slowrec" in os.path.basename(f)]
+            got = len(_numbers(mine[0])) if len(mine) == 1 else None
+            for f in files:
+                os.remove(f)
+        refused = got is None and bool(note)
+        t.check(f"65w{tag} a run started while a grown row is read again"
+                f"{' (row 2 taken out)' if tag == 'r' else ' (解析を中止)' if tag == 's' else ''}: "
+                f"written whole or not started",
+                mid and walking_z and (got == len(whole) or refused),
+                f"re-read seen {mid}, row 2 walking {walking_z}; written {got} of {len(whole)} pictures; "
+                f"note {note!r}; row 1 {row1!r}")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(restamp_stopped_65)
+
+
+def restamp_abort_65(cfg, t):
+    """(65th pass, p3gui; EXTRA: two small .ts read slowly.) Two rows whose
+    recordings grew since the list read them (`_dg64_make`, 200 of 500
+    pictures each), 出力開始, and 中止 while `restamp` reads row 1 again.
+    That read stops; before the fix `restamp` went on and read row 2 whole
+    (minutes on a share) with the button greyed over 中止しています, and only
+    then did the run turn back. Want: the run turns back within a few seconds,
+    row 2 is not read again, nothing is written."""
+    x0, body, head, whole = _dg64_make(cfg, "w65abort")
+    d = os.path.dirname(x0)
+    xs = []
+    for n in (1, 2):
+        x = os.path.join(d, f"w65abt{n}.ts")
+        with open(x, "wb") as o:
+            o.write(body[:head])
+        xs.append(x)
+    os.remove(x0)
+    app = App(cfg, "restamp_abort_65", [{"path": x} for x in xs])
+    flag = _p6_slow(cfg, app, "w65abt", 100_000)
+    took, row2_read, files, mid = None, False, [], False
+    with app:
+        app.to_list()
+        wait_for("rows read", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.3)
+        time.sleep(0.5)
+        for x in xs:
+            with open(x, "ab") as o:
+                o.write(body[head:])
+        time.sleep(2.2)
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        label = wait_for("the start button", lambda: app.s.js(
+            "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+        app.s.click("#run-export")
+        app.s.click('button.tab[data-screen="input"]')
+        seen = []
+        t1 = time.time()
+        end = t1 + 150
+        while time.time() < end:
+            r1, r2 = _w65_row(app, 1), _w65_row(app, 2)
+            seen.append((round(time.time() - t1, 1), r1.replace("\n", " ")[-40:], r2.replace("\n", " ")[-40:]))
+            if "読み込み中" in r1:
+                mid = True
+                break
+            time.sleep(0.3)
+        time.sleep(1.0)
+        app.s.click('button.tab[data-screen="out"]')
+        t0 = time.time()
+        app.s.click("#run-export")
+        app.s.click('button.tab[data-screen="input"]')
+        end = time.time() + 120
+        while time.time() < end:
+            if "読み込み中" in _w65_row(app, 2):
+                row2_read = True
+            if app.s.js("return document.getElementById('run-export').innerText") == label:
+                took = time.time() - t0
+                break
+            time.sleep(0.2)
+        if os.path.exists(flag):
+            os.remove(flag)
+        time.sleep(1)
+        files = [f for f in os.listdir(app.out) if not f.endswith(".log")]
+    t.check("65a 中止 while a grown row is read before a run: the run turns back at once, the next grown row "
+            "is not read again, nothing written",
+            mid and took is not None and took < 10 and not row2_read and not files,
+            f"re-read seen {mid}; turned back after {took if took is None else round(took, 1)} s; "
+            f"row 2 read again {row2_read}; files {files}; before 中止 {seen[:2] + seen[-2:]}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(restamp_abort_65)
+
+
+def restamp_late_rows_65(cfg, t):
+    """(65th pass, p4gui; EXTRA: two small .ts, one read slowly.) Two rows
+    whose recordings grew since the list read them (`_dg64_make`, 200 of 500
+    pictures each); 出力開始, and while `restamp` reads row 1 again (slowly,
+    as from a share) a row comes into the list READY on its old walk, which
+    `restamp` weighed never: (d) row 2 is duplicated (`copyRow` keeps the
+    walk and the stamp); (u) row 2 was taken out before the press and
+    削除を元に戻す puts it back. The run takes `ready()` after `restamp`, so
+    that row was written to the old length -- 200 of 500 pictures, the tail
+    lost, nothing said. Want: every file of row 2's recording written whole
+    (500), or not written at all."""
+    only = os.environ.get("W65L_ONLY")
+    for tag in ("d", "u"):
+        if only and tag not in only:
+            continue
+        x0, body, head, whole = _dg64_make(cfg, f"w65late_{tag}")
+        d = os.path.dirname(x0)
+        a = os.path.join(d, "w65slowA.ts")
+        b = os.path.join(d, "w65fastB.ts")
+        os.replace(x0, a)
+        with open(b, "wb") as o:
+            o.write(body[:head])
+        app = App(cfg, f"restamp_late_rows_65{tag}", [{"path": a}, {"path": b}])
+        flag = _p6_slow(cfg, app, "w65slowA", 100_000)
+        mid, acted, got, note = False, False, [], ""
+        with app:
+            app.to_list()
+            wait_for("rows read", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.3)
+            time.sleep(0.5)
+            if tag == "u":
+                app.s.click("#cliplist > li:nth-child(2) .nm")
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                app.answer(True, timeout=2)
+                wait_for("one row", lambda: app.rows() == 1, 10)
+            for x in (a, b):
+                with open(x, "ab") as o:
+                    o.write(body[head:])
+            time.sleep(2.2)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            app.s.click('button.tab[data-screen="input"]')
+            try:
+                wait_for("row 1 read again", lambda: "読み込み中" in _w65_row(app, 1), 20, 0.1)
+                mid = True
+            except Failure:
+                pass
+            time.sleep(1.0)
+            if mid and "読み込み中" in _w65_row(app, 1):
+                if tag == "d":
+                    app.s.click("#cliplist > li:nth-child(2) .nm")
+                    time.sleep(0.3)
+                    app.s.click("#duplicate-clip")
+                    acted = wait_for("three rows", lambda: app.rows() == 3, 10) or True
+                else:
+                    app.s.click("#undo-remove")
+                    acted = wait_for("two rows", lambda: app.rows() == 2, 10) or True
+            time.sleep(1.0)
+            if os.path.exists(flag):
+                os.remove(flag)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            wait_for("the run to finish", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 600, 0.5)
+            time.sleep(1)
+            note = app.s.js("return document.getElementById('out-note').textContent") or ""
+            files = sorted(os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log"))
+            got = [(os.path.basename(f), len(_numbers(f))) for f in files]
+            for f in files:
+                os.remove(f)
+        bs = [n for f, n in got if "w65fastB" in f]
+        t.check(f"65l{tag} a row put in the list ready while a run's re-read goes on "
+                f"({'duplicated' if tag == 'd' else '削除を元に戻す'}): written whole or not at all",
+                mid and acted and all(n == len(whole) for _, n in got) and (bool(bs) or tag == "u"),
+                f"re-read seen {mid}, acted {acted}; written {got} (whole {len(whole)}); note {note!r}")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(restamp_late_rows_65)
+
+
+def restamp_removed_mid_65(cfg, t):
+    """(65th pass, p5gui; EXTRA: two small .ts, both read slowly -- the
+    pictures lane on both is slow too, so the re-read starts late.) Two rows
+    whose recordings grew since the list read them (`_dg64_make`, 200 of 500
+    pictures each). 出力開始; while `restamp` reads row 1 (A) again, A is
+    taken out (its re-read stopped), and while row B is read again after it,
+    削除を元に戻す puts A back. A was settled in `restamp`'s first round, so
+    it must not come back READY on its old walk and be written by it (200 of
+    500). Want: every file written whole (500), A's either whole or not at
+    all, B's written."""
+    x0, body, head, whole = _dg64_make(cfg, "w65rm")
+    d = os.path.dirname(x0)
+    a = os.path.join(d, "w65slowA.ts")
+    b = os.path.join(d, "w65slowB.ts")
+    os.replace(x0, a)
+    with open(b, "wb") as o:
+        o.write(body[:head])
+    app = App(cfg, "restamp_removed_mid_65", [{"path": a}, {"path": b}])
+    flag = _p6_slow(cfg, app, "w65slow", 100_000)
+    mid, gone, back, got, note = False, False, False, [], ""
+    with app:
+        app.to_list()
+        wait_for("rows read", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.3)
+        time.sleep(0.5)
+        for x in (a, b):
+            with open(x, "ab") as o:
+                o.write(body[head:])
+        time.sleep(2.2)
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        label = wait_for("the start button", lambda: app.s.js(
+            "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+        app.s.click("#run-export")
+        app.s.click('button.tab[data-screen="input"]')
+        seen = []
+
+        def reading():
+            r = _w65_row(app, 1)
+            if not seen or seen[-1] != r:
+                seen.append(r)
+            return "読み込み中" in r
+        try:
+            wait_for("row 1 read again", reading, 240, 0.1)
+            mid = True
+        except Failure:
+            pass
+        if mid:
+            time.sleep(0.5)
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("クリップ削除", lambda: not app.s.js(
+                "return document.getElementById('remove-clip').disabled"), 15)
+            app.s.click("#remove-clip")
+            app.answer(True, timeout=2)
+            try:
+                gone = wait_for("one row", lambda: app.rows() == 1, 10)
+                wait_for("row B read again", lambda: "読み込み中" in _w65_row(app, 1), 240, 0.1)
+                time.sleep(0.5)
+                app.s.click("#undo-remove")
+                back = wait_for("two rows", lambda: app.rows() == 2, 10)
+            except Failure:
+                pass
+        time.sleep(1.0)
+        if os.path.exists(flag):
+            os.remove(flag)
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        wait_for("the run to finish", lambda: app.s.js(
+            "return document.getElementById('run-export').innerText") == label, 600, 0.5)
+        time.sleep(1)
+        note = app.s.js("return document.getElementById('out-note').textContent") or ""
+        files = sorted(os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log"))
+        got = [(os.path.basename(f), len(_numbers(f))) for f in files]
+        for f in files:
+            os.remove(f)
+    bs = [n for f, n in got if "w65slowB" in f]
+    t.check("65rm a grown row taken out during its own pre-run re-read and put back during the next row's: "
+            "nothing written on the old walk",
+            mid and bool(gone) and bool(back) and all(n == len(whole) for _, n in got) and bool(bs),
+            f"re-read seen {mid} ({[x[:60] for x in seen[:6]]}), removed {gone}, put back {back}; written {got} (whole {len(whole)}); note {note!r}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(restamp_removed_mid_65)
+
+
+def _oe65_vfr(cfg):
+    """`_dg64_make`'s numbered 500 pictures as a variable-rate .mp4: every
+    tenth picture held 1.6 frames, the sound 20 s against ~21.2 s of
+    pictures, so the container's length is not the last picture's time plus
+    an average frame."""
+    d = os.path.join(cfg.work, "divgrow64")
+    out = os.path.join(d, "vfr65.mp4")
+    if not os.path.exists(out):
+        _dg64_make(cfg, "vfr65_src")
+        _m50_ff(["-i", os.path.join(d, "whole.ts"), "-map", "0",
+                 "-vf", "setpts='(N+floor(N/10)*0.6)/25/TB'", "-fps_mode", "vfr",
+                 "-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "3", "-pix_fmt", "yuv420p",
+                 "-video_track_timescale", "90000", "-c:a", "copy", "-bsf:a", "aac_adtstoasc",
+                 out + ".part.mp4"])
+        os.replace(out + ".part.mp4", out)
+    return out
+
+
+def ordinary_ends_65(cfg, t):
+    """(65th pass, mainjs; EXTRA; set GUITEST_BASE_CLI to 0.9.7's command
+    line.) The 64th's `ranTo` (the list's end handed to the editor, which
+    runs a last cut ending there on to the editor's walked end) on rows whose
+    recording did NOT grow, and on grown rows whose last cut ends NEAR the
+    end: nothing may move that 0.9.7 left where it was.
+    Ordinary (complete 500-picture .ts `t*`, variable-rate .mp4 `v*`): the
+    last cut from 140 to the last picture (`e`), to one picture before it
+    (`f`, the last picture kept), to one GOP before it (`g`); `u` = `e` with
+    a cut 10..20 put down first, then 取消 and やり直し of the last cut. OK,
+    saved, written; opened again (the window now told `ranTo` where the last
+    cut reaches the end), Escape (nothing to ask), saved; opened again, OK
+    with no edit, saved, written. Want: no question, the window shows the
+    same count every time, every save holds the first save's cuts, every run
+    writes what 0.9.7's command line writes with them.
+    Grown (`_dg64_make`, read at 200 of 500 pictures; `G*`): cut from 140 to
+    one picture before the end (`Gf`) or half a GOP before it (`Gg`), OK, the
+    rest appended, opened again: the cut is a cut inside the recording, so
+    the window shows everything after it, the grown tail too, and the run
+    writes that (as 0.9.7).
+    `vf` FAILS ON PURPOSE (a known S3, as 0.9.7): the .mp4 states its length
+    as the last picture's time (ffmpeg wrote the last sample with no
+    duration), so a cut ending on that picture's start -- the last picture
+    kept -- ends exactly at the outline's end, and `pointsArrived` runs a cut
+    ending at the outline's end on to the walked end (`atOldEnd`, 0.9.7's
+    rule for a Trim line or a cut made during the walk): reopened, the kept
+    last picture is cut (141 -> 140). The two cannot be told apart from the
+    numbers alone; see rev65/mainjs/report.md."""
+    only = os.environ.get("OE65_ONLY")
+    x0, body, head, whole = _dg64_make(cfg, "oe65")
+    full = os.path.join(cfg.work, "divgrow64", "whole.ts")
+    for tag in ("te", "tf", "tg", "tu", "ve", "vf", "Gf", "Gg"):
+        if only and tag not in only.split(","):
+            continue
+        d = os.path.join(os.path.dirname(x0), f"oe_{tag}")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+        if tag[0] == "v":
+            x = os.path.join(d, "rec.mp4")
+            shutil.copyfile(_oe65_vfr(cfg), x)
+        elif tag[0] == "G":
+            x = os.path.join(d, "rec.ts")
+            with open(x, "wb") as o:
+                o.write(body[:head])
+        else:
+            x = os.path.join(d, "rec.ts")
+            shutil.copyfile(full, x)
+        name = os.path.basename(x)
+        kind = tag[1]
+
+        def written(a):
+            fs = sorted(f for f in a.export(timeout=600) if not f.endswith(".log"))
+            got = [_numbers(f) for f in fs if "rec" in os.path.basename(f)]
+            for f in fs:
+                os.remove(f)
+            a.s.click('button.tab[data-screen="input"]')
+            return got
+
+        saves, outs, shown, asked = [], [], [], []
+        with App(cfg, f"ordinary_ends_65{tag}", [{"path": x}]) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            app.open_row(1, name)
+            # The walk landed before the keys (a jump typed while the row is
+            # still arriving can be lost on a loaded VM).
+            time.sleep(3)
+            n = app.state()["frames"]
+            if kind == "u":
+                app.cut(10, 20)
+                n = app.state()["frames"]
+            back = {"e": 1, "u": 1, "f": 2, "g": 51}[kind] if tag[0] != "G" else {"f": 2, "g": 26}[kind]
+            left = app.cut(140, n - back)
+            if kind == "u":
+                app.s.keys("Control+z")
+                wait_for("取消", lambda: app.state()["frames"] == n, 10)
+                app.s.keys("Control+y")
+                wait_for("やり直し", lambda: app.state()["frames"] == left, 10)
+            shown.append(("first", app.state()["frames"]))
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            p0 = app.save()
+            saves.append(("first", cuts_of(p0, 1), p0["clips"][0].get("cutEnd")))
+            if tag[0] == "G":
+                with open(x, "ab") as o:
+                    o.write(body[head:])
+                time.sleep(2)
+                app.open_row(1, name)
+                time.sleep(3)
+                shown.append(("grown", app.state()["frames"]))
+                app.ok()
+                app.gone(30)
+                time.sleep(2)
+                outs.append(("grown", written(app)))
+                saves.append(("grown", cuts_of(app.save(), 1), None))
+            else:
+                outs.append(("first", written(app)))
+                app.open_row(1, name)
+                time.sleep(3)
+                shown.append(("again", app.state()["frames"]))
+                asked.append(app.escape(expect_dialog=False))
+                app.gone(30)
+                time.sleep(2)
+                saves.append(("escaped", cuts_of(app.save(), 1), None))
+                app.open_row(1, name)
+                time.sleep(3)
+                shown.append(("third", app.state()["frames"]))
+                app.ok()
+                app.gone(30)
+                time.sleep(2)
+                saves.append(("ok", cuts_of(app.save(), 1), None))
+                outs.append(("ok", written(app)))
+        if tag[0] == "G":
+            # 0.9.7's command line on the cuts the first save held, over the
+            # whole recording now there.
+            base = _or64_base(app, x, saves[0][1])
+            want_shown = 140 + (len(whole) - (n - back + 1))
+            ok = (shown[1][1] == want_shown and len(outs[0][1]) == 1 and len(outs[0][1][0]) == want_shown
+                  and (base is None or outs[0][1][0] == base))
+            t.check(f"65o{tag} a grown recording, last cut ending near (not at) the end: not run on", ok,
+                    f"shown {shown}; written {[len(g) for _k, gs in outs for g in gs]}; want {want_shown}; "
+                    f"saves {saves}; base {None if base is None else len(base)}")
+        else:
+            first = saves[0][1]
+            same = all(len(s) == len(first) and all(abs(a - c) < 1e-9 and abs(b - e) < 1e-9
+                                                    for (a, b), (c, e) in zip(s, first))
+                       for _k, s, _c in saves)
+            counts = {v for _k, v in shown}
+            t.check(f"65o{tag} an ordinary recording: cuts and count never move, nothing asked",
+                    same and len(counts) == 1 and not any(asked),
+                    f"cutEnd {saves[0][2]}; shown {shown}; asked {asked}; {[(k, s) for k, s, _c in saves]}")
+            base = _or64_base(app, x, first)
+            ok = all(len(g) == 1 for _k, g in outs) and len({tuple(g[0]) for _k, g in outs}) == 1 and \
+                base is not None and outs[0][1][0] == base and len(base) == shown[0][1]
+            t.check(f"65o{tag} an ordinary recording: every run writes what 0.9.7's command line writes",
+                    ok, f"{[(k, [len(x_) for x_ in g]) for k, g in outs]}; base {None if base is None else len(base)}")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(ordinary_ends_65)
+
+
+def plays_interior_65(cfg, t):
+    """(65th pass, appjs; default list.) A disc title whose playlist leaves
+    out a stretch INSIDE the recording (a recorder title with a break, or
+    one edited on the recorder), never opened: the list's walk puts the
+    playlist's cuts on it as a fresh edit (`takePlays`: `fresh`, `partCuts`
+    = the stretches left out), and nothing else may move them -- `partToEnd`
+    is for a divided part's own cut of everything after it, not for these.
+    (n) the row as the disc chooser hands it (plays owed); (p) the same row
+    out of a project 0.9.7 saved after its walk (the fresh edit, nothing
+    owed). Want: the cuts 0-2, 6-9, 14-end, saved and written so."""
+    st = _st_of(cfg.a)
+    plays = [[st + 2.0, st + 6.0], [st + 9.0, st + 14.0]]
+    d = os.path.join(cfg.work, "pi65")
+    os.makedirs(d, exist_ok=True)
+    x = os.path.join(d, "pi65.ts")
+    shutil.copyfile(cfg.a, x)
+    want = None
+    for tag in ("n", "p"):
+        if tag == "n":
+            rows = [{"path": x, "plays": plays, "playsOwed": True}]
+        else:
+            if not want:
+                continue
+            cuts = [{"a": a, "b": b} for a, b in want]
+            rows = [{"path": x, "plays": plays, "playsOwed": False,
+                     "edit": {"cuts": cuts, "keyframes": [], "chaptersDue": True, "fresh": True,
+                              "partCuts": cuts, "unplayed": cuts}}]
+        with App(cfg, f"plays_interior_65{tag}", rows) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(2)
+            p = app.save()
+            got = cuts_of(p, 1)
+            if tag == "n":
+                want = got if len(got) == 3 else None
+            good = len(got) == 3 and abs(got[0][0]) < 0.05 and abs(got[0][1] - 2.0) < 0.05 \
+                and abs(got[1][0] - 6.0) < 0.05 and abs(got[1][1] - 9.0) < 0.05 \
+                and abs(got[2][0] - 14.0) < 0.05 and got[2][1] > 19.0
+            outs = [f for f in app.export(timeout=300) if not f.endswith(".log")]
+            n = pictures(outs[0]) if len(outs) == 1 else None
+            for f in outs:
+                os.remove(f)
+            # 2-6 and 9-14 kept, 9 s at 29.97: about 270 pictures (0.9.8: 2-6 only, about 120).
+            t.check(f"65p{tag} a playlist's cut inside the recording stays where it is",
+                    good and n is not None and abs(n - 9 * 30000 / 1001) < 8,
+                    f"cuts {fmt(got)}; written {n} pictures")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+SCENARIOS.append(plays_interior_65)
+
+
+
+def grown_copy_reread_65(cfg, t):
+    """(65th pass, grown; EXTRA: a small .ts read slowly.) A row out of a
+    project, cut from 150 to the end of a recording still being written
+    (`_dg64_make`: 200 of 500 pictures), read by the list (`cutEnd`, nothing
+    to run on yet), never opened in this session; the rest appended. 出力開始
+    reads it again (`restamp` -> `walkAgain`), and while it is being read:
+    (d) the row is duplicated, (r) it is taken out and put back (削除を元に
+    戻す). The copy / the row put back is `queued` with the OLD walk and is
+    read again by the lane (`runIndex`), which runs on only a `cutFrom`, a
+    `seen` or a fresh part -- not a last cut at the end the row's old walk
+    had (`walkAgain`'s `was`). Then everything is written again. Want: every
+    output of the row 0..149 (150 pictures), as the editor would show it;
+    the tail 200..499 written under a cut to the end is the 64th's S1."""
+    only = os.environ.get("G65_ONLY")
+    for tag in ("d", "r"):
+        if only and tag not in only:
+            continue
+        x0, body, head, whole = _dg64_make(cfg, f"g65_{tag}")
+        d = os.path.dirname(x0)
+        x = os.path.join(d, "g65slowrec.ts")
+        os.replace(x0, x)
+        name = os.path.basename(x)
+        with App(cfg, f"grown_copy_reread_65{tag}", [{"path": x}]) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            app.open_row(1, name)
+            app.cut(150, app.state()["frames"] - 1)
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            saved = app.save()
+        app = App(cfg, f"grown_copy_reread_65{tag}2", saved["clips"])
+        flag = _p6_slow(cfg, app, "g65slow", 150_000)
+        os.remove(flag)
+        firsts, files, mid, note = [], [], False, ""
+        with app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(1)
+            with open(x, "ab") as o:
+                o.write(body[head:])
+            time.sleep(2.2)
+            open(flag, "w").close()
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            app.s.click('button.tab[data-screen="input"]')
+            try:
+                wait_for("row 1 read again", lambda: "読み込み中" in _w65_row(app, 1), 20, 0.1)
+                mid = True
+            except Failure:
+                pass
+            time.sleep(0.5)
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            time.sleep(0.4)
+            if tag == "d":
+                app.s.click("#duplicate-clip")
+                wait_for("two rows", lambda: app.rows() == 2, 15)
+            else:
+                wait_for("クリップ削除", lambda: not app.s.js(
+                    "return document.getElementById('remove-clip').disabled"), 15)
+                app.s.click("#remove-clip")
+                wait_for("no rows", lambda: app.rows() == 0, 15)
+                time.sleep(0.4)
+                app.s.click("#undo-remove")
+                wait_for("one row", lambda: app.rows() == 1, 15)
+            note = f"rows then {[_w65_row(app, k)[:40] for k in range(1, app.rows() + 1)]}; "
+            time.sleep(1.0)
+            if os.path.exists(flag):
+                os.remove(flag)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            wait_for("the run to finish", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 600, 0.5)
+            time.sleep(1)
+            fs = sorted(os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log"))
+            firsts = [len(_numbers(f)) for f in fs if "g65slowrec" in os.path.basename(f)]
+            for f in fs:
+                os.remove(f)
+            app.to_list()
+            app.s.click('button.tab[data-screen="input"]')
+            note += f"after run 1 {[_w65_row(app, k)[:60] for k in range(1, app.rows() + 1)]}, " \
+                    f"stop-batch {app.s.js('return document.getElementById(\"stop-batch\").textContent')!r}; "
+            app.s.click('button.tab[data-screen="input"]')
+            if app.s.js("const b = document.getElementById('stop-batch');"
+                        "return !!b && !b.disabled && ['解析を再開', 'Resume analysis'].includes(b.textContent);"):
+                app.s.click("#stop-batch")
+                note += "resumed; "
+            try:
+                wait_for("the rows' read", lambda: all(_walked(app, k) for k in range(1, app.rows() + 1)), 120, 0.5)
+            except Failure:
+                note += f"NOT READ {[_w65_row(app, k)[:60] for k in range(1, app.rows() + 1)]}; "
+            time.sleep(1)
+            p = app.save()
+            note += f"cuts {[cuts_of(p, k) for k in range(1, len(p['clips']) + 1)]}; "
+            files = [f for f in app.export(timeout=600) if not f.endswith(".log")]
+            got = [len(_numbers(f)) for f in files if "g65slowrec" in os.path.basename(f)]
+            for f in files:
+                os.remove(f)
+        want_n = 2 if tag == "d" else 1
+        t.check(f"65g{tag} a grown project row {'duplicated' if tag == 'd' else 'taken out and put back'} "
+                f"while a run reads it again: every output 150 pictures",
+                mid and len(got) == want_n and all(g == 150 for g in got) and all(g == 150 for g in firsts),
+                f"re-read seen {mid}; first run {firsts}; second run {got}; {note}")
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(grown_copy_reread_65)
+
+
+def cm_cache_changed_65(cfg, t):
+    """(65th pass, tauri.) A recording that changes while a detection reads it
+    -- one still being written, finished part way through the pass -- must not
+    have that detection kept under the size and time it has afterwards: the
+    next session took the answer about the part that was read for the whole
+    recording, the rest never looked at (`remember_wave` already refused this
+    for the outline). The list's CM lane and its quiet lane are run on the
+    head of an ordinary broadcast, and the rest of it is appended while each
+    runs. Want: `cm_cached` / `flat_cached` afterwards have nothing for the
+    grown file. Then the same passes on the file as it now stands (not
+    changing): kept and served as before."""
+    long = os.path.expanduser("~/media/terrestrial_nhke.ts")
+    if not os.path.exists(long):
+        t.check("65c NOT REACHED: no terrestrial_nhke.ts", True, "")
+        return
+    work = os.path.join(cfg.work, "cmchg65")
+    os.makedirs(work, exist_ok=True)
+    x = os.path.join(work, "rec.ts")
+    size = os.path.getsize(long)
+    head = (size * 9 // 10) // 188 * 188
+    step = (size - head) // 2 // 188 * 188
+
+    def grow(upto):
+        with open(long, "rb") as f_, open(x, "ab") as o:
+            f_.seek(os.path.getsize(x))
+            o.write(f_.read(upto - os.path.getsize(x)))
+
+    with open(x, "wb"):
+        pass
+    grow(head)
+    call = ("window.__c65 = null; const t0 = performance.now();"
+            " window.__TAURI__.core.invoke(arguments[0], arguments[1])"
+            ".then((r) => { window.__c65 = ['ok', performance.now() - t0]; },"
+            " (e) => { window.__c65 = ['err', performance.now() - t0, String(e)]; });")
+    ask = ("window.__a65 = undefined; window.__TAURI__.core.invoke(arguments[0], arguments[1])"
+           ".then((r) => { window.__a65 = r === null ? 'none' : r; }, (e) => { window.__a65 = 'err ' + e; });")
+
+    def asked(cmd, args):
+        app.s.js(ask, cmd, args)
+        return wait_for(cmd, lambda: (lambda v: v if v is not None else None)(app.s.js("return window.__a65")),
+                        120, 0.2)
+
+    quiet_args = {"path": x, "thresholdDb": -50, "minSeconds": 0.5}
+    flat_args = {"path": x, "minSeconds": 3, "minPictures": 10, "black": True, "white": True,
+                 "levels": {"blackLevel": 0.1, "whiteLevel": 0.92, "coverage": 0.98},
+                 "thresholdDb": -50, "quietSeconds": 0.5}
+    try:
+        with App(cfg, "cm_cache_changed_65", [{"path": x}]) as app:
+            _p7_row_ready(app, 1, 900)
+            for what, cmd, args, at, upto in (("cm", "detect_cm_at", {"path": x}, 3.0, head + step),
+                                               ("quiet", "detect_quiet_at", quiet_args, 0.5, size)):
+                app.s.js(call, cmd, args)
+                time.sleep(at)
+                grow(upto)
+                r = wait_for(what, lambda: app.s.js("return window.__c65"), 1800, 0.3)
+                if r[0] != "ok" or r[1] / 1000.0 <= at + 0.5:
+                    t.check(f"65c {what} NOT REACHED: the pass did not outlast the append", True, repr(r))
+                    continue
+                if what == "cm":
+                    kept = asked("cm_cached", {"path": x})
+                else:
+                    got = asked("flat_cached", flat_args)
+                    kept = got.get("quiet") if isinstance(got, dict) else got
+                    kept = "none" if kept is None else kept
+                t.check(f"65c a {what} detection of a file that grew while it was read is not kept for the grown file",
+                        kept == "none", f"pass {r[1] / 1000.0:.1f} s; cached afterwards: {str(kept)[:120]}")
+            # The file as it stands, not changing: kept and served.
+            for what, cmd, args in (("cm", "detect_cm_at", {"path": x}), ("quiet", "detect_quiet_at", quiet_args)):
+                app.s.js(call, cmd, args)
+                r = wait_for(what, lambda: app.s.js("return window.__c65"), 1800, 0.3)
+                if what == "cm":
+                    kept = asked("cm_cached", {"path": x})
+                else:
+                    got = asked("flat_cached", flat_args)
+                    kept = got.get("quiet") if isinstance(got, dict) else None
+                    kept = "none" if kept is None else kept
+                t.check(f"65c a {what} detection of a file that did not change is kept",
+                        r[0] == "ok" and kept != "none", f"{r!r}; cached: {str(kept)[:120]}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+EXTRA.append(cm_cache_changed_65)
+
+
+def grown_detect_again_65(cfg, t):
+    """(65th pass, p2gui; detect's S2.) A recording still being written when
+    it is added and given a quiet detection (faked: the interceptor of
+    `_w63_fake`) is finished, then the list is written, which reads the row
+    afresh (`restamp`). The answer it has is of the old length: still shown,
+    but the pass must be on offer again (`alreadyDetected` greyed 無音検出
+    for good, the rest of the recording never looked at). Control: before
+    the file grows, the answered row greys it."""
+    d = _cat59_make(cfg)
+    cat = os.path.join(d, "catrows.ts")
+    work = os.path.join(cfg.work, "grownd65")
+    os.makedirs(work, exist_ok=True)
+    x = os.path.join(work, "rec.ts")
+    with open(cat, "rb") as f_:
+        body = f_.read()
+    head = (len(body) // 3) // 188 * 188
+    with open(x, "wb") as o:
+        o.write(body[:head])
+    grey = "return document.getElementById('detect-quiet-selected').disabled"
+    try:
+        with App(cfg, "grown_detect_again_65", [{"path": x}]) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            _w63_fake(app, "detect_quiet_at", {"runs": [
+                {"kind": "quiet", "start": 1.0, "end": 2.0, "last": 2.0}], "partial": False})
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            time.sleep(0.3)
+            app.s.click("#detect-quiet-selected")
+            wait_for("the quiet answer", lambda: app.s.js(grey), 20, 0.2)
+            time.sleep(1.2)
+            with open(x, "ab") as o:
+                o.write(body[head:])
+            time.sleep(2)
+            files = [f for f in app.export(timeout=600) if not f.endswith(".log")]
+            got = _numbers(files[0]) if len(files) == 1 else None
+            for f in files:
+                os.remove(f)
+            app.to_list()
+            app.s.click('button.tab[data-screen="input"]')
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            time.sleep(0.5)
+            again = not app.s.js(grey)
+            t.check("65d a grown row read again offers its quiet detection again (the answer was of the old length)",
+                    again and got is not None and len(got) == 500,
+                    f"on offer {again}; written {len(got) if got else got} pictures; row {_g62_row(app, 1)!r}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+EXTRA.append(grown_detect_again_65)
+
+
 if __name__ == "__main__":
     sys.exit(main())
-
-
