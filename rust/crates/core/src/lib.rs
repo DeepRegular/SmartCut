@@ -246,6 +246,11 @@ pub struct VideoInfo {
     /// and only a recorder writing its own discs was found to code the two
     /// fields separately. See [`bitstream::is_field_picture`].
     pub field_shape: Option<bitstream::FieldShape>,
+    /// Whether these are the larger of two streams of moving pictures,
+    /// where libav's best stream was the smaller
+    /// ([`input::main_pictures`]): what 0.9.9 and before opened such a
+    /// recording as, and kept a proxy of, was the other one.
+    pub chosen_by_size: bool,
 }
 
 /// How the samples of a picture are laid out, and what their numbers mean.
@@ -1334,7 +1339,7 @@ fn avi_refusal(ictx: &ff::format::context::Input) -> Option<String> {
     if !input::is_avi(ictx) {
         return None;
     }
-    let s = ictx.streams().best(ff::media::Type::Video)?;
+    let s = crate::input::main_pictures(&ictx)?;
     let params = s.parameters();
     let extradata = unsafe {
         let p = params.as_ptr();
@@ -2370,9 +2375,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     let unreadable = disc::unreadable_streams(path);
     let indexed = |pid: i32| unreadable.iter().any(|(on, _)| *on == pid);
 
-    let stream = ictx
-        .streams()
-        .best(ff::media::Type::Video)
+    let stream = crate::input::main_pictures(&ictx)
         .ok_or_else(|| {
             // A disc's menu clips are files of exactly this shape: graphics
             // and nothing else, no pictures at all. Worth saying, because
@@ -3017,6 +3020,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         (false, None)
     };
     let video = VideoInfo {
+        chosen_by_size: input::pictures_chosen_by_size(&ictx),
         stream_index,
         codec: codec.clone(),
         width,

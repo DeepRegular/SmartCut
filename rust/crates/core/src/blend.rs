@@ -791,9 +791,7 @@ pub fn check_laid(path: &str) -> Result<()> {
 fn laid_picture(path: &str) -> Result<ff::frame::Video> {
     let mut ictx = crate::input::open_still(path)
         .map_err(|e| anyhow::anyhow!("the image over the transition, {path}: {e}"))?;
-    let stream = ictx
-        .streams()
-        .best(ff::media::Type::Video)
+    let stream = crate::input::main_pictures(&ictx)
         .ok_or_else(|| anyhow::anyhow!("{path} has no picture in it to lay over the transition"))?;
     let index = stream.index();
     let mut decoder = crate::video_context(stream.parameters())?.decoder().video()?;

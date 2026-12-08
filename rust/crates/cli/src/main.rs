@@ -2048,6 +2048,7 @@ fn run() -> Result<()> {
                 Some(
                     unfit @ (smartcut_core::seek_index::Unfit::Empty
                     | smartcut_core::seek_index::Unfit::Older
+                    | smartcut_core::seek_index::Unfit::Pictures
                     | smartcut_core::seek_index::Unfit::Clock),
                 ) => {
                     smartcut_core::say!("note: {unfit}; it is made again");

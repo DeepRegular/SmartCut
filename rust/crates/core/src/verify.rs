@@ -577,7 +577,7 @@ pub fn check_placed(
 ) -> Result<Report> {
     crate::init()?;
     let mut ictx = crate::input::demux(output)?;
-    let video = ictx.streams().best(ff::media::Type::Video).map(|s| s.index());
+    let video = crate::input::main_pictures(&ictx).map(|s| s.index());
     let audio: Vec<usize> = ictx
         .streams()
         .filter(|s| s.parameters().medium() == ff::media::Type::Audio)

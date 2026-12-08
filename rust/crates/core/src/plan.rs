@@ -1496,6 +1496,7 @@ mod tests {
     /// Broadcast video: 29.97 fps, interlaced, open GOPs half a second apart.
     fn video() -> VideoInfo {
         VideoInfo {
+            chosen_by_size: false,
             stream_index: 0,
             codec: "mpeg2video".into(),
             width: 1440,

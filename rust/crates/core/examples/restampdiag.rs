@@ -30,9 +30,7 @@ fn main() -> Result<()> {
 
     let input = sc::input::Input::parse(&path)?;
     let mut ictx = sc::input::demux(&input.url)?;
-    let video = ictx
-        .streams()
-        .best(ff::media::Type::Video)
+    let video = sc::input::main_pictures(&ictx)
         .map(|s| s.index())
         .expect("no video stream");
     let tb = f64::from(ictx.stream(video).unwrap().time_base());

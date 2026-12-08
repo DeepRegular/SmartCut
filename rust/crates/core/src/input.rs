@@ -842,7 +842,7 @@ fn reordered(ictx: &ff::format::context::Input) -> bool {
     if !is_transport_stream(ictx) {
         return false;
     }
-    let Some(st) = ictx.streams().best(ff::media::Type::Video) else {
+    let Some(st) = main_pictures(ictx) else {
         return false;
     };
     // SAFETY: the stream and its parameters belong to the open context.
@@ -863,7 +863,7 @@ fn reordered(ictx: &ff::format::context::Input) -> bool {
 /// fine at any offset. Opened again for longer, only where this is so, so
 /// that every recording the first open described opens as it did.
 fn pictures_undescribed(ictx: &ff::format::context::Input) -> bool {
-    let Some(st) = ictx.streams().best(ff::media::Type::Video) else {
+    let Some(st) = main_pictures(ictx) else {
         return false;
     };
     // SAFETY: the stream and its parameters belong to the open context.
@@ -1699,7 +1699,7 @@ impl ReadPackets for ff::format::context::Input {
 /// runs out and a clock moves on whether the track is there or not.
 pub fn keep_with_pictures(ictx: &mut Demux, keep: &[usize]) {
     let mut keep = keep.to_vec();
-    if let Some(video) = ictx.streams().best(ff::media::Type::Video) {
+    if let Some(video) = main_pictures(ictx) {
         keep.push(video.index());
     }
     keep_only(ictx, &keep);
@@ -1834,10 +1834,57 @@ fn is_transport_stream(ictx: &ff::format::context::Input) -> bool {
 /// So the thorough read is kept for the recordings that need it, which is
 /// what this asks.
 fn states_frame_rate(ictx: &ff::format::context::Input) -> bool {
-    ictx.streams()
-        .best(ff::media::Type::Video)
+    main_pictures(ictx)
         .map(|s| s.avg_frame_rate())
         .is_some_and(|r| r.numerator() > 0 && r.denominator() > 0)
+}
+
+/// The recording's pictures: the video stream every pass reads, cuts and
+/// carries, where a file holds more than one.
+///
+/// libavformat's best stream, unless another stream of moving pictures is
+/// larger. libav weighs how many pictures its probe decoded of each, and a
+/// broadcast sent in two layers (ARIB's hierarchical transmission, the low
+/// layer that is still received in heavy rain) carries a 352x240 copy of
+/// the programme beside its 1440x1080 one, in the same program and on pids
+/// of its own. An hour of NHK BS was opened as the small copy: the editor
+/// showed it, and every cut wrote it and left the HD pictures out as
+/// "another video stream". Never a cover picture, a thumbnail track or a
+/// still for a larger one -- they are not the recording's pictures -- and
+/// where two are the same size libav's choice stands, as it always has.
+pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::format::stream::Stream<'a>> {
+    let best = ictx.streams().best(ff::media::Type::Video)?;
+    // SAFETY: the streams and their parameters belong to the open context.
+    let area = |s: &ff::format::stream::Stream| unsafe {
+        let par = s.parameters().as_ptr();
+        i64::from((*par).width.max(0)) * i64::from((*par).height.max(0))
+    };
+    let moving = |s: &ff::format::stream::Stream| {
+        let still = ff::ffi::AV_DISPOSITION_ATTACHED_PIC
+            | ff::ffi::AV_DISPOSITION_TIMED_THUMBNAILS
+            | ff::ffi::AV_DISPOSITION_STILL_IMAGE;
+        // SAFETY: as above.
+        s.parameters().medium() == ff::media::Type::Video && unsafe { (*s.as_ptr()).disposition & still == 0 }
+    };
+    let larger = ictx
+        .streams()
+        .filter(|s| moving(s) && area(s) > area(&best))
+        // The first of the largest: `max_by_key` keeps the last of equals.
+        .fold(None::<ff::format::stream::Stream>, |kept, s| match kept {
+            Some(k) if area(&k) >= area(&s) => Some(k),
+            _ => Some(s),
+        });
+    Some(larger.unwrap_or(best))
+}
+
+/// Whether [`main_pictures`] chose other pictures than libavformat would:
+/// a recording that every version before 0.9.10 read as its smaller copy.
+/// See [`crate::seek_index::Unfit::Pictures`].
+pub(crate) fn pictures_chosen_by_size(ictx: &ff::format::context::Input) -> bool {
+    match (main_pictures(ictx), ictx.streams().best(ff::media::Type::Video)) {
+        (Some(ours), Some(libav)) => ours.index() != libav.index(),
+        _ => false,
+    }
 }
 
 /// Whether what is open is an MPEG program stream: a `.vob`, a `.mpg`, or a
@@ -1878,7 +1925,7 @@ pub(crate) fn is_avi(ictx: &ff::format::context::Input) -> bool {
 pub(crate) fn avi_untimed(ictx: &ff::format::context::Input) -> bool {
     use ff::codec::Id;
     is_avi(ictx)
-        && ictx.streams().best(ff::media::Type::Video).is_some_and(|s| {
+        && main_pictures(ictx).is_some_and(|s| {
             let par = s.parameters();
             match par.id() {
                 Id::MPEG1VIDEO | Id::MPEG2VIDEO => true,

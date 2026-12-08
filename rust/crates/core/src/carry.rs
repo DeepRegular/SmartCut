@@ -315,7 +315,7 @@ pub fn pictures_refused(family: &str, id: ff::codec::Id, format: i32, tag: u32) 
 /// to refuse on here, and the cut will say what is wrong.
 pub fn pictures_refused_at(path: &str, family: &str) -> Option<&'static str> {
     let ictx = crate::input::open_local(path).ok()?;
-    let st = ictx.streams().best(ff::media::Type::Video)?;
+    let st = crate::input::main_pictures(&ictx)?;
     let par = st.parameters();
     // SAFETY: the parameters belong to the stream of the open context.
     let (format, tag) = unsafe { ((*par.as_ptr()).format, (*par.as_ptr()).codec_tag) };

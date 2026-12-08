@@ -182,6 +182,34 @@ for name in vtt vtt-unparsable; do
   fi
 done
 
+# Two streams of pictures in one program, as a broadcast sent in two layers
+# carries them: the programme, and a small copy of it on pids of its own for
+# a receiver that only gets the low layer in heavy rain. libav's best stream
+# is the one its probe decoded the most pictures of, and here that is the
+# small one, at twice the rate. The cut is of the large one, and the small
+# one is named as not carried.
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=640x360:rate=30000/1001:duration=12" \
+  -f lavfi -i "testsrc=size=176x120:rate=60000/1001:duration=12" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=12" \
+  -map 0:v -map 1:v -map 2:a -c:v mpeg2video -g 15 -b:v 1500k -c:a aac \
+  -mpegts_start_pid 0x100 "$FX/two-layers.ts" || {
+  echo "could not write the fixture" >&2; exit 2;
+}
+"$CUT" "$FX/two-layers.ts" --keep 2-8 -o "$OUT/two-layers-cut.ts" > "$OUT/two-layers.log" 2>&1
+size=$(ffprobe -v error -select_streams v -show_entries stream=width,height \
+       -of csv=p=0 "$OUT/two-layers-cut.ts" 2>/dev/null | head -1)
+if [ "${size%,}" = "640,360" ]; then
+  ok "two layers: the larger is cut" "$size"
+else
+  bad "two layers: the larger is cut" "${size:-no output}"
+fi
+if grep -q "not carried: another video stream.*0x0101" "$OUT/two-layers.log"; then
+  ok "two layers: the copy is named" "pid 0x0101"
+else
+  bad "two layers: the copy is named" "$(grep 'not carried' "$OUT/two-layers.log" | head -1)"
+fi
+
 echo
 echo "=== $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

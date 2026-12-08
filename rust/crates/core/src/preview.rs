@@ -1071,9 +1071,7 @@ impl Glancer {
         let input = crate::input::Input::parse(spec)?;
         let mut ictx =
             crate::input::demux(&input.url).map_err(|e| anyhow!("cannot open {spec}: {e}"))?;
-        let stream = ictx
-            .streams()
-            .best(ff::media::Type::Video)
+        let stream = crate::input::main_pictures(&ictx)
             .ok_or_else(|| anyhow!("no video stream in {spec}"))?;
         let idx = stream.index();
         let time_base = f64::from(stream.time_base());

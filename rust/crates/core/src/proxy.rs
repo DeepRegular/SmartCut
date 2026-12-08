@@ -298,9 +298,20 @@ pub fn cache_path(dir: &Path, src_path: &str, opts: &ProxyOptions) -> Result<Pat
 /// other recording keeps the key [`cache_path`] gives it.
 const PS_H264_VERSION: u32 = 1;
 
+/// The shape of the larger of two pictures, keyed apart the same way. See
+/// [`cache_path_of`].
+const BY_SIZE: u32 = 1 << 8;
+
 /// [`cache_path`] for the opened recording `src`, as the GUI asks it.
 pub fn cache_path_of(dir: &Path, src: &Source, opts: &ProxyOptions) -> Result<PathBuf> {
     let shape = crate::preview::Untimed::reads_back(src).then_some(PS_H264_VERSION);
+    // **A recording of two streams of moving pictures is keyed apart** where
+    // the larger is now read ([`crate::input::main_pictures`]): 0.9.9 and
+    // before made the proxy of the smaller, and it went on being shown.
+    let shape = match (shape, src.video.chosen_by_size) {
+        (shape, false) => shape,
+        (shape, true) => Some(shape.unwrap_or(0) | BY_SIZE),
+    };
     // The clock the proxy is built on is the one `src` was opened on
     // ([`build`] reads `src.input`), so that is what is keyed: parsed again
     // here, a join found only by the walk or taken from an index could be

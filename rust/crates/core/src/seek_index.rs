@@ -157,7 +157,24 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// the step between them is measured (`poc_seam::Order`). An index written
 /// before places a run of them -- a fade in, a black stretch -- on the old
 /// guess: on a 59.94 recording every range began one picture early.
-pub const VERSION: u32 = 21;
+///
+/// 22: of two streams of moving pictures the larger is the recording's
+/// ([`crate::input::main_pictures`]), where libav's best stream was taken
+/// before. A broadcast in two layers was walked on its 352x240 copy. Only
+/// such a recording's index is written as 22, and one of 21 is refused for
+/// it ([`Unfit::Pictures`]). Every other recording was walked on the
+/// pictures it is read on now: its index is still written as 21, the bytes
+/// 0.9.9 writes, so that it is neither read again here nor by 0.9.9 when a
+/// user goes back to it.
+pub const VERSION: u32 = 22;
+
+/// The oldest [`VERSION`] still read. See 22.
+const OLDEST_READ: u32 = 21;
+
+/// Whether the four bytes after the magic name a version this reads.
+fn readable(version: [u8; 4]) -> bool {
+    (OLDEST_READ..=VERSION).contains(&u32::from_le_bytes(version))
+}
 
 const MAGIC: &[u8; 4] = b"SCIX";
 
@@ -249,6 +266,10 @@ pub struct SeekIndex {
     /// bytes, written at this time ([`LOOKED`]). Kept as read, and written
     /// again with what is read.
     looked: Option<(u8, u64, i64, u32)>,
+    /// The [`VERSION`] the file was written by, and is written again by: for
+    /// one made now, 22 where the pictures were chosen by size and 21
+    /// otherwise (see 22).
+    version: u32,
 }
 
 /// What stands in front of [`SeekIndex::joined`] where it is written.
@@ -343,6 +364,9 @@ pub enum Unfit {
     /// since 0.9.2 ([`crate::restamp::cat_of`]), walked by an older version
     /// on the clock the file states.
     Clock,
+    /// It was written by 0.9.9 or before for a recording of two streams of
+    /// moving pictures, on the smaller one ([`VERSION`] 22).
+    Pictures,
 }
 
 impl std::fmt::Display for Unfit {
@@ -359,6 +383,11 @@ impl std::fmt::Display for Unfit {
                 "the seek index was made on another clock than this recording is read on now \
                  (it holds recordings joined end to end, and was made by a version that read them \
                  another way)"
+            ),
+            Unfit::Pictures => write!(
+                f,
+                "the seek index was made by SmartCut 0.9.9 or earlier from the recording's smaller \
+                 pictures"
             ),
             Unfit::Older => write!(
                 f,
@@ -419,6 +448,12 @@ impl index::IndexSource for SeekIndex {
         // reads back from a margin, and the one the proxy key marks.
         if !self.sets_written && untimed_ps(&input) {
             return Err(Unfit::Older.into());
+        }
+        // **One walked on the smaller of two pictures** ([`VERSION`] 22):
+        // its entry points, length and thumbnails are of the copy, and the
+        // cut is of the other.
+        if self.version < 22 && crate::input::pictures_chosen_by_size(&input.ictx) {
+            return Err(Unfit::Pictures.into());
         }
         // **Recordings joined end to end in a transport stream** are read on
         // one clock since 0.9.2 ([`crate::restamp::cat_of`]), and an index's
@@ -498,6 +533,7 @@ impl SeekIndex {
                 .own_file()
                 .and_then(crate::restamp::looked_one)
                 .and_then(|(len, mtime)| as_written(mtime).map(|(s, n)| (crate::restamp::CAT_RULES, len, s, n))),
+            version: if src.video.chosen_by_size { VERSION } else { OLDEST_READ },
         }
     }
 
@@ -512,7 +548,7 @@ impl SeekIndex {
         }
         let mut w = Writer(Vec::with_capacity(16 + self.points.len() * 40));
         w.0.extend_from_slice(MAGIC);
-        w.u32(VERSION);
+        w.u32(self.version);
 
         let mut flags = 0;
         if self.leading_known {
@@ -657,7 +693,8 @@ impl SeekIndex {
         if r.take(4)? != MAGIC {
             bail!("{} is not a seek index", path.display());
         }
-        if r.u32()? != VERSION {
+        let version = r.u32()?;
+        if !readable(version.to_le_bytes()) {
             bail!("{} was written by another version", path.display());
         }
         let flags = r.u32()?;
@@ -770,6 +807,7 @@ impl SeekIndex {
                 .flatten(),
             overlaps_read: r.u8().ok() == Some(OVERLAPS_READ),
             looked: looked_in(&raw),
+            version,
         })
     }
 }
@@ -803,7 +841,7 @@ pub fn has_track(path: &Path) -> bool {
     let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
     read.is_ok()
         && &head[..4] == MAGIC
-        && head[4..8] == VERSION.to_le_bytes()
+        && readable([head[4], head[5], head[6], head[7]])
         && u32::from_le_bytes([head[8], head[9], head[10], head[11]]) & FLAG_HAS_TRACK != 0
 }
 
@@ -869,7 +907,11 @@ fn cache_name(dir: &Path, src_path: &str, meta: &std::fs::Metadata) -> PathBuf {
     eat(src_path.as_bytes());
     eat(&meta.len().to_le_bytes());
     eat(&mtime.to_le_bytes());
-    eat(&VERSION.to_le_bytes());
+    // The oldest version still read, not this one: an index of 21 is found
+    // under the name it was written under, and is made again only where it
+    // does not fit ([`VERSION`] 22). Raised with it, a version that no
+    // longer reads the files before it leaves them for [`prune`] as before.
+    eat(&OLDEST_READ.to_le_bytes());
 
     let stem: String = Path::new(src_path)
         .file_stem()
@@ -979,7 +1021,7 @@ fn tail_of(at: &Path) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(at).ok()?;
     let mut head = [0u8; 8];
     f.read_exact(&mut head).ok()?;
-    if &head[..4] != MAGIC || head[4..8] != VERSION.to_le_bytes() {
+    if &head[..4] != MAGIC || !readable([head[4], head[5], head[6], head[7]]) {
         return None;
     }
     let len = f.metadata().ok()?.len();
@@ -1029,6 +1071,7 @@ pub(crate) fn saved_as_before(at: &Path, len: u64) {
         joined: None,
         overlaps_read: true,
         looked: None,
+        version: OLDEST_READ,
     };
     ix.save(at).unwrap();
 }
@@ -1432,6 +1475,7 @@ mod tests {
             joined: None,
             overlaps_read: true,
             looked: None,
+            version: VERSION,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-read-{}.scix", std::process::id()));
         ix.save(&at).unwrap();
@@ -1486,6 +1530,7 @@ mod tests {
             joined: None,
             overlaps_read: true,
             looked: None,
+            version: VERSION,
         };
         let at = dir.join("x.scix");
         ix(Some(of(&a))).save(&at).unwrap();
@@ -1525,6 +1570,7 @@ mod tests {
             joined: None,
             overlaps_read: true,
             looked: None,
+            version: VERSION,
         };
         let at = std::env::temp_dir().join(format!("smartcut-scix-sets-{}.scix", std::process::id()));
         ix(Some(met.clone())).save(&at).unwrap();

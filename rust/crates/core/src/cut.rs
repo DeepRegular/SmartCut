@@ -5049,9 +5049,7 @@ fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
 
 fn open_input(path: &str) -> Result<(crate::input::Demux, usize)> {
     let ictx = crate::input::demux(&path)?;
-    let index = ictx
-        .streams()
-        .best(ff::media::Type::Video)
+    let index = crate::input::main_pictures(&ictx)
         .ok_or_else(|| anyhow!("no video stream"))?
         .index();
     Ok((ictx, index))
