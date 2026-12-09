@@ -239,7 +239,13 @@ impl Reader {
                 return Ok(());
             }
             let pid = pid_of(packet);
-            if pid == self.pcr_pid {
+            // Not a reference off a packet the receiver marked damaged: its
+            // bytes are what the reception left of them, and one such
+            // reading taken for the clock put it a wrap ahead (or seconds
+            // on), which ended the carrying for the rest of the range -- a
+            // whole programme's data broadcast and guide after one bad
+            // packet.
+            if pid == self.pcr_pid && packet[1] & 0x80 == 0 {
                 if let Some(ticks) = pcr_of(packet) {
                     if self.last.is_some_and(|was| ticks < was) {
                         self.wraps += 1;
@@ -332,7 +338,8 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
             break;
         }
         let pid = pid_of(p);
-        if pid == pcr_pid {
+        // Not off a damaged packet; see [`Reader::fill`].
+        if pid == pcr_pid && p[1] & 0x80 == 0 {
             if let Some(ticks) = pcr_of(p) {
                 first.get_or_insert(ticks);
                 last = Some(ticks);
@@ -465,6 +472,40 @@ mod tests {
         );
         assert_eq!(got.len(), 3 * per_second as usize, "three seconds of it");
         let _ = std::fs::remove_file(&at);
+    }
+
+    /// A clock reference the receiver marked damaged is not the clock: read
+    /// as one, its garbage ended the carrying for the rest of the range.
+    #[test]
+    fn a_damaged_clock_packet_does_not_end_the_range() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for tick in 0..10 * PER_SECOND {
+            let mut clock = clock_packet(tick as i64 * 90_000 / PER_SECOND as i64);
+            if tick == 3 * PER_SECOND {
+                clock[1] |= 0x80;
+                clock[6] ^= 0x5A;
+                clock[7] ^= 0xA5;
+            }
+            out.extend_from_slice(&clock);
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-damaged-clock.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 1.0,
+            length: 6.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 8.0);
+        let _ = std::fs::remove_file(&at);
+        let per_second = (PER_SECOND * BETWEEN) as usize;
+        assert_eq!(got.len(), 6 * per_second, "six seconds of it, damage or not");
     }
 
     /// Nothing comes out before it was sent. The packets are dealt into the

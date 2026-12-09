@@ -1390,6 +1390,10 @@ struct AudioTrack {
     no_length: usize,
     /// Frames the muxer turned away as damaged. See [`Writer::push_audio`].
     refused: usize,
+    /// Set by a frame past the range's end that did not carry on from the
+    /// sound written: the range is not taken to end on it until the frame
+    /// after it says so too. See `past_end` in [`take_audio`].
+    end_doubted: bool,
     /// For an AAC track copied through: whether the master's frames carry an
     /// ADTS header, and which. `Some(None)` is raw AAC, `None` is a track
     /// this does not apply to. A recording joined on can be the other kind
@@ -4217,6 +4221,32 @@ fn take_audio(
     } else {
         t >= seg.start
     };
+    // **Not ended by one frame whose stamp alone is past the range.** A
+    // frame knocked seconds ahead by a damaged header, after sound that
+    // runs on to it with no gap, ended the range's sound there: the rest of
+    // the range was left out (`--keep 20-25` of a broadcast with one sound
+    // frame's stamp 23 s ahead at 21 s: 4 s of its 5 lost). So a frame past
+    // the end that does not carry on from what was written -- more than
+    // half a frame after where the sound reaches -- is passed over, and the
+    // frame after it says whether the range has ended: past the end as
+    // well, it has, as it always did; inside the range, the sound goes on.
+    // Every frame of an ordinary recording comes after the one before it,
+    // so that one is past the end too and nothing it writes changes: a
+    // hole in the sound at the range's end costs one more frame read.
+    // `sound::take_range` asks the same of the same frame, and lays it
+    // where it belongs; here it is left out, a frame's hole.
+    if !past_end {
+        writer.audio[audio.track].end_doubted = false;
+    } else if !writer.audio[audio.track].end_doubted {
+        let track = &mut writer.audio[audio.track];
+        if track.end.is_some_and(|end| t + audio.offset - end > dur / 2.0 + 1e-3) {
+            track.end_doubted = true;
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  sound frame at {t:.4} past {seg_end:.4} does not carry on; the next one decides");
+            }
+            return Ok(false);
+        }
+    }
     if !claimed || past_end {
         return Ok(past_end);
     }
@@ -17215,6 +17245,7 @@ fn cut_into(
             frame_secs: setup.frame_secs.unwrap_or(0.0),
             no_length: 0,
             refused: 0,
+            end_doubted: false,
             adts: (setup.mode != AudioMode::Reencode
                 && setup.target == ff::codec::Id::AAC
                 && !matches!(setup.source_framing, Some(crate::aac::Framing::Latm(_))))

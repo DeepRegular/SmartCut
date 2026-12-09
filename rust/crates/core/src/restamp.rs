@@ -1040,6 +1040,11 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     // whatever clock it was sent with, and how many it sent: see `moves`
     // below.
     let mut spans: Vec<(u16, Kind, u64, u64, u32)> = Vec::new();
+    // And how many units each picture and sound PID sent between one change
+    // of the program association table's service and the next (where the
+    // service changes, the service it changes to, and the counts): see
+    // `serviced` below.
+    let mut served: Vec<Served> = vec![(0, None, Vec::new())];
     // And each picture and sound PID's stamps on the clock they were sent
     // with, once per run of bytes from one reference off the clock to the
     // next (where it was first met in it, and how many times): what lies
@@ -1095,6 +1100,15 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                         // grow with its square.
                         None => crowded = true,
                     }
+                    if let Some(&(_, i)) = pats.last().filter(|p| p.0 == at) {
+                        let now = served.last().map(|p| p.1);
+                        match now {
+                            Some(Some(j)) if j == i => {}
+                            Some(None) => served.last_mut().unwrap().1 = Some(i),
+                            _ if served.len() < CAT_SERVICES => served.push((at, Some(i), Vec::new())),
+                            _ => {}
+                        }
+                    }
                 }
             }
             if pid == TOT_PID && tots.len() < 1 << 22 {
@@ -1129,6 +1143,13 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
                         }
                         None if spans.len() < 64 => spans.push((pid, kind, at, at, 1)),
                         None => {}
+                    }
+                    if let Some(p) = served.last_mut().filter(|_| ts[1] & 0x80 == 0) {
+                        match p.2.iter().position(|k| k.0 == pid && k.1 == kind) {
+                            Some(i) => p.2[i].2 = p.2[i].2.saturating_add(1),
+                            None if p.2.len() < 64 => p.2.push((pid, kind, 1)),
+                            None => {}
+                        }
                     }
                     match stamped.iter().position(|k| k.0 == pid && k.1 == kind) {
                         Some(i) => {
@@ -1492,8 +1513,46 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
         }
         None
     };
+    // **Or where they move to other streams and back**: three such channels'
+    // recordings joined, the first and the last of one channel and the
+    // middle one of another -- 20:00 on one, 21:00 on the other, 22:00 on
+    // the first again -- had the first channel's streams run from the head
+    // to the end, so every stretch of other streams lay inside theirs
+    // (`moves`), and the middle recording was left out of every cut: a hole
+    // of its length in the pictures and the sound, without a word. Told by
+    // the program association table, which names another service from where
+    // the middle one begins: between two changes of it, where the pictures
+    // (or the sound) that sent a run of units share no stream with those of
+    // the service before it. One recording names one service from its head
+    // to its end, and a service added beside it (a channel split in two for
+    // a while) leaves the recorded one on its own streams.
+    let serviced = || -> Option<Cat> {
+        for (what, kind) in [("pictures", Kind::Picture), ("sound", Kind::Sound)] {
+            let mut before: Option<Vec<u16>> = None;
+            for (at, _, pids) in &served {
+                let mut now: Vec<u16> =
+                    pids.iter().filter(|k| k.1 == kind && k.2 >= CAT_MOVE_UNITS).map(|k| k.0).collect();
+                if now.is_empty() {
+                    continue;
+                }
+                now.sort_unstable();
+                if let Some(was) = before.as_ref().filter(|was| !now.iter().any(|p| was.contains(p))) {
+                    let name = |p: &[u16]| p.iter().map(|p| format!("0x{p:04x}")).collect::<Vec<_>>().join(", ");
+                    return Some(Cat::Tangled(format!(
+                        "the clock of the pictures goes back, or leaps forward, by too little to tell at \
+                         byte {at}, where a recording begins that carries its {what} on other streams \
+                         ({}) than the one before it ({}), so a cut would keep only one of them",
+                        name(&now),
+                        name(was),
+                    )));
+                }
+                before = Some(now);
+            }
+        }
+        None
+    };
     if stretches.len() < 2 {
-        return moves().unwrap_or(Cat::One);
+        return moves().or_else(serviced).unwrap_or(Cat::One);
     }
     // **Each recording carries its own streams**, and a cut carries the ones
     // the first names: two stations' recordings joined, or a camera's with a
@@ -1530,7 +1589,7 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
     }
     // A step too small to tell the two sides apart by, inside a stretch
     // (above), after the larger ones are answered.
-    if let Some(moved) = moves() {
+    if let Some(moved) = moves().or_else(serviced) {
         return moved;
     }
     // **Or carries them coded another way under the same PID**: `cat` of an
@@ -1638,6 +1697,12 @@ fn whole_read(s: &mut Stream, cat_apart: i64, repeat_apart: i64, near_step: &mut
         overlaps,
     })
 }
+
+/// What [`whole`] counts between two changes of the service the program
+/// association table names: the byte the change came at, which of the
+/// different tables it is, and how many units each picture and sound PID
+/// began there.
+type Served = (u64, Option<usize>, Vec<(u16, Kind, u32)>);
 
 /// A time and offset table as the whole read met it: the byte it began at,
 /// the time it states (seconds from the start of the Modified Julian Date
@@ -3536,6 +3601,65 @@ mod tests {
         one.extend(with);
         one.extend(recording(end + 100 * 3_000, 100));
         assert_eq!(cat_of_bytes("second-sound", &one), Cat::One);
+    }
+
+    /// **Three recordings on one clock, the middle one on another channel**:
+    /// the first channel's streams run from the head to the end, so the
+    /// middle one lay inside their span and was left out of every cut. The
+    /// program association table names another service where it begins.
+    /// Not where they share their streams, nor where the streams move away
+    /// and back under one service (one recording, read as before), nor where
+    /// a service is added beside the recorded one.
+    #[test]
+    fn a_channel_between_two_of_another_on_one_clock_is_refused() {
+        const DAY: i64 = 60_000 * 86_400;
+        let other = |mut b: Vec<u8>| {
+            for k in (0..b.len()).step_by(188) {
+                if b[k + 1] & 0x1F == 0x01 && b[k + 2] <= 0x01 {
+                    b[k + 2] += 0x11;
+                }
+            }
+            b
+        };
+        for (step, name) in [(45_000i64, "on"), (-180_000, "back"), (0, "meet")] {
+            let end = 126_000 + 300 * 3_000;
+            let next = end + step + 200 * 3_000 + step;
+            let three = |middle: Vec<u8>, last_tsid: u16| {
+                let mut f = broadcast(126_000, 300, 0x4010, DAY);
+                f.extend(middle);
+                f.extend(broadcast(next, 300, last_tsid, DAY + 30));
+                f
+            };
+            let found = cat_of_bytes(&format!("aba-{name}"), &three(other(broadcast(end + step, 200, 0x4011, DAY + 10)), 0x4010));
+            assert!(
+                matches!(&found, Cat::Tangled(w) if w.contains("too little") && w.contains("0x0111") && w.contains("0x0100")),
+                "{name}: {found:?}"
+            );
+            // The same streams: one clock, everything kept.
+            let same = cat_of_bytes(&format!("aba-same-{name}"), &three(broadcast(end + step, 200, 0x4011, DAY + 10), 0x4010));
+            assert!(!matches!(same, Cat::Tangled(_)), "{name}: {same:?}");
+            // Other streams for a while under the one service: as before.
+            let one = cat_of_bytes(&format!("aba-one-{name}"), &three(other(broadcast(end + step, 200, 0x4010, DAY + 10)), 0x4010));
+            assert!(!matches!(one, Cat::Tangled(_)), "{name}: {one:?}");
+        }
+        // A service added beside the recorded one, which runs on: one recording.
+        let wider = section(0, &[0x00, 0xB0, 17, 0x40, 0x10, 0xC3, 0, 0, 0, 1, 0xF0, 0x00, 0, 2, 0xF1, 0x00]);
+        let mut split = broadcast(126_000, 300, 0x4010, DAY);
+        let mut beside = Vec::new();
+        for (n, p) in broadcast(126_000 + 300 * 3_000, 300, 0x4010, DAY + 10).chunks(188).enumerate() {
+            if p[1] & 0x1F == 0 && p[2] == 0 {
+                beside.extend(wider.clone());
+                continue;
+            }
+            beside.extend_from_slice(p);
+            if p[2] == 0x01 && n % 2 == 0 {
+                let mut q = p.to_vec();
+                q[2] = 0x21;
+                beside.extend(q);
+            }
+        }
+        split.extend(beside);
+        assert_eq!(cat_of_bytes("service-beside", &split), Cat::One);
     }
 
     /// And so can they where the later one's clock is ahead: read as one

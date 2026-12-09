@@ -97,6 +97,10 @@ where there is one. The release notes link here rather than listing these.
 - On recordings with reception damage, the start of a commercial break can be
   found some tens of seconds out. Check the marks
   ([what to do when it gets one wrong](cm-detection.md)).
+- A broadcast recording that carries a small copy of the picture beside the HD
+  one is now read in HD, but commercial, blank and silence results that 0.9.9 or
+  earlier found on the small copy are still used. "Delete all" under
+  [Preferences > Scratch files](gui.md#scratch-files) makes them be found again.
 
 ## `--verify`
 

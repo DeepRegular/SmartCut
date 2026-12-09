@@ -309,8 +309,8 @@ pub fn pictures_refused(family: &str, id: ff::codec::Id, format: i32, tag: u32) 
 
 /// [`pictures_refused`] asked of a recording the asker knows only by its
 /// path: the output settings screen, which greys a container the cut would
-/// refuse. The recording's main pictures, as the open picks them (libav's
-/// best video stream), with the layout and fourcc libav read for them --
+/// refuse. The recording's main pictures, as the open picks them (see
+/// [`crate::input::main_pictures`]), with the layout and fourcc libav read for them --
 /// what the cut asks about. `None` where the file cannot be opened: nothing
 /// to refuse on here, and the cut will say what is wrong.
 pub fn pictures_refused_at(path: &str, family: &str) -> Option<&'static str> {

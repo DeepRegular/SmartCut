@@ -1870,7 +1870,12 @@ function stopSettled() {
   stopping = false;
   // A run started in the meantime has the line for what it is doing, and
   // this sentence would sit over it on the output screen.
-  if (!exporting && !starting) sayNote(queuedWork() ? "list.stopped" : "list.stoppedAll");
+  // Nor over a run turned back because 解析を中止 stopped a row it was
+  // reading again (`out.notReadAgain`): said a moment before this, it is
+  // the one sentence that says the run did not start, and written over it
+  // nobody was told.
+  const turnedBack = !!stickyAgain && stickyAgain.key === "out.notReadAgain" && sticky === stickyAgain.text;
+  if (!exporting && !starting && !turnedBack) sayNote(queuedWork() ? "list.stopped" : "list.stoppedAll");
   paintButtons();
 }
 
@@ -2140,7 +2145,7 @@ async function runIndex(clip) {
       clip.cutFrom = undefined;
       lastCutOn(clip, from, clip.info.duration);
     }
-    if (Number.isFinite(had)) lastCutOn(clip, had, clip.info.duration);
+    if (Number.isFinite(had)) lastCutOn(clip, had, clip.info.duration, clip.seen);
     // A row read again because its file changed (grown, replaced in place):
     // a detection it already has is of the file as it was -- the commercials
     // and flat stretches of the old length only, or of another recording.
@@ -2208,6 +2213,9 @@ async function runIndex(clip) {
   else followCross();
   if (screen === "out") renderOutScreen();
 }
+
+/// The weight the row's walk read its file at (`info.stamp`), or null.
+const stampOf = (clip) => (clip.info && typeof clip.info.stamp === "string" ? clip.info.stamp : null);
 
 /// A row's detections made before its file changed under it (`runIndex`):
 /// kept on show, no longer taken as answered. See `alreadyDetected`.
@@ -2392,7 +2400,13 @@ function lastCutOn(clip, was, now, seen) {
   const last = e.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity);
   const half = halfPictureOf(clip);
   const at = (end) => Number.isFinite(end) && Math.abs(last - end) <= half;
-  if (!(last < now) || !(at(was) || at(seen))) return false;
+  // A visit that saw the recording longer than `was` ran every cut to that
+  // end on to its own as it opened (`ranTo`): a last cut still ending at
+  // `was` after it is one made there -- a band of a detection of the old
+  // length, ending at it, deleted -- and run on it took the grown part the
+  // editor showed kept.
+  const sawMore = Number.isFinite(seen) && seen > was + half;
+  if (!(last < now) || !((at(was) && !sawMore) || at(seen))) return false;
   e.cuts = e.cuts.map((r) => (r.b >= last - 1e-9 ? { ...r, b: now } : r));
   return true;
 }
@@ -2505,7 +2519,12 @@ function savedCutEnd(c) {
 /// was being read, 分割を元に戻す, or 解析を中止 in those seconds stopped it
 /// too: the run then wrote a grown recording to its old length, the tail and
 /// the edits made there lost, with nothing said.
-async function restamp(rows) {
+///
+/// `settled` is the run's (see below), so that a second call -- for the rows
+/// in `passed` -- weighs nothing the first one settled; `passed` collects the
+/// rows passed by because they owed the editor its walk (`walkOwedRow`),
+/// which the run weighs once that walk has landed (`startExport`).
+async function restamp(rows, settled = new Set(), passed = null) {
   const stopped = [];
   // The rows settled here: weighed and found as walked, read again, or
   // found walked again since they were weighed. A row the list took ready
@@ -2516,10 +2535,10 @@ async function restamp(rows) {
   // it wrote such a row to the length it had, its tail lost with nothing said.
   // Each row is settled once, so a recording still being written is not read
   // again and again.
-  const settled = new Set();
   let round = rows;
   while (round.length && invoke && !abort) {
     for (const c of round) settled.add(c);
+    if (passed) passed.push(...round.filter((c) => c.walkOwed));
     const due = round.filter(
       (c) => c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path)
     );
@@ -2782,13 +2801,17 @@ async function runCm(clip) {
   clip.cmPhase = t("phase.detecting");
   paintRow(clip);
   paintQueueNote();
+  // The file as the walk had weighed it when this began: read again since
+  // (grown or replaced, `walkAgain`), the answer is of the file as it was.
+  const weighed = stampOf(clip);
   try {
     const res = await invoke("detect_cm_at", { path: clip.path });
     clip.cm = res;
     clip.cmState = "done";
-    // Null for a read a share cut short: shown, but not an answer that greys
-    // the pass. See `alreadyDetected`.
-    clip.cmInserts = res.partial ? null : !!res.inserts;
+    // Null for a read a share cut short, or of a file read again since this
+    // began: shown, but not an answer that greys the pass. See
+    // `alreadyDetected` and `staleAnswers`.
+    clip.cmInserts = res.partial || stampOf(clip) !== weighed ? null : !!res.inserts;
     clip.cmPhase = cmNote(res);
     clip.cmSource = "run";
     // Newer than the finding a removal took for the row (`cmTaken`, see
@@ -2940,6 +2963,7 @@ async function runFlatLane(clip, which, ask, call) {
   clip[`${which}Phase`] = t("phase.detecting");
   paintRow(clip);
   paintQueueNote();
+  const weighed = stampOf(clip);
   try {
     const found = await call();
     const runs = found.runs;
@@ -2958,7 +2982,8 @@ async function runFlatLane(clip, which, ask, call) {
       clip[`${which}Phase`] = t(`${which}.rowNote`, { n: runs.length });
       // Read short by a share that went away: shown, but not the answer that
       // greys the pass. See `alreadyDetected`.
-      clip[`${which}Short`] = !!found.partial;
+      // Nor one of a file read again since this began (`runCm`).
+      clip[`${which}Short`] = !!found.partial || stampOf(clip) !== weighed;
       // And onto the timeline now if that window is open on this row, which
       // it can be: the lanes do not stand aside for the editor, so a
       // detection can finish while its clip is being cut. That window reads
@@ -10656,12 +10681,14 @@ async function startExport() {
   // after a visit (`recheckLength`), which the run waits for.
   rereading = true;
   let stopped = [];
+  const settled = new Set();
+  const passed = [];
   try {
     if (rechecks.size) await Promise.all([...rechecks.values()]);
     // And a row nobody has opened since it was read: its file weighed again
     // (a stat each), and read afresh where it moved -- a recording still being
     // written when it was added, written now only up to the length it had then.
-    stopped = await restamp(ready());
+    stopped = await restamp(ready(), settled, passed);
   } finally {
     rereading = false;
   }
@@ -10674,7 +10701,7 @@ async function startExport() {
     sayNote("out.notReadAgain", { name: clipLabel(stopped[0]) });
     return;
   }
-  const list = ready();
+  let list = ready();
   if (!list.length) return;
   // Nor while the row the editor is on was cut by hand before its walk
   // landed: see `walkOwedRow`.
@@ -10682,6 +10709,29 @@ async function startExport() {
   if (owed) {
     sayNote("out.walkOwed", { name: clipLabel(owed) });
     return;
+  }
+  // A row `restamp` passed by because it owed the editor its walk, whose
+  // walk has landed since -- in the moments `walkOwedNow` waits, or while
+  // other rows were read again: weighed now, as every other row was. Taken
+  // as it stood, a recording still being written, opened and cut during the
+  // window's walk of the grown file, was written to the length the list had
+  // read before it grew, the tail and every edit there lost.
+  const late = passed.filter((c) => clips.includes(c) && c.state === "ready" && !c.walkOwed);
+  if (late.length) {
+    for (const c of late) settled.delete(c);
+    rereading = true;
+    try {
+      stopped = await restamp(late, settled);
+    } finally {
+      rereading = false;
+    }
+    if (abort) return;
+    if (stopped.length) {
+      sayNote("out.notReadAgain", { name: clipLabel(stopped[0]) });
+      return;
+    }
+    list = ready();
+    if (!list.length) return;
   }
   // The numbers in the names, held for the run. A row moved or taken out
   // while the list is being written would otherwise renumber the rows still

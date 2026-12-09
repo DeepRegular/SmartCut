@@ -1986,7 +1986,19 @@ fn take_range(
                 _ => lengths.own(&packet).unwrap_or(0.0),
             };
             if t >= range.1 {
-                break;
+                // **Not on a frame whose stamp alone is past the range**: one
+                // frame of a recording knocked seconds ahead by a damaged
+                // header, a gap after the frame before it and the frame after
+                // it back where the sound goes on (see `stray` below). Taken
+                // for the range's end, the rest of the range was left out (a
+                // stamp 23 s ahead, five seconds into `--keep 19.5-30`: 3.5 s
+                // of sound for 10.5 s). A frame that carries on from the one
+                // before, or a gap followed by frames that carry on from the
+                // frame after it, ends the range as it always did.
+                let gapped = reached.or(before).is_some_and(|r| t - r > dur / 2.0 + 1e-3);
+                if !gapped || !next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
+                    break;
+                }
             }
             // **A dropout an MP4 keeps as the length of the frame before it,
             // running past the range's end.** A packet stated at more than
@@ -2064,6 +2076,41 @@ fn take_range(
                 // what follows would land on top of it.
                 continue;
             }
+            // **The range's opening frame stamped out of place**: more than
+            // half a frame late after the frame passed over before it, with
+            // the frame after it starting before its middle (the rule `stray`
+            // below keeps inside a range). It is the frame that follows the
+            // one passed over, wherever its stamp says. Where that instant is
+            // before the range's opening it is passed over as that frame
+            // would be, and the range opens on the frame after it, as an
+            // undamaged recording's does; otherwise it opens the range there.
+            // Taken at its stamp, every frame up to the stamp went as `behind`
+            // it -- 91 ms of sound lost for a stamp 91 ms ahead, seconds for
+            // seconds -- and the opening was counted that much late.
+            //
+            // In the output's first range too (nothing written yet): there a
+            // stamp knocked past the range's end, let through by the end test
+            // above, opened the range at that stamp, every frame after it
+            // went as `behind` it, and the range's opening, counted seconds
+            // late, was carried as drift into every later range (one frame
+            // for `--keep 2-5 --keep 20-25` of a broadcast whose frame at
+            // 2.005 s is stamped 23 s ahead).
+            let mut head_stray = None;
+            if first.is_none() && t - pick_from > dur / 2.0 + 1e-3 {
+                if let Some(b) = before.filter(|&b| t - b > whole / 2.0 + 1e-3) {
+                    if next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
+                        if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                            crate::say!("  sound stamp {t:.4} out of place at the head of range {:.4}-{:.4}, belongs at {b:.4}", range.0, range.1);
+                        }
+                        if b + whole / 2.0 <= pick_from {
+                            before = Some(b + whole);
+                            dropped = false;
+                            continue;
+                        }
+                        head_stray = Some(b);
+                    }
+                }
+            }
             if first.is_none() && owed > 0.0 {
                 let next = packet.data().unwrap_or(&[]);
                 let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(next));
@@ -2114,8 +2161,11 @@ fn take_range(
             // the range), not for a track that starts after its pictures,
             // and not for a frame whose stamp alone is out of place (the
             // frame after it starts before its middle: see `stray` below).
-            let mut opening = (at, dur, before);
-            if first.is_none() && !runs_on && before.is_some() && written > 0.0 {
+            let mut opening = match head_stray {
+                Some(b) => (b, dur, Some(b)),
+                None => (at, dur, before),
+            };
+            if first.is_none() && head_stray.is_none() && !runs_on && before.is_some() && written > 0.0 {
                 let hole = t - pick_from;
                 if hole > dur / 2.0 + 1e-3 {
                     while due.is_empty() && !read_over {
@@ -2128,7 +2178,11 @@ fn take_range(
                     if !stray {
                         let next = packet.data().unwrap_or(&[]);
                         let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(next));
-                        if let Some(kept) = gap.lay(octx, hole, next, rewritten, track, written, clock)? {
+                        // Not where nothing was laid: a hole shorter than half
+                        // the silent frame a file with no clock is given (an
+                        // E-AC-3 track of short frames into an `.eac3`) is
+                        // closed up, and counted off as before.
+                        if let Some(kept) = gap.lay(octx, hole, next, rewritten, track, written, clock)?.filter(|&k| k > 0.0) {
                             if std::env::var("SMARTCUT_DEBUG").is_ok() {
                                 crate::say!("  sound head hole {:.4}-{:.4} in range {:.4}-{:.4} kept", pick_from, t, range.0, range.1);
                             }
@@ -2226,9 +2280,9 @@ fn take_range(
             reached = Some(match reached {
                 Some(r) if stray || at <= r - dur / 2.0 => r + dur,
                 Some(r) => r.max(at + dur),
-                None => at + dur,
+                None => head_stray.unwrap_or(at) + dur,
             });
-            if !stray {
+            if !stray && head_stray.is_none() {
                 latest = Some(latest.map_or(t, |l| l.max(t)));
             }
             if need_sync {
@@ -2329,6 +2383,30 @@ fn read_on(
             due.extend(late.rest().into_iter().map(|(_, p)| p));
         }
     }
+}
+
+/// Whether the track's next frame, read on to it, starts before `before` and
+/// inside the range that ends at `end`: that the frame just read is stamped
+/// out of place. See `stray` in [`take_range`].
+#[allow(clippy::too_many_arguments)]
+fn next_starts_before(
+    packets: &mut crate::input::Packets<'_>,
+    late: &mut crate::input::LateFrames,
+    due: &mut std::collections::VecDeque<ff::Packet>,
+    read_over: &mut bool,
+    ends: &mut TrackStop,
+    track: &AudioInfo,
+    src: &Source,
+    end: f64,
+    before: f64,
+) -> bool {
+    while due.is_empty() && !*read_over {
+        read_on(packets, late, due, read_over, ends, track.stream_index, src.start_time, end);
+    }
+    due.front().and_then(|p| p.pts()).is_some_and(|after| {
+        let after = after as f64 * track.time_base - src.start_time;
+        after < before && after < end
+    })
 }
 
 /// When a read for a sound track's range is over by the pictures: once they

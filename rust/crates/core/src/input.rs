@@ -1852,6 +1852,17 @@ fn states_frame_rate(ictx: &ff::format::context::Input) -> bool {
 /// "another video stream". Never a cover picture, a thumbnail track or a
 /// still for a larger one -- they are not the recording's pictures -- and
 /// where two are the same size libav's choice stands, as it always has.
+///
+/// **Nor a cover that is not flagged as one**, nor a stream the file itself
+/// puts below libav's choice. `ffmpeg -i v.mp4 -i cover.jpg -map 0 -map 1 -c
+/// copy` writes the picture as a track of its own, of one picture and not
+/// the default, with no cover flag: a 1280x720 one beside 640x360 pictures
+/// was taken for the recording, and the cut wrote that one picture and left
+/// the video out. So a stream its container says holds one picture is a
+/// still, and one ranked below libav's choice by what libav ranks first --
+/// the default flag, and not being for the impaired -- stays below it: a
+/// transport stream flags neither, so the two layers of a broadcast are
+/// weighed by size alone.
 pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::format::stream::Stream<'a>> {
     let best = ictx.streams().best(ff::media::Type::Video)?;
     // SAFETY: the streams and their parameters belong to the open context.
@@ -1859,16 +1870,61 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
         let par = s.parameters().as_ptr();
         i64::from((*par).width.max(0)) * i64::from((*par).height.max(0))
     };
+    // SAFETY: as above.
+    let disposition = |s: &ff::format::stream::Stream| unsafe { (*s.as_ptr()).disposition };
     let moving = |s: &ff::format::stream::Stream| {
         let still = ff::ffi::AV_DISPOSITION_ATTACHED_PIC
             | ff::ffi::AV_DISPOSITION_TIMED_THUMBNAILS
             | ff::ffi::AV_DISPOSITION_STILL_IMAGE;
         // SAFETY: as above.
-        s.parameters().medium() == ff::media::Type::Video && unsafe { (*s.as_ptr()).disposition & still == 0 }
+        s.parameters().medium() == ff::media::Type::Video
+            && disposition(s) & still == 0
+            && unsafe { (*s.as_ptr()).nb_frames } != 1
+            && ff::codec::decoder::find(s.parameters().id()).is_some()
+            // **A picture format is a cover until it says otherwise.** A
+            // .mkv states no frame count, and its cover may carry the default
+            // flag like the video: by size it would be the cover that is cut.
+            && (!matches!(
+                s.parameters().id(),
+                ff::codec::Id::MJPEG
+                    | ff::codec::Id::PNG
+                    | ff::codec::Id::BMP
+                    | ff::codec::Id::TIFF
+                    | ff::codec::Id::WEBP
+                    | ff::codec::Id::GIF
+                    | ff::codec::Id::JPEG2000
+                    | ff::codec::Id::JPEGLS
+            ) || unsafe { (*s.as_ptr()).nb_frames } > 1)
     };
+    // As `av_find_best_stream` ranks before anything else.
+    let rank = |s: &ff::format::stream::Stream| {
+        let impaired = ff::ffi::AV_DISPOSITION_HEARING_IMPAIRED | ff::ffi::AV_DISPOSITION_VISUAL_IMPAIRED;
+        i32::from(disposition(s) & impaired == 0) + i32::from(disposition(s) & ff::ffi::AV_DISPOSITION_DEFAULT != 0)
+    };
+    // **And of the same service.** A transport stream of a whole multiplex
+    // holds other channels' pictures as well, in programs of their own: the
+    // larger of those is another recording, which 0.9.9 did not cut either.
+    // The two layers of a broadcast are one program.
+    let programs = |index: usize| -> Vec<usize> {
+        // SAFETY: the context is open; its programs are only read.
+        unsafe {
+            let ctx = ictx.as_ptr();
+            (0..(*ctx).nb_programs as usize)
+                .filter(|&p| {
+                    let program = *(*ctx).programs.add(p);
+                    !program.is_null()
+                        && !(*program).stream_index.is_null()
+                        && (0..(*program).nb_stream_indexes as usize)
+                            .any(|k| *(*program).stream_index.add(k) as usize == index)
+                })
+                .collect()
+        }
+    };
+    let served = programs(best.index());
+    let beside = |s: &ff::format::stream::Stream| served.is_empty() || programs(s.index()).iter().any(|p| served.contains(p));
     let larger = ictx
         .streams()
-        .filter(|s| moving(s) && area(s) > area(&best))
+        .filter(|s| moving(s) && rank(s) >= rank(&best) && area(s) > area(&best) && beside(s))
         // The first of the largest: `max_by_key` keeps the last of equals.
         .fold(None::<ff::format::stream::Stream>, |kept, s| match kept {
             Some(k) if area(&k) >= area(&s) => Some(k),

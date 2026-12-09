@@ -2033,6 +2033,12 @@ fn run() -> Result<()> {
     // Refused, the run ended on "delete it" for a file it could rewrite.
     // Only the index's own refusals (`seek_index::Unfit`): a recording that
     // will not open stops the run as before.
+    //
+    // One 0.9.9 or before walked on the smaller of two pictures is made
+    // again for the next run's sake, as one of a joined recording is below
+    // (`remade_joined`): up to 0.9.9 it was read and never written, so a
+    // folder this user may not write in did not end the run over it.
+    let mut remade_pictures = false;
     let from_held = match held.as_ref().filter(|_| !as_proxy) {
         Some(ix) => match smartcut_core::scan_with(&input, ix) {
             Ok(src) => Some(src),
@@ -2045,10 +2051,14 @@ fn run() -> Result<()> {
                     );
                     None
                 }
+                Some(unfit @ smartcut_core::seek_index::Unfit::Pictures) => {
+                    smartcut_core::say!("note: {unfit}; it is made again");
+                    remade_pictures = true;
+                    None
+                }
                 Some(
                     unfit @ (smartcut_core::seek_index::Unfit::Empty
                     | smartcut_core::seek_index::Unfit::Older
-                    | smartcut_core::seek_index::Unfit::Pictures
                     | smartcut_core::seek_index::Unfit::Clock),
                 ) => {
                     smartcut_core::say!("note: {unfit}; it is made again");
@@ -2181,7 +2191,7 @@ fn run() -> Result<()> {
         // the run, as it always did.
         if src.read_whole {
             match smartcut_core::SeekIndex::of(&src, None).save(p) {
-                Err(e) if remade_joined => {
+                Err(e) if remade_joined || remade_pictures => {
                     smartcut_core::say!("note: {} was not made again: {e:#}", p.display())
                 }
                 saved => saved?,
@@ -2555,7 +2565,7 @@ fn run() -> Result<()> {
                 // share it was read from but cannot be written to is left as
                 // it was, and the scenes found are still the answer.
                 match (saved, &writing) {
-                    (Err(e), _) if writing.is_none() || remade_joined => smartcut_core::say!(
+                    (Err(e), _) if writing.is_none() || remade_joined || remade_pictures => smartcut_core::say!(
                         "note: {} was not given the thumbnail track: {e:#}",
                         p.display()
                     ),

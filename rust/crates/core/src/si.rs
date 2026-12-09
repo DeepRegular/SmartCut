@@ -1640,14 +1640,17 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
         }
         let pid = pid_of(p);
         eit_pid_heard |= pid == PID_EIT;
-        if let Some(pcr) = pcr_of(p) {
+        // Neither a clock nor an opening picture off a packet the receiver
+        // marked damaged: what it says is what the reception left of it.
+        let damaged = p[1] & 0x80 != 0;
+        if let Some(pcr) = pcr_of(p).filter(|_| !damaged) {
             clocks.insert(pid, pcr);
             first_clock.get_or_insert(pid);
             if opening.is_some() {
                 opening_clocks.entry(pid).or_insert(pcr);
             }
         }
-        if opening.is_none() {
+        if opening.is_none() && !damaged {
             opening = video_pts(p).map(|pts| (pid, pts));
             if opening.is_some() {
                 opening_clocks.clone_from(&clocks);

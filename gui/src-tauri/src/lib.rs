@@ -1403,7 +1403,7 @@ fn held_index(app: &tauri::AppHandle, path: &str) -> Option<SeekIndex> {
 /// background while another one is being edited, and neither pass may stand
 /// on the other's [`Opened`], [`Thumbs`] or [`Held`].
 fn scan_cached(app: &tauri::AppHandle, path: &str) -> Result<(Source, Option<SeekIndex>), String> {
-    scan_cached_reporting(app, path, None, None).map(|(src, held, _)| (src, held))
+    scan_cached_weighing(app, path, None, None, false).map(|(src, held, _)| (src, held))
 }
 
 /// As [`scan_cached`], with somewhere to say how far through the walk is.
@@ -1414,13 +1414,27 @@ fn scan_cached(app: &tauri::AppHandle, path: &str) -> Result<(Source, Option<See
 /// happened.
 ///
 /// And with what the recording weighed when it was walked (see [`Weight`]),
-/// where it was: for the caller that writes the walk down to hand to
-/// [`remember_index`].
+/// or opened on an index kept from before: for the caller that writes the
+/// walk down to hand to [`remember_index`], and what is made of the open
+/// after it.
 fn scan_cached_reporting(
     app: &tauri::AppHandle,
     path: &str,
     on: Option<smartcut_core::index::OnProgress>,
     stop: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(Source, Option<SeekIndex>, Option<Weight>), String> {
+    scan_cached_weighing(app, path, on, stop, true)
+}
+
+/// [`scan_cached_reporting`]; `held_too` weighs an open on a kept index as
+/// well, which [`scan_cached`]'s callers, throwing the weight away, need not
+/// pay.
+fn scan_cached_weighing(
+    app: &tauri::AppHandle,
+    path: &str,
+    on: Option<smartcut_core::index::OnProgress>,
+    stop: Option<&(dyn Fn() -> bool + Sync)>,
+    held_too: bool,
 ) -> Result<(Source, Option<SeekIndex>, Option<Weight>), String> {
     // The pass over the packets is the same answer every time, so a previous
     // session's is taken where there is one: about a second per gigabyte
@@ -1428,9 +1442,14 @@ fn scan_cached_reporting(
     // choosing a file and being able to move the pointer.
     let mut held = held_index(app, path);
     // Weighed before a byte is read when the file is to be walked: see
-    // [`Weight`]. Not for an index picked up from the cache, which was
-    // weighed when it was written.
-    let mut weighed = if held.is_none() { weigh(path) } else { None };
+    // [`Weight`]. An index picked up from the cache is of the file at this
+    // weight as well -- its key is the size and time, and its own record of
+    // the length is checked as it is read -- and the weight goes with it for
+    // the reason it goes with a walk: what is made of this open later (the
+    // pictures, the outline, a detection on the editor's recording) is of the
+    // file as it was here, and one that grew in the meantime had them kept
+    // under the grown file's key.
+    let mut weighed = if held.is_none() || held_too { weigh(path) } else { None };
     let mut src = match &held {
         Some(ix) => smartcut_core::scan_reporting(path, ix, on),
         // Ask whoever already knows. A recording on a disc has an index
@@ -3690,7 +3709,10 @@ fn index_clip_now(
     let stamp = stamp_of(weigh(path));
     // A walk given up because the row was taken out of the list reads as the
     // stop it was, not as the recording failing to read.
-    let (src, held, weighed) = scan_cached_reporting(app, path, Some(&on), Some(&stopped))
+    // The weight of a walk only: one from an index kept from before is not
+    // asked for (`held_too`), as nothing here writes that index again -- a
+    // weigh of every cached row a list is handed, over a share, for nothing.
+    let (src, held, weighed) = scan_cached_weighing(app, path, Some(&on), Some(&stopped), false)
         .map_err(|e| if stopped() { "cancelled".to_string() } else { e })?;
     if stopped() {
         return Err("cancelled".into());
@@ -4855,7 +4877,8 @@ async fn divide_clip(
         // in, the open reads a hundred megabytes looking for them, twice, and
         // the box closed during it went on reading all of that.
         let _reads = smartcut_core::input::stop_reads_when(move || DIVIDE_ASKED.load(Ordering::SeqCst) != mine);
-        let (src, _, _) = scan_cached_reporting(&app, &path, None, Some(&overtaken))?;
+        // No weight wanted: see `held_too`.
+        let (src, _, _) = scan_cached_weighing(&app, &path, None, Some(&overtaken), false)?;
         // A read stopped that way ends as at a failure, with part of an
         // answer, which is nobody's.
         if smartcut_core::input::reads_stopped() {
@@ -5395,9 +5418,11 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         let _reads = stop_reads_on(&app, |s| &s.editor, mine);
         // See [`remember_cm`].
         let before = weigh(&path);
-        let src = match opened_clone(&app, &path) {
-            Some(src) => src,
-            None => unopened_source(&app, &path)?,
+        // The editor's open's own weight where it is that open's recording:
+        // see [`flat_source`].
+        let (src, before) = match opened_clone(&app, &path) {
+            Some(src) => (src, opened_weight(&app, &path).or(before)),
+            None => (unopened_source(&app, &path)?, before),
         };
         let reporter = app.clone();
         let watcher = app.clone();
@@ -5511,6 +5536,8 @@ async fn detect_cm_at(path: String, app: tauri::AppHandle) -> Result<CmResult, S
         // Nor one read short by a share that went away: shown, not kept.
         let mut res = res;
         res.partial |= smartcut_core::input::reads_failed();
+        // Nor one of a file that changed while it was read: see [`remember_cm`].
+        res.partial |= before.is_some_and(|w| weigh(&path) != Some(w));
         if !res.partial {
             remember_cm(&app, &path, &res, before);
         }
@@ -5564,6 +5591,14 @@ impl FlatPass {
     fn read(runs: Vec<FlatRun>) -> Self {
         FlatPass { runs, partial: smartcut_core::input::reads_failed() }
     }
+
+    /// Partial as well where the recording no longer weighs what it did as
+    /// the pass began (`before`): the answer covers what was read, and a
+    /// window taking it as whole greyed a pass the grown file still owes.
+    fn moved(mut self, path: &str, before: Option<Weight>) -> Self {
+        self.partial |= before.is_some_and(|w| weigh(path) != Some(w));
+        self
+    }
 }
 
 /// Where the picture goes flat, against the recording the editor has open.
@@ -5600,7 +5635,8 @@ async fn detect_blank(
         // What the recording weighs before anything of it is read -- the
         // source as much as the pass: see [`remember_flat`].
         let before = weigh(&path);
-        let src = flat_source(&app, &path)?;
+        let (src, walked) = flat_source(&app, &path)?;
+        let before = walked.or(before);
         let reporter = app.clone();
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("blank", done));
@@ -5648,7 +5684,8 @@ async fn detect_silence(
         // What the recording weighs before anything of it is read -- the
         // source as much as the pass: see [`remember_flat`].
         let before = weigh(&path);
-        let src = flat_source(&app, &path)?;
+        let (src, walked) = flat_source(&app, &path)?;
+        let before = walked.or(before);
         let reporter = app.clone();
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("quiet", done));
@@ -5785,7 +5822,8 @@ async fn read_wave(path: String, app: tauri::AppHandle) -> Result<WaveOut, Strin
         // What the recording weighs before anything of it is read -- the
         // source as much as the pass: see [`remember_wave`].
         let before = weigh(&path);
-        let src = flat_source(&app, &path)?;
+        let (src, walked) = flat_source(&app, &path)?;
+        let before = walked.or(before);
         if src.audio.is_none() {
             return Err(tr!("音声がありません", "no audio").to_string());
         }
@@ -6036,11 +6074,28 @@ fn flat_keep(
 /// Neither pass looks at the access points, so there is nothing a walk would
 /// add -- and the copy is taken so the lock is let go before a pass that runs
 /// for a minute. Both as [`detect_cm`] does it, and for its reasons.
-fn flat_source(app: &tauri::AppHandle, path: &str) -> Result<Source, String> {
+///
+/// With, where it is the editor's, what the recording weighed when it was
+/// opened: the pass reads `src`, and a recording that grew after the
+/// editor opened it is read on the open's length and clock -- the outline
+/// stops a minute past the old end -- while a weight taken now is the grown
+/// file's, and the answer was kept under the grown file's key. See
+/// [`opened_weight`].
+fn flat_source(app: &tauri::AppHandle, path: &str) -> Result<(Source, Option<Weight>), String> {
     match opened_clone(app, path) {
-        Some(src) => Ok(src),
-        None => unopened_source(app, path),
+        Some(src) => Ok((src, opened_weight(app, path))),
+        None => unopened_source(app, path).map(|src| (src, None)),
     }
+}
+
+/// What the recording the editor has open as `path` weighed when it was
+/// opened ([`open_weighed`]); `None` where it is not open. Asked under
+/// [`Opened`]'s lock, which `open_now` moves the count and the weight under.
+fn opened_weight(app: &tauri::AppHandle, path: &str) -> Option<Weight> {
+    let state = app.state::<Opened>();
+    let guard = locked(&state.0);
+    guard.as_ref().filter(|s| s.path == path)?;
+    open_weighed(app.state::<Generation>().0.load(Ordering::SeqCst))
 }
 
 /// A recording nothing has open, for a pass that reads its streams: the
@@ -6318,7 +6373,8 @@ async fn detect_blank_at(
         // What the recording weighs before anything of it is read -- the
         // source as much as the pass: see [`remember_flat`].
         let before = weigh(&path);
-        let src = flat_source(&app, &path)?;
+        let (src, walked) = flat_source(&app, &path)?;
+        let before = walked.or(before);
         let reporter = app.clone();
         let owned = path.clone();
         let say = move |done: f64| {
@@ -6340,7 +6396,9 @@ async fn detect_blank_at(
         if stopped() {
             return Err("cancelled".into());
         }
-        Ok(FlatPass::read(runs))
+        // A file that changed while it was read -- a row read again since,
+        // grown -- is answered as the part it is: see [`remember_flat`].
+        Ok(FlatPass::read(runs).moved(&path, before))
     })
     .await
 }
@@ -6380,7 +6438,8 @@ async fn detect_quiet_at(
         // What the recording weighs before anything of it is read -- the
         // source as much as the pass: see [`remember_flat`].
         let before = weigh(&path);
-        let src = flat_source(&app, &path)?;
+        let (src, walked) = flat_source(&app, &path)?;
+        let before = walked.or(before);
         if src.audio.is_none() {
             return Err(tr!("音声がありません", "no audio").to_string());
         }
@@ -6393,7 +6452,9 @@ async fn detect_quiet_at(
         if stopped() {
             return Err("cancelled".into());
         }
-        Ok(FlatPass::read(runs))
+        // A file that changed while it was read -- a row read again since,
+        // grown -- is answered as the part it is: see [`remember_flat`].
+        Ok(FlatPass::read(runs).moved(&path, before))
     })
     .await
 }
