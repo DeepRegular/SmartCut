@@ -1853,16 +1853,19 @@ fn states_frame_rate(ictx: &ff::format::context::Input) -> bool {
 /// still for a larger one -- they are not the recording's pictures -- and
 /// where two are the same size libav's choice stands, as it always has.
 ///
-/// **Nor a cover that is not flagged as one**, nor a stream the file itself
-/// puts below libav's choice. `ffmpeg -i v.mp4 -i cover.jpg -map 0 -map 1 -c
-/// copy` writes the picture as a track of its own, of one picture and not
-/// the default, with no cover flag: a 1280x720 one beside 640x360 pictures
-/// was taken for the recording, and the cut wrote that one picture and left
-/// the video out. So a stream its container says holds one picture is a
-/// still, and one ranked below libav's choice by what libav ranks first --
-/// the default flag, and not being for the impaired -- stays below it: a
-/// transport stream flags neither, so the two layers of a broadcast are
-/// weighed by size alone.
+/// **Nor a cover that is not flagged as one.** `ffmpeg -i v.mp4 -i cover.jpg
+/// -map 0 -map 1 -c copy` writes the picture as a track of its own, of one
+/// picture and not the default, with no cover flag: a 1280x720 one beside
+/// 640x360 pictures was taken for the recording, and the cut wrote that one
+/// picture and left the video out. So a stream its container says holds one
+/// picture is a still, and so is a picture format that does not say it
+/// holds more.
+///
+/// **The default flag does not hold the smaller back.** A `.mkv` or `.mp4`
+/// of two moving tracks, the first flagged default as muxers flag it, is
+/// read by its larger one like the two layers of a broadcast, which flag
+/// neither. A track for the impaired still stays below one that is not, as
+/// libav ranks it.
 pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::format::stream::Stream<'a>> {
     let best = ictx.streams().best(ff::media::Type::Video)?;
     // SAFETY: the streams and their parameters belong to the open context.
@@ -1896,10 +1899,10 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
                     | ff::codec::Id::JPEGLS
             ) || unsafe { (*s.as_ptr()).nb_frames } > 1)
     };
-    // As `av_find_best_stream` ranks before anything else.
+    // As `av_find_best_stream` ranks, less the default flag (above).
     let rank = |s: &ff::format::stream::Stream| {
         let impaired = ff::ffi::AV_DISPOSITION_HEARING_IMPAIRED | ff::ffi::AV_DISPOSITION_VISUAL_IMPAIRED;
-        i32::from(disposition(s) & impaired == 0) + i32::from(disposition(s) & ff::ffi::AV_DISPOSITION_DEFAULT != 0)
+        i32::from(disposition(s) & impaired == 0)
     };
     // **And of the same service.** A transport stream of a whole multiplex
     // holds other channels' pictures as well, in programs of their own: the

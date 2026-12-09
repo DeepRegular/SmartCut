@@ -210,6 +210,27 @@ else
   bad "two layers: the copy is named" "$(grep 'not carried' "$OUT/two-layers.log" | head -1)"
 fi
 
+# The same two streams in a .mkv and an .mp4, the small one first and the
+# only one flagged default, as a muxer flags them. libav takes the default;
+# the cut is of the larger all the same.
+for ext in mkv mp4; do
+  ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc=size=176x120:rate=30000/1001:duration=12" \
+    -f lavfi -i "testsrc2=size=640x360:rate=30000/1001:duration=12" \
+    -map 0:v -map 1:v -c:v libx264 -g 15 -preset ultrafast \
+    -disposition:v:0 default -disposition:v:1 0 "$FX/two-default.$ext" || {
+    echo "could not write the fixture" >&2; exit 2;
+  }
+  "$CUT" "$FX/two-default.$ext" --keep 2-8 -o "$OUT/two-default-cut.$ext" > "$OUT/two-default-$ext.log" 2>&1
+  size=$(ffprobe -v error -select_streams v -show_entries stream=width,height \
+         -of csv=p=0 "$OUT/two-default-cut.$ext" 2>/dev/null | head -1)
+  if [ "${size%,}" = "640,360" ]; then
+    ok "two tracks in .$ext, the small one default: the larger is cut" "$size"
+  else
+    bad "two tracks in .$ext, the small one default: the larger is cut" "${size:-no output}"
+  fi
+done
+
 echo
 echo "=== $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]
