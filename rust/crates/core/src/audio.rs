@@ -906,6 +906,23 @@ pub struct Reencoder {
     /// the same samples) the moment anything would change them other than a
     /// fade. See [`int32_pcm`].
     wide: Option<Wide>,
+    /// A packet stamped well past where the sound has reached, held until
+    /// the packet after it says whether it is a hole in the sound or one
+    /// frame whose stamp alone is out of place. See `take`.
+    ahead: Option<Ahead>,
+    /// How long the last frame taken was, in the recording's samples: what
+    /// "well past" is measured by.
+    last_n: i64,
+}
+
+/// A packet [`Reencoder::take`] has not decoded yet, with what it was
+/// offered with.
+struct Ahead {
+    packet: ff::Packet,
+    audio: AudioInfo,
+    start_time: f64,
+    window: (i64, i64),
+    fades: Fades,
 }
 
 /// How many samples late an encoder's output is beyond the delay it declares.
@@ -1052,6 +1069,8 @@ impl Reencoder {
             held: None,
             restates: encoder_for(target) == ff::codec::Id::FLAC,
             wide,
+            ahead: None,
+            last_n: 0,
         })
     }
 
@@ -1077,6 +1096,9 @@ impl Reencoder {
     /// What is kept is everything that describes the output -- the encoder,
     /// the count, and the samples already decoded and not yet framed.
     pub fn retune(&mut self, params: ff::codec::Parameters, audio: &AudioInfo) -> Result<()> {
+        // A packet held back belongs to the recording before, and is read
+        // by its decoder.
+        self.settle_ahead()?;
         if !int32_pcm(params.id()) || audio.sample_rate != self.sample_rate {
             self.wide = None;
         }
@@ -1186,6 +1208,8 @@ impl Reencoder {
     ) -> Result<()> {
         let fresh = self.window != Some(window);
         if fresh {
+            // What was held back belongs to the window before.
+            self.settle_ahead()?;
             self.close_window();
             self.window = Some(window);
             self.next = window.0;
@@ -1229,6 +1253,71 @@ impl Reencoder {
                 return Ok(());
             }
         }
+        // **One frame stamped seconds ahead is not a hole.** A damaged PES
+        // header knocks a frame's stamp ahead while the frame itself sits
+        // where it always was. Taken at its stamp, the stretch up to it was
+        // laid down as silence and every frame after it, stamped behind it,
+        // was passed over as one offered again: `--audio-mode reencode` of
+        // a broadcast with one sound frame 0.73 s ahead lost 0.73 s of the
+        // range's sound to silence (seconds, for a stamp further on). So a
+        // packet stamped more than half a frame past where the sound has
+        // reached waits for the next one: back where the sound goes on, the
+        // held one is passed over, a frame's hole as the copy leaves it
+        // (see `end_doubted` in [`crate::cut`]); anything else, a real hole
+        // in the sound, and it is taken first, as it always was. Every frame
+        // of an ordinary recording comes after the one before it, so what is
+        // taken and in what order is unchanged.
+        if let Some(first) = self.stamped_at(packet, audio, start_time) {
+            let slack = (self.last_n / 2).max(i64::from(self.sample_rate) / 100);
+            if let Some(held) = self.ahead.take() {
+                // Carrying on from where the held one belongs: a frame after
+                // the sound reached, the held one's own place.
+                if first - self.next <= self.last_n + slack {
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  sound frame stamped ahead of the sound around it passed over (re-encoded)");
+                    }
+                } else {
+                    self.decode(&held.packet, &held.audio, held.start_time, held.window, held.fades)?;
+                }
+            }
+            if self.last_n > 0
+                && self.next > self.opens.max(window.0)
+                && first - self.next > slack
+            {
+                self.ahead = Some(Ahead { packet: packet.clone(), audio: audio.clone(), start_time, window, fades });
+                return Ok(());
+            }
+        }
+        self.decode(packet, audio, start_time, window, fades)
+    }
+
+    /// The recording's sample a packet's stamp puts it at, as `take_frame`
+    /// reads a frame's.
+    fn stamped_at(&self, packet: &ff::Packet, audio: &AudioInfo, start_time: f64) -> Option<i64> {
+        let t = packet.pts()? as f64 * audio.time_base - start_time;
+        t.is_finite()
+            .then(|| ((t * self.sample_rate as f64).round() as i64).clamp(i64::MIN / 4, i64::MAX / 4))
+    }
+
+    /// Take a packet held back by `take`, where nothing came after it to say
+    /// what it was: as it always was taken.
+    fn settle_ahead(&mut self) -> Result<()> {
+        match self.ahead.take() {
+            Some(held) => self.decode(&held.packet, &held.audio, held.start_time, held.window, held.fades),
+            None => Ok(()),
+        }
+    }
+
+    /// Decode a packet `take` has passed and keep what falls in `window`.
+    fn decode(
+        &mut self,
+        packet: &ff::Packet,
+        audio: &AudioInfo,
+        start_time: f64,
+        window: (i64, i64),
+        fades: Fades,
+    ) -> Result<()> {
+        let pos = packet.position() as i64;
         if packet.pts().is_some() {
             self.last_pos = pos;
         }
@@ -1300,6 +1389,7 @@ impl Reencoder {
         if hi <= lo {
             return Ok(());
         }
+        self.last_n = n;
         // A hole in the track: silence for it, so that what follows
         // stays where it was. Under half a frame is the timestamps'
         // own rounding -- a Matroska track keeps milliseconds, a few
@@ -1617,6 +1707,7 @@ impl Reencoder {
         // Everything still on the input side, and then the resampler's own
         // tail after it -- in that order, or the last few milliseconds of
         // the track arrive in front of the samples they follow.
+        self.settle_ahead()?;
         self.close_window();
         self.convert()?;
         self.flush_resampler()?;
@@ -3577,7 +3668,36 @@ fn decode_on(
             break;
         }
     }
+    put_back_strays(&mut frames);
     Ok(frames)
+}
+
+/// **One frame whose stamp alone is out of place goes where it belongs.** A
+/// damaged PES header knocks a frame's stamp seconds ahead or behind, while
+/// the frame sits where it always did: the frame after it carries on from
+/// the frame before it as though it were in its place. Read at its stamp,
+/// such a frame at a range's end was no frame the edge fell in -- the edge
+/// looked like a hole, and the fade-out asked for there was left off
+/// altogether -- and one inside a fade stopped the run there (stamped
+/// behind), so the frames before it went out at full level. Put back, it is
+/// patched like any other: the writers look the patch up by its stamp, and
+/// [`crate::sound`] lays it where it belongs, as here; the cut leaves it out
+/// (see `end_doubted` there). A hole in the sound -- the frame after
+/// following on from this one, not from the one before -- is left as it is,
+/// and so is every frame of an ordinary recording, each following on from
+/// the one before it.
+fn put_back_strays(frames: &mut [Decoded]) {
+    for i in 1..frames.len().saturating_sub(1) {
+        let end = frames[i - 1].first + frames[i - 1].len() as i64;
+        let len = frames[i].len() as i64;
+        let half = len / 2;
+        if len > 0
+            && (frames[i].first - end).abs() > half
+            && (frames[i + 1].first - (end + len)).abs() <= half
+        {
+            frames[i].first = end;
+        }
+    }
 }
 
 /// Which of the decoded frames are to be written again.
@@ -4339,6 +4459,29 @@ mod tests {
                 assert_eq!((*raw).ch_layout.u.mask, mask);
             }
         }
+    }
+
+    #[test]
+    fn a_frame_stamped_out_of_place_alone_is_put_back() {
+        // Ahead and behind, the frame after it carrying on from the one
+        // before as though it were in its place.
+        for wild in [1024 * 1100, -1024 * 1100] {
+            let mut frames = vec![decoded(0, 1024), decoded(wild, 1024), decoded(2048, 1024), decoded(3072, 1024)];
+            put_back_strays(&mut frames);
+            assert_eq!(frames.iter().map(|f| f.first).collect::<Vec<_>>(), vec![0, 1024, 2048, 3072]);
+        }
+        // A hole in the sound: the frame after the jump follows on from it.
+        let mut frames = vec![decoded(0, 1024), decoded(48_000, 1024), decoded(49_024, 1024)];
+        put_back_strays(&mut frames);
+        assert_eq!(frames[1].first, 48_000);
+        // A frame dropped: the next one is a frame late, and stays so.
+        let mut frames = vec![decoded(0, 1024), decoded(2048, 1024), decoded(3072, 1024)];
+        put_back_strays(&mut frames);
+        assert_eq!(frames.iter().map(|f| f.first).collect::<Vec<_>>(), vec![0, 2048, 3072]);
+        // A millisecond clock's rounding is not out of place.
+        let mut frames = vec![decoded(0, 1024), decoded(1030, 1024), decoded(2045, 1024)];
+        put_back_strays(&mut frames);
+        assert_eq!(frames[1].first, 1030);
     }
 
     #[test]

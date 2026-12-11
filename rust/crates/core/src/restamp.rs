@@ -192,6 +192,16 @@ impl Restamp {
             .collect()
     }
 
+    /// For each seam ([`Restamp::seams`], in order), how far the clock the
+    /// file states steps back there, in seconds: the recording after the
+    /// join stamps its first picture this much before where the joined clock
+    /// puts it, relative to the recording before. The amount
+    /// [`overlap_at`] weighs before it drops an overlap; negative where the
+    /// stated clock leaps forward. Read only.
+    pub fn steps(&self) -> Vec<f64> {
+        self.pieces.windows(2).map(|w| apart(w[1].shift, w[0].shift) as f64 / TICK).collect()
+    }
+
     /// What to add to a time read at `at` bytes into the clip.
     pub fn shift_at(&self, at: u64) -> i64 {
         match self.pieces.binary_search_by_key(&at, |p| p.at) {
@@ -435,8 +445,9 @@ pub enum Cat {
 /// short of its bytes; see [`cat_of`].
 const CAT_SAMPLES: u64 = 64;
 
-/// What is read at each of them, and the most that is read looking for a
-/// clock reference there.
+/// What is read at each of them, and the size past which [`sample_on`] stops
+/// growing the read looking for a clock reference there (it grows fourfold
+/// each time, so its last read is up to twice this).
 const CAT_WINDOW: usize = 128 << 10;
 const CAT_WINDOW_MAX: usize = 1 << 20;
 
@@ -473,8 +484,12 @@ const CAT_HOLD: usize = 3;
 const CAT_SANE: (i64, i64) = (-90_000, 5 * 90_000);
 
 /// How many units a picture or sound PID has to begin in [`whole`]'s read
-/// for its span to say where a recording on it begins and ends: a second of
-/// pictures or of sound, which no packet damage makes of a PID.
+/// for its span to say where a recording on it begins and ends: a second and
+/// a half of pictures, and a second of sound where each unit is one frame (a
+/// broadcast's AAC on BS and terrestrial); a channel that packs several
+/// frames into a unit (the CS channels measured send about nine a second)
+/// needs about five seconds of sound for it. No packet damage makes that of
+/// a PID.
 const CAT_MOVE_UNITS: u32 = 48;
 
 /// How many runs of PIDs [`whole`] keeps to say what lies between two leaps

@@ -1925,15 +1925,58 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
     };
     let served = programs(best.index());
     let beside = |s: &ff::format::stream::Stream| served.is_empty() || programs(s.index()).iter().any(|p| served.contains(p));
+    // **And it runs as long as the programme.** A cover re-encoded as it is
+    // muxed -- `ffmpeg -i v.mp4 -i song.mp3 -map 0:v -map 1 out.mkv`, whose
+    // album art becomes a one- or two-picture H.264 or VP9 track -- is in no
+    // still format, and a Matroska file states no frame count: a 1500x1500
+    // cover beside 640x360 pictures was cut as one picture and the sound.
+    // What a container says each track lasts tells it from the programme:
+    // a candidate is taken only where it says so for both and the candidate
+    // lasts at least half as long. Where it says nothing, libav's choice
+    // stands, as in 0.9.9. Not asked of a transport stream, which carries no
+    // cover and states no length of its own (libav's is a guess off the
+    // stamps): the two layers of a broadcast go by size whatever the rain
+    // took from the larger.
+    let transport = is_transport_stream(ictx);
+    let lasts_too = |s: &ff::format::stream::Stream| transport || lasts(ictx, s).zip(lasts(ictx, &best)).is_some_and(|(c, b)| c >= b / 2.0);
     let larger = ictx
         .streams()
-        .filter(|s| moving(s) && rank(s) >= rank(&best) && area(s) > area(&best) && beside(s))
+        .filter(|s| moving(s) && rank(s) >= rank(&best) && area(s) > area(&best) && beside(s) && lasts_too(s))
         // The first of the largest: `max_by_key` keeps the last of equals.
         .fold(None::<ff::format::stream::Stream>, |kept, s| match kept {
             Some(k) if area(&k) >= area(&s) => Some(k),
             _ => Some(s),
         });
     Some(larger.unwrap_or(best))
+}
+
+/// How long the container says the stream `s` lasts, in seconds, where it
+/// says: in a Matroska file the track's `DURATION` tag (which ffmpeg and
+/// mkvmerge write; libavformat may fill a track's own duration in from the
+/// whole file's, so that is not taken there), elsewhere the track's own
+/// duration (an MP4's or a QuickTime file's from its sample table).
+fn lasts(ictx: &ff::format::context::Input, s: &ff::format::stream::Stream) -> Option<f64> {
+    let matroska = ictx.format().name().split(',').any(|n| n.trim() == "matroska");
+    if matroska {
+        return s.metadata().iter().find_map(|(k, v)| {
+            let k = k.to_ascii_uppercase();
+            if k != "DURATION" && !k.starts_with("DURATION-") {
+                return None;
+            }
+            // HH:MM:SS.fraction
+            let mut parts = v.trim().split(':');
+            let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
+                return None;
+            }
+            let t = h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?;
+            (t.is_finite() && t > 0.0).then_some(t)
+        });
+    }
+    // SAFETY: the stream belongs to the open context and is only read.
+    let d = unsafe { (*s.as_ptr()).duration };
+    let tb = f64::from(s.time_base());
+    (d > 0 && d != ff::ffi::AV_NOPTS_VALUE && tb > 0.0).then_some(d as f64 * tb).filter(|t| t.is_finite())
 }
 
 /// Whether [`main_pictures`] chose other pictures than libavformat would:

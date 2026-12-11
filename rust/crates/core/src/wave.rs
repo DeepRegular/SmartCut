@@ -133,7 +133,13 @@ pub struct WaveBuilder {
     /// would otherwise ask for a vector that size.
     most: usize,
     frame: ff::frame::Audio,
-    levels: Vec<f32>,
+    /// The last frame decoded, not drawn until the next one is: where it
+    /// starts, its rate and its samples' levels. See [`WaveBuilder::lay`].
+    held: Option<(f64, f64, Vec<f32>)>,
+    /// Where the last frame drawn ends.
+    ended: Option<f64>,
+    /// A levels buffer to decode the next frame into.
+    spare: Option<Vec<f32>>,
     peak: Vec<f32>,
     energy: Vec<(f64, u32)>,
     /// How far into the recording the sound has been read, in seconds.
@@ -167,7 +173,9 @@ impl WaveBuilder {
             declared: audio.sample_rate.max(1) as f64,
             most: most_buckets(src.duration),
             frame: ff::frame::Audio::empty(),
-            levels: Vec::new(),
+            held: None,
+            ended: None,
+            spare: None,
             peak: Vec::new(),
             energy: Vec::new(),
             reached: 0.0,
@@ -194,35 +202,65 @@ impl WaveBuilder {
                 0 => self.declared,
                 own => f64::from(own),
             };
-            if !sample_levels(&self.frame, &mut self.levels) {
+            let mut levels = self.spare.take().unwrap_or_default();
+            if !sample_levels(&self.frame, &mut levels) {
+                self.spare = Some(levels);
                 continue;
             }
-            for (n, &v) in self.levels.iter().enumerate() {
-                let at = t + n as f64 / rate;
-                if at < 0.0 {
-                    continue;
-                }
-                let b = (at / STEP) as usize;
-                if b >= self.most {
-                    continue;
-                }
-                if b >= self.peak.len() {
-                    self.peak.resize(b + 1, 0.0);
-                    self.energy.resize(b + 1, (0.0, 0));
-                }
-                self.peak[b] = self.peak[b].max(v);
-                let e = &mut self.energy[b];
-                e.0 += f64::from(v) * f64::from(v);
-                e.1 += 1;
+            if let Some(before) = self.held.replace((t, rate, levels)) {
+                self.lay(before, Some(t));
             }
-            self.reached = self.reached.max(t);
         }
+    }
+
+    /// **One frame stamped out of place** -- its time alone knocked ahead or
+    /// back by a damaged header, the frame after it where the sound carries
+    /// on -- is drawn end to end, where the quiet detection puts it
+    /// ([`crate::cm::out_of_place`]): drawn at its stamp, it left a notch of
+    /// silence a bucket wide where it belongs and its level seconds away.
+    /// Each frame is held until the next is decoded for that; a real gap is
+    /// followed by frames that carry on from the frame after it, and every
+    /// frame of an ordinary recording is drawn where it is stamped.
+    fn lay(&mut self, frame: (f64, f64, Vec<f32>), next: Option<f64>) {
+        let (mut t, rate, levels) = frame;
+        let dur = levels.len() as f64 / rate;
+        if let Some(end) = self.ended.filter(|&end| crate::cm::out_of_place(end, t, dur, next)) {
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  outline: sound stamp {t:.4} out of place, drawn at {end:.4}");
+            }
+            t = end;
+        }
+        self.ended = Some(t + dur);
+        for (n, &v) in levels.iter().enumerate() {
+            let at = t + n as f64 / rate;
+            if at < 0.0 {
+                continue;
+            }
+            let b = (at / STEP) as usize;
+            if b >= self.most {
+                continue;
+            }
+            if b >= self.peak.len() {
+                self.peak.resize(b + 1, 0.0);
+                self.energy.resize(b + 1, (0.0, 0));
+            }
+            self.peak[b] = self.peak[b].max(v);
+            let e = &mut self.energy[b];
+            e.0 += f64::from(v) * f64::from(v);
+            e.1 += 1;
+        }
+        self.reached = self.reached.max(t);
+        self.spare = Some(levels);
     }
 
     /// What it came to, once the read is over.
     pub fn finish(mut self) -> Wave {
         let _ = self.decoder.send_eof();
         self.drain();
+        // The last frame, with nothing after it to say it is out of place.
+        if let Some(last) = self.held.take() {
+            self.lay(last, None);
+        }
         Wave {
             step: STEP,
             peak: self.peak.iter().map(|&v| level_byte(f64::from(v))).collect(),

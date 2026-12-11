@@ -97,7 +97,16 @@ pub fn data_groups(payload: &[u8], mut visit: impl FnMut(u8, &[u8])) {
         let Some(body) = payload.get(i + 5..i + 5 + size) else {
             return;
         };
-        visit(id, body);
+        // **Not a group whose CRC does not check**, which a receiver throws
+        // away: what reception damage left of a statement. Read, it put up
+        // a line of characters nobody sent in the preview, and a range
+        // opening on it carried it as the line on screen (which a receiver
+        // drops), not the line before it that was really still up. Every
+        // group measured here checks: 58,514 in the heads of 359 captioned
+        // broadcast recordings, and two recorder BD-RE clips'.
+        if payload.get(i..i + 5 + size + 2).is_some_and(|group| crc16(group) == 0) {
+            visit(id, body);
+        }
         i += 5 + size + 2; // + CRC16
     }
 }
@@ -1309,7 +1318,8 @@ mod tests {
             let n = units.len();
             payload.extend_from_slice(&[1 << 2, 0, 0, (n >> 8) as u8, n as u8]);
             payload.extend_from_slice(&units);
-            payload.extend_from_slice(&[0, 0]); // the CRC, which this does not check
+            let crc = crc16(&payload[3..]);
+            payload.extend_from_slice(&crc.to_be_bytes());
             payload
         };
         for identifier in [0x80, 0x81] {
@@ -1317,6 +1327,12 @@ mod tests {
             data_groups(&group(identifier), |id, _| seen.push(id));
             assert_eq!(seen, vec![1], "identifier {identifier:#04x}");
         }
+        // One the reception damaged is not read, as a receiver does not.
+        let mut damaged = group(0x80);
+        damaged[12] ^= 0x5A;
+        let mut seen = Vec::new();
+        data_groups(&damaged, |id, _| seen.push(id));
+        assert!(seen.is_empty(), "a group whose CRC does not check");
         let mut seen = Vec::new();
         data_groups(&group(0x82), |id, _| seen.push(id));
         assert!(seen.is_empty());

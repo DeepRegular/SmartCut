@@ -434,33 +434,65 @@ struct SourceInfo {
     /// Whether this read found the file to be recordings joined end to end
     /// and read it on one clock ([`smartcut_core::input::Input::found_joined`]).
     joined: bool,
-    /// Where it did, and every join is two recordings of one channel whose
-    /// overlap is dropped ([`cat_moves`]): those holes. Empty otherwise.
+    /// Where it did, how the clock the file states maps onto the joined one
+    /// ([`cat_moves`]). Empty otherwise.
     cat_moves: Vec<(f64, f64)>,
 }
 
-/// The overlaps dropped at the joins of a file read as recordings joined end
-/// to end, where every join is one (two recordings of one channel, the copy
-/// before the join left out: `Seam::ends` ahead of its time). Read on the
-/// clock the file states -- the editor's outline, before a walk finds the
-/// joins -- such a file runs on the broadcast's own clock, and a time on it
-/// is a time on the joined clock once each hole at or before it is added.
-/// See `rejoinedOnto` in `main.js`. Empty for anything else: a join of
-/// another kind leaves the stated clock meaning nothing on the joined one.
+/// How the clock the file states maps onto the joined one, for a file read
+/// as recordings of one channel joined end to end whose clock steps BACK at
+/// every join: per join, the stretch of the joined clock the stated clock
+/// does not reach, as `(start, end)`. Read on the clock the file states --
+/// the editor's outline, before a walk finds the joins -- a time on it is a
+/// time on the joined clock once each stretch at or before it is added. See
+/// `rejoinedOnto` in `main.js`.
+///
+/// A join whose overlap is dropped gives the hole it leaves (`Seam::ends` to
+/// the first picture after it), as before. A join kept whole -- the later
+/// recording sends no time and offset table, or its table or service does
+/// not agree, so it is not taken for an overlap -- gives
+/// `(time - step, time)`, `step` being how far the stated clock goes back
+/// there ([`smartcut_core::restamp::Restamp::steps`]): the later recording's
+/// stated times plus `step` are its joined times. Left empty as such a list
+/// was until 0.9.10 where it cannot say it: a join on which the stated clock
+/// leaps forward (the joined clock closes the gap up, and the outline's later
+/// times are ahead of it), or a table that does not read.
 fn cat_moves(src: &Source) -> Vec<(f64, f64)> {
     let eps = src.video.frame_duration() / 2.0;
-    if src.input.found_joined().is_none()
-        || src.joins.is_empty()
-        || src.joins.iter().any(|s| s.ends >= s.time - eps)
-    {
+    if src.input.found_joined().is_none() || src.joins.is_empty() {
         return Vec::new();
     }
-    let holes: Vec<(f64, f64)> = src
-        .unwritten()
-        .into_iter()
-        .filter(|&(a, _)| src.joins.iter().any(|s| (s.ends - a).abs() < 1e-6))
-        .collect();
-    if holes.len() == src.joins.len() { holes } else { Vec::new() }
+    // The table the open was made with, out of the name it was opened by
+    // (`restamp:<table>|<url>`, see `smartcut_core::input`).
+    let Some(table) = src
+        .input
+        .url
+        .strip_prefix("restamp:")
+        .and_then(|rest| rest.split_once('|'))
+        .and_then(|(table, _)| smartcut_core::restamp::Restamp::decode(table))
+    else {
+        return Vec::new();
+    };
+    let steps = table.steps();
+    if steps.len() != src.joins.len() {
+        return Vec::new();
+    }
+    let holes = src.unwritten();
+    let mut moves = Vec::with_capacity(src.joins.len());
+    for (s, &step) in src.joins.iter().zip(&steps) {
+        if s.ends < s.time - eps {
+            // Dropped: the hole it leaves, as the timeline closes it up.
+            match holes.iter().find(|&&(a, _)| (s.ends - a).abs() < 1e-6) {
+                Some(&hole) => moves.push(hole),
+                None => return Vec::new(),
+            }
+        } else if step > eps {
+            moves.push((s.time - step, s.time));
+        } else if step < -eps {
+            return Vec::new();
+        }
+    }
+    moves
 }
 
 /// One row of the clip list, once the recording behind it has been read.
@@ -5420,8 +5452,8 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         let before = weigh(&path);
         // The editor's open's own weight where it is that open's recording:
         // see [`flat_source`].
-        let (src, before) = match opened_clone(&app, &path) {
-            Some(src) => (src, opened_weight(&app, &path).or(before)),
+        let (src, before) = match opened_weighed(&app, &path) {
+            Some((src, weighed)) => (src, weighed.or(before)),
             None => (unopened_source(&app, &path)?, before),
         };
         let reporter = app.clone();
@@ -5455,6 +5487,11 @@ async fn detect_cm(path: String, inserts: bool, app: tauri::AppHandle) -> Result
         // Nor one read short by a share that went away: shown, not kept.
         let mut res = res;
         res.partial |= smartcut_core::input::reads_failed();
+        // Nor one of a file that is not what the open read -- grown or
+        // replaced since the editor opened it, or while this read it: the
+        // answer covers the open, and taken as whole it greyed a pass the file
+        // as it is now still owes. As [`detect_cm_at`] marks it.
+        res.partial |= before.is_some_and(|w| weigh(&path) != Some(w));
         if !res.partial {
             remember_cm(&app, &path, &res, before);
         }
@@ -5654,7 +5691,8 @@ async fn detect_blank(
             say,
             before,
         )
-        .map(FlatPass::read)
+        // Partial where the file is not what the open read: see `detect_cm`.
+        .map(|runs| FlatPass::read(runs).moved(&path, before))
     })
     .await
 }
@@ -5690,7 +5728,9 @@ async fn detect_silence(
         let say = move |done: f64| {
             let _ = reporter.emit("flat-progress", ("quiet", done));
         };
-        quiet_now(&app, &src, &path, min_seconds, threshold_db, say, before).map(FlatPass::read)
+        // Partial where the file is not what the open read: see `detect_cm`.
+        quiet_now(&app, &src, &path, min_seconds, threshold_db, say, before)
+            .map(|runs| FlatPass::read(runs).moved(&path, before))
     })
     .await
 }
@@ -6080,22 +6120,32 @@ fn flat_keep(
 /// editor opened it is read on the open's length and clock -- the outline
 /// stops a minute past the old end -- while a weight taken now is the grown
 /// file's, and the answer was kept under the grown file's key. See
-/// [`opened_weight`].
+/// [`opened_weighed`].
 fn flat_source(app: &tauri::AppHandle, path: &str) -> Result<(Source, Option<Weight>), String> {
-    match opened_clone(app, path) {
-        Some(src) => Ok((src, opened_weight(app, path))),
+    match opened_weighed(app, path) {
+        Some((src, weighed)) => Ok((src, weighed)),
         None => unopened_source(app, path).map(|src| (src, None)),
     }
 }
 
-/// What the recording the editor has open as `path` weighed when it was
-/// opened ([`open_weighed`]); `None` where it is not open. Asked under
-/// [`Opened`]'s lock, which `open_now` moves the count and the weight under.
-fn opened_weight(app: &tauri::AppHandle, path: &str) -> Option<Weight> {
+/// [`opened_clone`], with what the recording the editor has open as `path`
+/// weighed when it was opened ([`open_weighed`]; `None` where that open was
+/// not weighed). Both under [`Opened`]'s one lock, which `open_now` moves the
+/// recording, the count and the weight under: taken under two, an open of
+/// the same path landing in between -- the row read again as grown -- handed
+/// the old open's recording over with the new open's weight, and an answer
+/// on the old length was kept under the grown file's key. `Opened` before
+/// [`Proxy`], the order `open_now` and the editor's close take them in.
+fn opened_weighed(app: &tauri::AppHandle, path: &str) -> Option<(Source, Option<Weight>)> {
     let state = app.state::<Opened>();
     let guard = locked(&state.0);
-    guard.as_ref().filter(|s| s.path == path)?;
-    open_weighed(app.state::<Generation>().0.load(Ordering::SeqCst))
+    let opened = guard.as_ref().filter(|s| s.path == path)?;
+    let weighed = open_weighed(app.state::<Generation>().0.load(Ordering::SeqCst));
+    let proxied = locked(&app.state::<Proxy>().0)
+        .as_ref()
+        .filter(|p| p.src.path == path)
+        .map(|p| p.src.clone());
+    Some((proxied.unwrap_or_else(|| opened.clone()), weighed))
 }
 
 /// A recording nothing has open, for a pass that reads its streams: the

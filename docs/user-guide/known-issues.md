@@ -101,6 +101,13 @@ where there is one. The release notes link here rather than listing these.
   one is now read in HD, but commercial, blank and silence results that 0.9.9 or
   earlier found on the small copy are still used. "Delete all" under
   [Preferences > Scratch files](gui.md#scratch-files) makes them be found again.
+- A `.mkv` or `.webm` with two video tracks is read by the larger one, except
+  where the tracks state no length (a file written to a pipe, for one) or the
+  larger lasts under half as long as the other: those are read by the default
+  track, as 0.9.9 did.
+- 0.9.10 read a `.mkv` or `.webm` whose cover art is a video track by the cover.
+  Commercial, blank and silence results it found that way are still used;
+  "Delete all", as above, makes them be found again.
 
 ## `--verify`
 

@@ -2035,9 +2035,11 @@ fn run() -> Result<()> {
     // will not open stops the run as before.
     //
     // One 0.9.9 or before walked on the smaller of two pictures is made
-    // again for the next run's sake, as one of a joined recording is below
-    // (`remade_joined`): up to 0.9.9 it was read and never written, so a
-    // folder this user may not write in did not end the run over it.
+    // again for the next run's sake (and one of 22 where the larger is no
+    // longer chosen: `Unfit::Pictures` either way), as one of a joined
+    // recording is below (`remade_joined`): up to 0.9.9 it was read and
+    // never written, so a folder this user may not write in did not end the
+    // run over it.
     let mut remade_pictures = false;
     let from_held = match held.as_ref().filter(|_| !as_proxy) {
         Some(ix) => match smartcut_core::scan_with(&input, ix) {
@@ -2137,7 +2139,7 @@ fn run() -> Result<()> {
     // Written straight away, so that a run which never builds a thumbnail
     // track still leaves the expensive half behind. The `--scenes` path
     // writes it again with the track once it has one.
-    let writing = index_file.filter(|_| held.is_none() && !as_proxy && !left_as_it_was);
+    let mut writing = index_file.filter(|_| held.is_none() && !as_proxy && !left_as_it_was);
     // A walk that stopped at read errors -- a share that went away half way
     // -- hands over the entry points of what it read, and the run goes on
     // with those. Said whether or not an index was asked to be kept: a cut
@@ -2172,6 +2174,7 @@ fn run() -> Result<()> {
         }
         clash
     };
+    let mut not_made = false;
     if let Some(p) = &writing {
         src.input.refuse_as_output(&p.to_string_lossy())?;
         if let Some(side) = output
@@ -2189,14 +2192,23 @@ fn run() -> Result<()> {
         // is half a recording on every later open. Said above, not fatal.
         // Any other failure to write the file that was asked for still ends
         // the run, as it always did.
+        //
+        // One that was not made again is not tried again by `--scenes` below:
+        // the same folder refused the same write a second time, and the run
+        // said so twice, the second time as a thumbnail track not given to an
+        // index that had never been written.
         if src.read_whole {
             match smartcut_core::SeekIndex::of(&src, None).save(p) {
                 Err(e) if remade_joined || remade_pictures => {
-                    smartcut_core::say!("note: {} was not made again: {e:#}", p.display())
+                    smartcut_core::say!("note: {} was not made again: {e:#}", p.display());
+                    not_made = true;
                 }
                 saved => saved?,
             }
         }
+    }
+    if not_made {
+        writing = None;
     }
     let v = &src.video;
     tell!("input : {}", src.path);
@@ -4645,9 +4657,14 @@ fn drop_streams_named(shaped_like: &smartcut_core::Source, drop_streams: &[usize
             || shaped_like.captions.iter().any(|c| c.stream_index == n)
             || shaped_like.graphics.iter().any(|g| g.stream_index == n)
     };
+    // The reason in brackets only where the number is the pictures': said of
+    // every number, `--drop-stream 9` on a file of three streams, or the
+    // other pictures of a recording in two layers, read as a refusal to
+    // drop the pictures.
     if let Some(n) = drop_streams.iter().find(|&&n| !droppable(n)) {
+        let why = if *n == shaped_like.video.stream_index { " (the pictures cannot be dropped)" } else { "" };
         bail!(
-            "--drop-stream {n}: {} has no sound, caption or subtitle stream {n} (the pictures cannot be dropped)",
+            "--drop-stream {n}: {} has no sound, caption or subtitle stream {n}{why}",
             shaped_like.path
         );
     }

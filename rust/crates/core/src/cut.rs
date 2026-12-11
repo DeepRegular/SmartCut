@@ -1394,6 +1394,11 @@ struct AudioTrack {
     /// sound written: the range is not taken to end on it until the frame
     /// after it says so too. See `past_end` in [`take_audio`].
     end_doubted: bool,
+    /// Where the last frame handed to the re-encoder reaches, on the
+    /// recording's clock: what `end_doubted` measures a re-encoded track's
+    /// frame against, `end` being the copy's. See `past_end` in
+    /// [`take_audio`].
+    fed_to: Option<f64>,
     /// For an AAC track copied through: whether the master's frames carry an
     /// ADTS header, and which. `Some(None)` is raw AAC, `None` is a track
     /// this does not apply to. A recording joined on can be the other kind
@@ -4081,18 +4086,24 @@ pub(crate) mod poc_seam {
 /// straddling the end overruns. What becomes of those two is what the audio
 /// mode decides -- rounded away, re-encoded in place, or decoded into a track
 /// that is re-encoded whole.
+///
+/// `next` is where the track's next frame is stamped, on the recording's
+/// clock, where the read was asked it ([`asks_next`]): what tells a frame
+/// whose stamp alone is out of place inside the range. `None` everywhere
+/// else.
 fn take_audio(
     audio: &AudioCtx,
     src: &Source,
     seg: &Segment,
     first_segment: bool,
     packet: ff::Packet,
+    next: Option<f64>,
     writer: &mut Writer,
 ) -> Result<bool> {
     let Some(pts) = packet.pts() else {
         return Ok(false);
     };
-    let t = pts as f64 * audio.in_tb - src.start_time;
+    let mut t = pts as f64 * audio.in_tb - src.start_time;
     // The packet's own length, or -- where it has none -- the one measured
     // off the spacing of this track's timestamps before the cut started.
     // Matroska stores a TrueHD track's access units without durations, each
@@ -4162,6 +4173,48 @@ fn take_audio(
     };
     let past_end = t >= seg_end;
 
+    // **Not ended by one frame whose stamp alone is past the range.** A
+    // frame knocked seconds ahead by a damaged header, after sound that
+    // runs on to it with no gap, ended the range's sound there: the rest of
+    // the range was left out (`--keep 20-25` of a broadcast with one sound
+    // frame's stamp 23 s ahead at 21 s: 4 s of its 5 lost). So a frame past
+    // the end that does not carry on from what was written -- more than
+    // half a frame after where the sound reaches -- is passed over, and the
+    // frame after it says whether the range has ended: past the end as
+    // well, it has, as it always did; inside the range, the sound goes on.
+    // Every frame of an ordinary recording comes after the one before it,
+    // so that one is past the end too and nothing it writes changes: a
+    // hole in the sound at the range's end costs one more frame read.
+    // `sound::take_range` asks the same of the same frame, and lays it
+    // where it belongs; here it is left out, a frame's hole.
+    //
+    // **A re-encoded track as well.** Asked only of the copy, a frame
+    // stamped 23 s ahead at 22.5 s of `--keep 20-25 --audio-mode reencode`
+    // still ended the range there, and the encoder filled the rest of it
+    // with 2.5 s of silence. Its sound is not written as it is read, so
+    // what the frame has to carry on from is where the last frame handed
+    // to the encoder reaches (`fed_to`), on the recording's clock.
+    if !past_end {
+        writer.audio[audio.track].end_doubted = false;
+    } else if !writer.audio[audio.track].end_doubted {
+        let track = &mut writer.audio[audio.track];
+        // Nothing written yet -- the output's first range -- the sound
+        // reaches the range's start: a frame stamped ahead as the first one
+        // in it left the whole range silent.
+        let reach = if audio.mode == AudioMode::Reencode {
+            track.fed_to
+        } else {
+            track.end.map(|end| end - audio.offset)
+        }
+        .unwrap_or(audio.range_in);
+        if t - reach > dur / 2.0 + 1e-3 {
+            track.end_doubted = true;
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  sound frame at {t:.4} past {seg_end:.4} does not carry on; the next one decides");
+            }
+            return Ok(false);
+        }
+    }
     if audio.mode == AudioMode::Reencode {
         // Claim exclusively, exactly as the copy path does, or a frame lying
         // across an internal seam is fed by both neighbours and the whole
@@ -4183,6 +4236,7 @@ fn take_audio(
             t >= seg.start && t < seg_end
         };
         if claimed {
+            writer.audio[audio.track].fed_to = Some(t + dur.max(0.0));
             let mut out = Vec::new();
             if let Some(re) = writer.audio[audio.track].reencoder.as_mut() {
                 re.take(
@@ -4221,34 +4275,46 @@ fn take_audio(
     } else {
         t >= seg.start
     };
-    // **Not ended by one frame whose stamp alone is past the range.** A
-    // frame knocked seconds ahead by a damaged header, after sound that
-    // runs on to it with no gap, ended the range's sound there: the rest of
-    // the range was left out (`--keep 20-25` of a broadcast with one sound
-    // frame's stamp 23 s ahead at 21 s: 4 s of its 5 lost). So a frame past
-    // the end that does not carry on from what was written -- more than
-    // half a frame after where the sound reaches -- is passed over, and the
-    // frame after it says whether the range has ended: past the end as
-    // well, it has, as it always did; inside the range, the sound goes on.
-    // Every frame of an ordinary recording comes after the one before it,
-    // so that one is past the end too and nothing it writes changes: a
-    // hole in the sound at the range's end costs one more frame read.
-    // `sound::take_range` asks the same of the same frame, and lays it
-    // where it belongs; here it is left out, a frame's hole.
-    if !past_end {
-        writer.audio[audio.track].end_doubted = false;
-    } else if !writer.audio[audio.track].end_doubted {
-        let track = &mut writer.audio[audio.track];
-        if track.end.is_some_and(|end| t + audio.offset - end > dur / 2.0 + 1e-3) {
-            track.end_doubted = true;
-            if std::env::var("SMARTCUT_DEBUG").is_ok() {
-                crate::say!("  sound frame at {t:.4} past {seg_end:.4} does not carry on; the next one decides");
-            }
-            return Ok(false);
-        }
-    }
     if !claimed || past_end {
         return Ok(past_end);
+    }
+    // **One frame stamped ahead inside the range.** A frame whose stamp alone
+    // was knocked ahead by a damaged header, but not past the range's end,
+    // was written at its stamp, and every frame after it up to that stamp
+    // clashed with it and was left out: `--keep 19.5-50` of a broadcast
+    // whose frame at 22.0 s is stamped 45.3 s kept 338 of its 1430 sound
+    // frames, a stamp 91 ms ahead at a range's head lost four frames. So a
+    // frame more than half itself past where the sound reaches, whose next
+    // frame is stamped at least half a frame BEFORE it -- the clock going
+    // back from this frame alone -- goes down where that next frame says it
+    // belongs (end to end where the range has written sound, never over it),
+    // as `sound::take_range` lays it; where that is before the range opens,
+    // it is passed over as the frame there would be. A real gap is followed
+    // by frames that carry on from the frame after it, and every frame of
+    // an ordinary recording is stamped after the one before it, a frame
+    // sharing its stamp included: neither is asked about, and nothing they
+    // write changes. Two frames knocked ahead together are written as before.
+    if let Some(next) = next {
+        let written = writer.audio[audio.track].end.map(|end| end - audio.offset);
+        let reach = written.unwrap_or(audio.range_in);
+        if dur > 0.0 && t - reach > dur / 2.0 + 1e-3 && next <= t - dur / 2.0 {
+            let at = match written {
+                Some(reach) => (next - dur).max(reach),
+                None => next - dur,
+            };
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  sound stamp {t:.4} out of place in range {:.4}-{seg_end:.4}, laid at {at:.4}", seg.start);
+            }
+            let claimed = if first_segment {
+                at + dur / 2.0 > audio.pick_from && at >= audio.min_start
+            } else {
+                at >= seg.start
+            };
+            if !claimed {
+                return Ok(false);
+            }
+            t = at;
+        }
     }
     // **A dropout counts only up to where the range ends.** An MP4 states the
     // frame before a hole in its sound as long as the hole (a sample lasts
@@ -6461,6 +6527,96 @@ where
     None
 }
 
+/// Whether [`take_audio`] is to be told where the track's next frame is
+/// stamped before it takes `packet`: a copied track's frame more than half
+/// itself past where the sound reaches (the range's start where nothing is
+/// written yet), the only one the answer can change. Asked of the length the
+/// packet states, or the measured one: a little more often than
+/// `take_audio`'s own test, which decides.
+fn asks_next(audio: &AudioCtx, src: &Source, packet: &ff::Packet, writer: &Writer) -> bool {
+    if audio.mode == AudioMode::Reencode {
+        return false;
+    }
+    let (Some(pts), Some(track)) = (packet.pts(), writer.audio.get(audio.track)) else {
+        return false;
+    };
+    let t = pts as f64 * audio.in_tb - src.start_time;
+    let reach = track.end.map(|end| end - audio.offset).unwrap_or(audio.range_in);
+    let said = if packet.duration() > 0 { packet.duration() as f64 * audio.in_tb } else { track.frame_secs.max(0.0) };
+    t - reach > said / 2.0 + 1e-3
+}
+
+/// Where the next frame of the sound stream `stream` the read hands over is
+/// stamped, read into `ahead` (which the copy reads next) where it is not
+/// there already: as [`next_picture_shown`] reads, and as far. `None` where
+/// none comes within that, or it has no stamp.
+fn next_sound_at<'a, I>(
+    stream: usize,
+    in_tb: f64,
+    start: f64,
+    ahead: &mut std::collections::VecDeque<(ff::format::stream::Stream<'a>, ff::Packet, bool)>,
+    packets: &mut poc_seam::Paired<'a, I>,
+) -> Option<f64>
+where
+    I: Iterator<Item = (ff::format::stream::Stream<'a>, ff::Packet)>,
+{
+    let at = |p: &ff::Packet| p.pts().map(|q| q as f64 * in_tb - start);
+    if let Some(item) = ahead.iter().find(|p| p.0.index() == stream) {
+        return at(&item.1);
+    }
+    while ahead.len() < 64 * crate::index::REORDERED {
+        let item = packets.read()?;
+        let found = (item.0.index() == stream).then(|| at(&item.1));
+        ahead.push_back(item);
+        if let Some(t) = found {
+            return t;
+        }
+    }
+    None
+}
+
+/// One sound packet of track `k` read by a segment's loop, through
+/// [`crate::input::LateFrames`] into [`take_audio`], with where the track's
+/// next frame is stamped wherever [`asks_next`] wants it: for a frame held
+/// back by `late`, the packet just read; for the packet itself, the next one
+/// of its stream the read hands over.
+#[allow(clippy::too_many_arguments)]
+fn take_sound<'a, I>(
+    audio: &AudioCtx,
+    src: &Source,
+    seg: &Segment,
+    first_segment: bool,
+    k: usize,
+    packet: ff::Packet,
+    late: &mut crate::input::LateFrames,
+    ahead: &mut std::collections::VecDeque<(ff::format::stream::Stream<'a>, ff::Packet, bool)>,
+    packets: &mut poc_seam::Paired<'a, I>,
+    writer: &mut Writer,
+    done: &mut bool,
+) -> Result<()>
+where
+    I: Iterator<Item = (ff::format::stream::Stream<'a>, ff::Packet)>,
+{
+    let read = packet.pts();
+    let read_now = read.map(|p| p as f64 * audio.in_tb - src.start_time);
+    // What `late` hands on: the packet just read, or a frame it held back
+    // before it, or both (a program stream only).
+    for p in late.pass(k, packet).into_iter().flatten() {
+        if *done {
+            break;
+        }
+        let next = if !asks_next(audio, src, &p, writer) {
+            None
+        } else if p.pts() != read {
+            read_now
+        } else {
+            next_sound_at(audio.in_index, audio.in_tb, src.start_time, ahead, packets)
+        };
+        *done = take_audio(audio, src, seg, first_segment, p, next, writer)?;
+    }
+    Ok(())
+}
+
 /// Take the segment's packets straight from the source, untouched.
 fn copy_segment(
     src: &Source,
@@ -6718,12 +6874,21 @@ fn copy_segment(
                     heard.heard(k, p as f64 * ctx.audio[k].in_tb - src.start_time);
                 }
                 if !audio_done[k] {
-                    for packet in late.pass(k, packet).into_iter().flatten() {
-                        if !audio_done[k] {
-                            audio_done[k] =
-                                take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
-                        }
-                    }
+                    let mut done = false;
+                    take_sound(
+                        &ctx.audio[k],
+                        src,
+                        seg,
+                        first_segment,
+                        k,
+                        packet,
+                        &mut late,
+                        &mut ahead,
+                        &mut packets,
+                        writer,
+                        &mut done,
+                    )?;
+                    audio_done[k] = done;
                 }
             } else if let Some(k) = ctx.captions.iter().position(|c| c.in_index == index) {
                 if !caption_done[k] {
@@ -7349,7 +7514,7 @@ fn copy_segment(
     }
     for (k, packet) in late.rest() {
         if !audio_done[k] {
-            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
+            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
     packets.inner().finished()?;
@@ -11657,12 +11822,21 @@ fn reencode_segment(
                     heard.heard(k, p as f64 * ctx.audio[k].in_tb - src.start_time);
                 }
                 if !audio_done[k] {
-                    for packet in late.pass(k, packet).into_iter().flatten() {
-                        if !audio_done[k] {
-                            audio_done[k] =
-                                take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
-                        }
-                    }
+                    let mut done = false;
+                    take_sound(
+                        &ctx.audio[k],
+                        src,
+                        seg,
+                        first_segment,
+                        k,
+                        packet,
+                        &mut late,
+                        &mut ahead,
+                        &mut packets,
+                        writer,
+                        &mut done,
+                    )?;
+                    audio_done[k] = done;
                 }
             } else if let Some(k) = ctx.captions.iter().position(|c| c.in_index == index) {
                 if !caption_done[k] {
@@ -11982,7 +12156,7 @@ fn reencode_segment(
     }
     for (k, packet) in late.rest() {
         if !audio_done[k] {
-            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
+            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
     packets.inner().finished()?;
@@ -17246,6 +17420,7 @@ fn cut_into(
             no_length: 0,
             refused: 0,
             end_doubted: false,
+            fed_to: None,
             adts: (setup.mode != AudioMode::Reencode
                 && setup.target == ff::codec::Id::AAC
                 && !matches!(setup.source_framing, Some(crate::aac::Framing::Latm(_))))

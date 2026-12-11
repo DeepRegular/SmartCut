@@ -1393,7 +1393,10 @@ fn feed_from(
                         }
                     }
                     if t >= b {
-                        let heard = held.as_ref().map(|h| h.at + h.lasts).or(heard_to);
+                        // Where nothing of the track came before (a range
+                        // from the head of the file), from the range's start,
+                        // as the cut and `take_range` ask it.
+                        let heard = held.as_ref().map(|h| h.at + h.lasts).or(heard_to).or(Some(start));
                         let lasts = frame.samples() as f64 / f64::from(frame.rate().max(1));
                         if heard.is_some_and(|end| t - end > lasts / 2.0 + 1e-3) {
                             past = Some((heard, t, lasts));
@@ -1526,6 +1529,22 @@ fn hand_on(
         Some(end) if stray_stamp(*heard_to, held.at, held.lasts, next) => {
             held.bite.due = here + (end - start);
             *heard_to = Some(end + held.lasts);
+        }
+        // Where nothing of the track came before it (a range from the head
+        // of the file), the frame after it says where it belongs: a whole
+        // frame before that one, which starts at least half a frame before
+        // this one's stamp -- as `take_range` in [`crate::sound`] lays it.
+        // Due at its stamp, the first sound frame of a broadcast knocked
+        // 0.73 s ahead held the card in silence for 0.73 s, and the sound
+        // behind it was thrown away as late. Where it belongs before the
+        // range, it is passed over, as there.
+        None if next.is_finite() && next <= held.at - held.lasts / 2.0 => {
+            let at = next - held.lasts;
+            *heard_to = Some(next);
+            if at + held.lasts / 2.0 <= start {
+                return true;
+            }
+            held.bite.due = here + (at - start).max(0.0);
         }
         _ => *heard_to = Some(heard_to.map_or(held.at + held.lasts, |end| end.max(held.at + held.lasts))),
     }

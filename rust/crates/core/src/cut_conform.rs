@@ -678,12 +678,21 @@ fn pictures_afresh(
         if index != ist_index {
             if let Some(k) = ctx.audio.iter().position(|a| a.in_index == index) {
                 if !audio_done[k] {
-                    for packet in late.pass(k, packet).into_iter().flatten() {
-                        if !audio_done[k] {
-                            audio_done[k] =
-                                take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
-                        }
-                    }
+                    let mut done = false;
+                    take_sound(
+                        &ctx.audio[k],
+                        src,
+                        seg,
+                        first_segment,
+                        k,
+                        packet,
+                        &mut late,
+                        &mut ahead,
+                        &mut packets,
+                        writer,
+                        &mut done,
+                    )?;
+                    audio_done[k] = done;
                 }
             } else if let Some(k) = ctx.captions.iter().position(|c| c.in_index == index) {
                 if !caption_done[k] {
@@ -848,7 +857,7 @@ fn pictures_afresh(
     }
     for (k, packet) in late.rest() {
         if !audio_done[k] {
-            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, writer)?;
+            audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
     packets.inner().finished()?;

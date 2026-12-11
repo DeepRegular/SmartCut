@@ -25124,5 +25124,1107 @@ def open_during_run_owed_66(cfg, t):
 EXTRA.append(open_during_run_owed_66)
 
 
+
+def owed_plain_no_reread_67(cfg, t):
+    """(67th pass, appjs; EXTRA: a small .ts read slowly.) The ORDINARY side
+    of the 66th's `passed` / late weighing in `startExport`: a recording that
+    did NOT grow. The list reads it; its seek index is then deleted (as
+    作業ファイルを削除 does), so the editor walks the file itself (read
+    slowly, as from a share) and pictures 10..20 are cut by hand during that
+    walk (the row owes its walk). 出力開始 is pressed in the list; the slow
+    read ends `delay` s later. `restamp` passes the row by and the run weighs
+    it once its walk has landed. Want: the row is NOT read again (its file is
+    as the list read it), and it is written whole less the cut -- or the run
+    is not started, with a word."""
+    delays = [float(v) for v in os.environ.get("W67_DELAYS", "-0.2,0.0,0.3,1.2").split(",")]
+    for delay in delays:
+        x0, body, head, whole = _dg64_make(cfg, "o67")
+        x = os.path.join(os.path.dirname(x0), "o67slowplain.ts")
+        with open(x, "wb") as o:
+            o.write(body)
+        os.remove(x0)
+        app = App(cfg, "owed_plain_no_reread_67", [{"path": x}])
+        flag = _p6_slow(cfg, app, "o67slow", 120_000)
+        os.remove(flag)
+        got, note, mid, reread, gone, landed = None, "", False, False, [], "?"
+        with app:
+            app.to_list()
+            wait_for("row 1 read", lambda: _walked(app, 1), 300, 0.3)
+            time.sleep(1.5)
+            for root, _, fs in os.walk(os.path.join(app.dir, "xdg", "cache")):
+                for f_ in fs:
+                    if f_.endswith(".scix"):
+                        os.remove(os.path.join(root, f_))
+                        gone.append(f_)
+            open(flag, "w").close()
+            _p5_open_walking(app, 1, "o67slowplain.ts")
+            app.cut(10, 20)
+            time.sleep(0.6)
+            mid = _p5_walking(app)
+            app.to_list()
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 60, 0.05)
+            # A negative delay: the slow read ends that long BEFORE the press.
+            if delay < 0:
+                os.remove(flag)
+                time.sleep(-delay)
+            app.s.click("#run-export")
+            if delay >= 0:
+                time.sleep(delay)
+                os.remove(flag)
+            row = "const r = document.querySelector('#cliplist > li:nth-child(1)'); return r ? r.textContent : ''"
+            t0 = time.time()
+            while time.time() - t0 < 600:
+                if "読み込み中" in (app.s.js(row) or ""):
+                    reread = True
+                if app.s.js("return document.getElementById('run-export').innerText") == label and time.time() - t0 > 1:
+                    break
+                time.sleep(0.05)
+            time.sleep(1)
+            note = app.s.js("return document.getElementById('out-note').textContent") or ""
+            files = sorted(os.path.join(app.out, f_) for f_ in os.listdir(app.out) if not f_.endswith(".log"))
+            got = _numbers(files[0]) if len(files) == 1 else None
+            for f_ in files:
+                os.remove(f_)
+            t1 = time.time()
+            app.to_editor()
+            try:
+                _walk_landed(app, 120)
+                landed = round(time.time() - t1, 1)
+            except Failure:
+                landed = None
+            # Refused: pressed again once the walk has landed in the editor.
+            again = None
+            if got is None:
+                time.sleep(2)
+                app.to_list()
+                app.s.click('button.tab[data-screen="out"]')
+                app.s.click("#run-export")
+                time.sleep(1)
+                wait_for("the second run to finish", lambda: app.s.js(
+                    "return document.getElementById('run-export').innerText") == label, 600, 0.5)
+                time.sleep(1)
+                note2 = app.s.js("return document.getElementById('out-note').textContent") or ""
+                files = sorted(os.path.join(app.out, f_) for f_ in os.listdir(app.out) if not f_.endswith(".log"))
+                again = (len(_numbers(files[0])) if len(files) == 1 else None, note2[:40])
+                got = _numbers(files[0]) if len(files) == 1 else None
+                for f_ in files:
+                    os.remove(f_)
+        want = whole[:10] + whole[21:]
+        refused = got is None and bool(note)
+        t.check(f"67o a row that did not grow, cut during the editor's walk, its slow read ending {delay} s "
+                "after 出力開始: not read again, written whole less the cut (or not started, with a word)",
+                mid and bool(gone) and not reread and (got == want or refused),
+                f"index deleted {gone}; cut during the walk {mid}; read again {reread}; written "
+                f"{None if got is None else len(got)} of {len(want)} pictures; note {note[:80]!r}; "
+                f"the editor's walk landed {landed} s after the run ended; pressed again after it: {again}")
+        shutil.rmtree(os.path.dirname(x0), ignore_errors=True)
+
+
+EXTRA.append(owed_plain_no_reread_67)
+
+
+_Q67_COUNT = (
+    "if (!window.__q67) { window.__q67 = { calls: 0, done: [] }; const o = window.fetch.bind(window);"
+    "  window.fetch = (u, x) => { const m = /^(?:ipc:\\/\\/localhost|http:\\/\\/ipc\\.localhost)\\/([^?/]+)/.exec(String(u));"
+    "    const k = m && decodeURIComponent(m[1]);"
+    "    if (k !== arguments[0]) return o(u, x);"
+    "    window.__q67.calls++;"
+    "    return o(u, x).then((r) => { r.clone().text().then((s) => { let p = null;"
+    "      try { p = JSON.parse(s).partial; } catch (e) { p = 'err ' + String(s).slice(0, 80); }"
+    "      window.__q67.done.push(p); }); return r; }); }; }"
+    "return true;")
+
+
+def partial_forever_67(cfg, t):
+    """(67th pass, waits; EXTRA: ~/media/bd-clip.ts grown at ~1 MB/s.) A
+    recording still being written: every pass of the list's quiet lane over
+    it is of a file that changed while it was read (`FlatPass::moved`), so
+    every answer is partial. Asked: does the lane loop on such an answer
+    (book itself again), and does the pass ever grey while the file grows?
+    Want: one call per press, the pass on offer after each partial answer;
+    once the file stops growing, one more press is whole and greys it, and
+    that answer is kept for the finished file."""
+    import threading
+    src = os.path.expanduser("~/media/bd-clip.ts")
+    if not os.path.exists(src):
+        t.check("67p NOT REACHED: no bd-clip.ts", True, "")
+        return
+    work = os.path.join(cfg.work, "pforever67")
+    os.makedirs(work, exist_ok=True)
+    x = os.path.join(work, "rec.ts")
+    size = os.path.getsize(src)
+    head = (size // 4) // 188 * 188
+    with open(src, "rb") as f_, open(x, "wb") as o:
+        o.write(f_.read(head))
+    stop = threading.Event()
+
+    def writer():
+        with open(src, "rb") as f_, open(x, "ab") as o:
+            f_.seek(head)
+            while not stop.is_set():
+                b = f_.read(188 * 1400)
+                if not b:
+                    break
+                o.write(b)
+                o.flush()
+                time.sleep(0.25)
+
+    grey = "return document.getElementById('detect-quiet-selected').disabled"
+    th = threading.Thread(target=writer, daemon=True)
+    try:
+        with App(cfg, "partial_forever_67", [{"path": x}]) as app:
+            _p7_row_ready(app, 1, 300)
+            app.s.js(_Q67_COUNT, "detect_quiet_at")
+            th.start()
+            presses = 0
+            grew = True
+            for k in range(3):
+                app.to_list()
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                wait_for("無音を検出 on offer", lambda: not app.s.js(grey), 30, 0.2)
+                app.s.click("#detect-quiet-selected")
+                presses += 1
+                wait_for("the quiet answer", lambda: len(app.s.js("return window.__q67.done")) >= presses, 300, 0.2)
+                time.sleep(3)
+                q = app.s.js("return window.__q67")
+                grew = th.is_alive()
+                t.check(f"67p pass {presses} on a growing file: one call, still on offer",
+                        q["calls"] == presses and not app.s.js(grey),
+                        f"calls {q['calls']}, answers partial {q['done']}, growing {grew}, row {_g62_row(app, 1)!r}")
+                if not grew:
+                    t.check("67p NOT REACHED: the file stopped growing before the third pass", True, "")
+                    break
+            th.join(300)
+            time.sleep(1.5)
+            app.to_list()
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            wait_for("無音を検出 on offer", lambda: not app.s.js(grey), 30, 0.2)
+            app.s.click("#detect-quiet-selected")
+            presses += 1
+            wait_for("the quiet answer", lambda: len(app.s.js("return window.__q67.done")) >= presses, 300, 0.2)
+            time.sleep(2)
+            q = app.s.js("return window.__q67")
+            greyed = app.s.js(grey)
+            # The lane's own question (環境設定's minimum), so the file and
+            # not `flat_cached` with a question of the scenario's.
+            kept = [f for _, _, fs in os.walk(os.path.join(app.dir, "xdg", "cache")) for f in fs
+                    if f.endswith(".qtj")] or None
+            t.check("67p the file finished: the next pass is whole, greys, and is kept",
+                    q["calls"] == presses and q["done"][-1] is False and greyed and kept is not None,
+                    f"calls {q['calls']}, partial {q['done']}, greyed {greyed}, kept {str(kept)[:80]}")
+    finally:
+        stop.set()
+        if th.is_alive():
+            th.join(10)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+EXTRA.append(partial_forever_67)
+
+
+def editor_replaced_detect_67(cfg, t):
+    """(67th pass, waits; EXTRA.) The editor opened on a recording that is
+    then REPLACED in place (not grown: a shorter, other recording renamed
+    over it). The editor's quiet detection and its CM detection read the
+    editor's open (the first file's index) and weigh with the open's weight
+    (`opened_weight`). Want: neither answer kept for the replacing file;
+    once the window is closed the row is read again (`recheckLength`) and a
+    second visit shows the replacing file's length."""
+    a = os.path.expanduser("~/media/sd43.ts")
+    b = os.path.expanduser("~/media/sd169.ts")
+    if not (os.path.exists(a) and os.path.exists(b)):
+        t.check("67r NOT REACHED: no sd43.ts / sd169.ts", True, "")
+        return
+    work = os.path.join(cfg.work, "edrepl67")
+    os.makedirs(work, exist_ok=True)
+    x = os.path.join(work, "rec.ts")
+    shutil.copyfile(a, x)
+    ask = ("window.__a67 = undefined; window.__TAURI__.core.invoke(arguments[0], arguments[1])"
+           ".then((r) => { window.__a67 = r === null ? 'none' : r; }, (e) => { window.__a67 = 'err ' + e; });")
+
+    def asked(app, cmd, args, timeout=900):
+        app.s.js(ask, cmd, args)
+        return wait_for(cmd, lambda: (lambda v: v if v is not None else None)(app.s.js("return window.__a67")),
+                        timeout, 0.3)
+
+    flat_args = {"path": x, "minSeconds": 3, "minPictures": 10, "black": True, "white": True,
+                 "levels": {"blackLevel": 0.1, "whiteLevel": 0.92, "coverage": 0.98},
+                 "thresholdDb": -50, "quietSeconds": 0.5}
+    try:
+        with App(cfg, "editor_replaced_detect_67", [{"path": x}]) as app:
+            _p7_row_ready(app, 1, 300)
+            app.open_row(1, "rec", wait=True)
+            app.to_editor()
+            first = app.state()["frames"]
+            tmp = x + ".new"
+            with open(b, "rb") as f_, open(tmp, "wb") as o:
+                o.write(f_.read((os.path.getsize(b) * 6 // 10) // 188 * 188))
+            os.replace(tmp, x)
+            time.sleep(1.5)
+            app.to_list()
+            q = asked(app, "detect_silence", {"path": x, "thresholdDb": -50, "minSeconds": 0.5})
+            got = asked(app, "flat_cached", flat_args, 60)
+            quiet = got.get("quiet") if isinstance(got, dict) else got
+            t.check("67r the editor's quiet pass over its open of a file replaced since is not kept",
+                    quiet is None, f"answer {str(q)[:100]}; cached {str(quiet)[:100]}")
+            c = asked(app, "detect_cm", {"path": x, "inserts": False}, 1200)
+            kept = asked(app, "cm_cached", {"path": x}, 60)
+            t.check("67r the editor's CM pass over its open of a file replaced since is not kept",
+                    kept == "none", f"answer {str(c)[:160]}; cached {str(kept)[:100]}; "
+                    + "; ".join(l for l in app.read_log().splitlines() if l.startswith(("cm:", "flat:")))[:300])
+            app.to_editor()
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+            time.sleep(1)
+            _p7_row_ready(app, 1, 300)
+            time.sleep(1)
+            _p7_row_ready(app, 1, 300)
+            app.open_row(1, "rec", wait=True)
+            app.to_editor()
+            wait_for("the walk", lambda: app.state()["frames"] is not None, 120, 0.3)
+            time.sleep(3)
+            second = app.state()["frames"]
+            t.check("67r a second visit shows the replacing (shorter) recording",
+                    first and second and second < first * 0.8, f"first visit {first} pictures, second {second}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+EXTRA.append(editor_replaced_detect_67)
+
+
+
+def cancel_seen_grown_67(cfg, t):
+    """(67th pass, grown; EXTRA.) A recording still being written, read by the
+    list at 2/5 (200 of 500 pictures). Visit 1 cuts output 150 to its last
+    picture -- a cut to the end -- and OK. The rest is appended. Visit 2
+    opens the grown file: the editor's walk lands and runs that cut on to its
+    own end (`ranTo`), so the window reports `seen` = the grown length. The
+    visit is then left with Escape -- (a) nothing touched, no question; (b) an
+    interior cut made and 破棄. キャンセル puts the edit back as visit 2 found
+    it (the cut ending at the list's old end) but leaves `seen` from the
+    visit, and the row is read again as the window goes (`recheckLength`).
+    0.9.10's `lastCutOn` refuses a last cut at `was` when `seen > was + half`:
+    the cut to the end is no longer run on, and the grown tail 200..499 is
+    written under it. Want, as 0.9.9 and the 64th's decision: pictures
+    0..149 only."""
+    for tag in ("a", "b"):
+        x, body, head, whole = _dg64_make(cfg, f"cancelseen67{tag}")
+        want = whole[:150]
+        n1, n2, n2b, asked, files, got, build = None, None, None, None, [], [], "?"
+        with App(cfg, f"cancel_seen_grown_67{tag}", [{"path": x}]) as app:
+            app.to_list()
+            build = app.s.js("return fetch('app.js').then((r) => r.text())"
+                             ".then((s) => s.includes('sawMore') ? 'sawMore' : 'no sawMore').catch(() => '?')")
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            app.open_row(1, "rec.ts")
+            n1 = app.state()["frames"]
+            app.cut(150, n1 - 1)
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            with open(x, "ab") as o:
+                o.write(body[head:])
+            time.sleep(2)
+            app.open_row(1, "rec.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.5)
+            n2 = app.state()["frames"]
+            if tag == "b":
+                n2b = app.cut(20, 29)
+                time.sleep(1.0)
+            asked = app.escape(discard=True, expect_dialog=(tag == "b"))
+            app.gone(30)
+            app.to_list()
+            # The re-read the window's going asks for (`recheckLength`).
+            time.sleep(3)
+            wait_for("the row's read again", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(1)
+            files = sorted(f for f in app.export(timeout=600) if not f.endswith(".log"))
+            got = [_numbers(f) for f in files]
+        t.check(f"67c{tag} a cut to the end of a recording that then grew, a later visit of the grown file "
+                f"left with Escape ({'untouched' if tag == 'a' else 'an interior cut 破棄'}): the cut still "
+                "runs on to the end (pictures 0..149 only)",
+                len(files) == 1 and got[0] == want,
+                f"build {build}; visit 1 {n1} pictures, visit 2 showed {n2} (after its cut {n2b}), asked {asked}; "
+                f"{[os.path.basename(f) for f in files]}: {[len(g) for g in got]} pictures, "
+                f"tail {got[0][-3:] if got else None}, want {len(want)}")
+        for f in files:
+            os.remove(f)
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(cancel_seen_grown_67)
+
+
+def cancel_seen_landed_67(cfg, t):
+    """(67th pass, p2gui; EXTRA.) `cancel_seen_grown_67` with a detection
+    landing on the untouched visit 2. The recording is read at 2/5 (200 of
+    500 pictures); visit 1 cuts output 150 to its last picture (a cut to the
+    end), OK; the recording grows to 7/10 (350). Visit 2 opens it, its walk
+    lands and runs the cut on to 350 (`ranTo`); a black/white pass is run in
+    there (Ctrl+B), which is not an edit: キャンセル goes back to the whole
+    state it landed in (`before = now`), the cut to 350. The recording grows
+    on to 500 and visit 2 is left with Escape (no question). Stage 1's
+    `seenBefore` put back the visit's start (200) beside a cut ending at 350:
+    the re-read as the window goes (`recheckLength`) found the last cut at
+    neither end and did not run it on -- the tail 350..499 written. Want
+    pictures 0..149 only."""
+    x, body, head, whole = _dg64_make(cfg, "cancelseen67c")
+    mid = (len(body) * 7 // 10) // 188 * 188
+    want = whole[:150]
+    n1, n2, st, asked, files, got, build = None, None, None, None, [], [], "?"
+    with App(cfg, "cancel_seen_landed_67", [{"path": x}]) as app:
+        app.to_list()
+        build = app.s.js("return fetch('app.js').then((r) => r.text())"
+                         ".then((s) => s.includes('visit.seenBefore = seenEnd') ? 'landed seen' : 'stage 1')"
+                         ".catch(() => '?')")
+        wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+        app.open_row(1, "rec.ts")
+        n1 = app.state()["frames"]
+        app.cut(150, n1 - 1)
+        app.ok()
+        app.gone(30)
+        time.sleep(2)
+        with open(x, "ab") as o:
+            o.write(body[head:mid])
+        time.sleep(2)
+        app.open_row(1, "rec.ts")
+        _walk_landed(app, 300)
+        time.sleep(1.5)
+        n2 = app.state()["frames"]
+        was = app.state()["status"]
+        app.s.keys("Control+b")
+        time.sleep(0.5)
+        wait_for("the black/white pass's answer", lambda: app.state()["status"] not in (was, "検出中…", "Detecting…")
+                 and "%" not in (app.state()["status"] or ""), 120, 0.25)
+        st = app.state()["status"]
+        time.sleep(1.0)
+        with open(x, "ab") as o:
+            o.write(body[mid:])
+        time.sleep(1.0)
+        asked = app.escape(discard=True, expect_dialog=False)
+        app.gone(30)
+        app.to_list()
+        time.sleep(3)
+        wait_for("the row's read again", lambda: _walked(app, 1), 300, 0.5)
+        time.sleep(1)
+        files = sorted(f for f in app.export(timeout=600) if not f.endswith(".log"))
+        got = [_numbers(f) for f in files]
+    t.check("67cc a cut to the end, a later untouched visit of the grown file with a black/white pass landing, "
+            "the recording grown on again, Escape: the cut still runs on to the end (pictures 0..149 only)",
+            len(files) == 1 and got[0] == want,
+            f"build {build}; visit 1 {n1} pictures, visit 2 showed {n2}, pass said {st!r}, asked {asked}; "
+            f"{[os.path.basename(f) for f in files]}: {[len(g) for g in got]} pictures, "
+            f"tail {got[0][-3:] if got else None}, want {len(want)}")
+    for f in files:
+        os.remove(f)
+    shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(cancel_seen_landed_67)
+
+
+def undivided_reread_67(cfg, t):
+    """(67th pass, p2gui; EXTRA.) `undivided_grown_64` (b) with 分割を元に戻す
+    pressed while part 1 is still being read again. A recording still being
+    written (200 of 500 pictures), cut from output picture 150 to its last
+    (a cut to the end), OK; divided in two; the rest appended; part 1 opened
+    (its walk sees 500 and runs the part's cut on: `seen` = 500), OK; the
+    window goes and part 1 is read again (`recheckLength`) -- and before that
+    read lands, 分割を元に戻す. The edit put back is the one from before the
+    division, its cut at the old end (200), but `seen` stayed part 1's
+    visit's (500): the read landing found the cut at the old end on a row
+    whose timeline had been seen longer (`sawMore`) and did not run it on.
+    Want, as the row would have been written had it never been divided:
+    pictures 0..149 only."""
+    out = []
+    for tag, pause in (("a", 0.3), ("b", 1.0)):
+        x, body, head, whole = _dg64_make(cfg, f"undivrr67{tag}")
+        state, files = None, []
+        with App(cfg, f"undivided_reread_67{tag}", [{"path": x}]) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            app.open_row(1, "rec.ts")
+            app.cut(150, app.state()["frames"] - 1)
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            _dg64_divide(app, 1)
+            time.sleep(1.2)
+            with open(x, "ab") as o:
+                o.write(body[head:])
+            time.sleep(2)
+            app.open_row(1, "rec.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.5)
+            shown = app.state()["frames"]
+            # The list's read after the window goes, answered 4 s late, as
+            # a whole walk of a long recording would be (a cache hit here).
+            app.to_list()
+            _slow52(app, "index_clip", 4000)
+            app.to_editor()
+            app.ok()
+            app.gone(30)
+            app.to_list()
+            app.s.click('button.tab[data-screen="input"]')
+            time.sleep(pause)
+            state = app.s.js("return [...document.querySelectorAll('#cliplist > li')].map((r) => r.className).join(' | ')")
+            if not app.s.js("return document.getElementById('undo-remove').disabled"):
+                app.s.click("#undo-remove")
+            wait_for("one row", lambda: app.rows() == 1, 15)
+            time.sleep(1)
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(1)
+            files = sorted(f for f in app.export(timeout=600) if not f.endswith(".log"))
+        got = [_numbers(f) for f in files]
+        want = whole[:150]
+        t.check(f"67u{tag} a cut to the end, divided, grown, part 1 opened and OK'd, 分割を元に戻す {pause} s "
+                "after the window goes (its re-read under way): written as before the division (0..149)",
+                len(files) == 1 and got[0] == want,
+                f"part 1 shown {shown}, rows then {state!r}; written {[len(g) for g in got]}, "
+                f"tail {got[0][-3:] if got else None}, want {len(want)}")
+        for f in files:
+            os.remove(f)
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(undivided_reread_67)
+
+
+def cancel_seen_prewalk_67(cfg, t):
+    """(67th pass, p3gui; EXTRA.) `cancel_seen_landed_67` with the visit left
+    BEFORE the editor's walk lands. A recording still being written, read by
+    the list at 2/5 (200 of 500 pictures); visit 1 cuts output 150 to its
+    last picture (a cut to the end), OK; the recording grows to 7/10 (350);
+    visit 2 opens it, its walk runs the cut on to 350 (`seen` 350); the
+    window moves to another row (a.ts) and the list reads the grown row again
+    (`recheckLength`), answered late as a whole walk of a long recording is
+    (`index_clip` held 25 s), so the list still has 200. Visit 3 opens the
+    row with the editor's walk held (`open_source` 20 s); before it lands:
+      (a) a black/white pass (Ctrl+B) lands -- not an edit, on an untouched
+          visit, so キャンセル goes back to that state (`before = now`); its
+          report has no `seen` (no walk yet), and stage 2 took that as the
+          visit's `seenBefore`; the recording grows to 500; Escape.
+      (b) the recording grows to 500; OK. Every report before the walk said
+          `seen` undefined, which `editor-state` put on the row.
+    Either way the row came back with its cut at 350 and no `seen`: the
+    list's read landing at 500 found that cut at neither 200 nor `seen` and
+    did not run it on -- the tail 350..499 written. Want pictures 0..149."""
+    for tag in ("a", "b"):
+        x, body, head, whole = _dg64_make(cfg, f"prewalk67{tag}")
+        mid = (len(body) * 7 // 10) // 188 * 188
+        want = whole[:150]
+        n1, n2, kind, st, asked, files, got, build = None, None, None, None, None, [], [], "?"
+        with App(cfg, f"cancel_seen_prewalk_67{tag}", [{"path": x}, {"path": cfg.a}]) as app:
+            app.to_list()
+            build = app.s.js("return fetch('app.js').then((r) => r.text())"
+                             ".then((s) => s.includes('seenEnd !== undefined') ? 'p3 kept' : 'p2')"
+                             ".catch(() => '?')")
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            wait_for("a.ts's read", lambda: _walked(app, 2), 300, 0.5)
+            app.open_row(1, "rec.ts")
+            n1 = app.state()["frames"]
+            app.cut(150, n1 - 1)
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            with open(x, "ab") as o:
+                o.write(body[head:mid])
+            time.sleep(2)
+            app.open_row(1, "rec.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.5)
+            n2 = app.state()["frames"]
+            # The list's read of the grown row, as the window leaves it.
+            app.to_list()
+            _slow52(app, "index_clip", 25000)
+            app.open_row(2, "a.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.0)
+            # And the editor's walk of the next visit.
+            _slow52(app, "open_source", 20000)
+            app.open_row(1, "rec.ts", wait=False)
+            app.to_editor()
+            wait_for("the editor on rec.ts", lambda: "rec.ts" in (app.state()["title"] or ""), 30, 0.2)
+            time.sleep(1.0)
+            if tag == "a":
+                was = app.state()["status"]
+                app.s.keys("Control+b")
+                time.sleep(0.5)
+                wait_for("the black/white pass's answer",
+                         lambda: app.state()["status"] not in (was, "検出中…", "Detecting…")
+                         and "%" not in (app.state()["status"] or ""), 60, 0.25)
+                st = app.state()["status"]
+                time.sleep(1.0)
+            kind = app.s.js("const k = document.getElementById('ovl-kind'); return k ? k.innerText : null")
+            with open(x, "ab") as o:
+                o.write(body[mid:])
+            time.sleep(1.0)
+            if tag == "a":
+                asked = app.escape(discard=True, expect_dialog=False)
+            else:
+                app.ok()
+            app.gone(30)
+            app.to_list()
+            time.sleep(3)
+            wait_for("the row's read again", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(1)
+            files = sorted(f for f in app.export(timeout=600)
+                           if not f.endswith(".log") and "rec" in os.path.basename(f))
+            got = [_numbers(f) for f in files]
+        t.check(f"67w{tag} a cut to the end, the grown recording's visit left before the editor's walk "
+                f"({'a black/white pass landing, Escape' if tag == 'a' else 'OK'}) while the list's read is "
+                "late: the cut still runs on to the end (pictures 0..149 only)",
+                len(files) == 1 and got[0] == want,
+                f"build {build}; visit 1 {n1} pictures, visit 2 showed {n2}, stage said {kind!r} "
+                f"(pass said {st!r}, asked {asked}); {[os.path.basename(f) for f in files]}: "
+                f"{[len(g) for g in got]} pictures, tail {got[0][-3:] if got else None}, want {len(want)}")
+        for f in files:
+            os.remove(f)
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(cancel_seen_prewalk_67)
+
+
+def removed_give_seen_67(cfg, t):
+    """(67th pass, p4gui; EXTRA.) Stage 3's `cancel_seen_prewalk_67` through
+    the other place a report with no `seen` lands: a row taken out of the
+    list while the window waits on its walk (`editor-state`, the row out).
+    A recording still being written, read by the list at 2/5 (200 of 500
+    pictures); visit 1 cuts output 150 to its last picture (a cut to the
+    end), OK. It grows to 3/5: visit 2's walk runs the cut on (300), and the
+    list reads the row again as the window leaves (`recheckLength`, 300; the
+    look it compares with forgotten). It grows to 4/5: visit 3's walk runs
+    the cut on to 400 (`seen` 400); as the window leaves, the list has no
+    look to compare with and keeps this one -- the row stays at 300. Visit 4
+    opens the row with the editor's walk held (`open_source` 40 s: a long
+    recording's walk) and cuts output 10..19 before it lands (a .ts: owed);
+    a.ts double-clicked (the window waits on the walk); the row taken out of
+    the list (asked, Yes); the recording grows to 500; このまま渡す (the
+    report says the walk is no longer owed, with no `seen`); 削除を元に戻す;
+    OK; the run. That report took the row's `seen` away: the run's weighing
+    read the row again at 500, the cut to 400 was at neither the list's 300
+    nor `seen`, and the tail 400..499 was written. Want no picture past 149."""
+    x, body, head, whole = _dg64_make(cfg, "give67")
+    at = lambda k: (len(body) * k // 5) // 188 * 188  # noqa: E731
+    ns = []
+    build = waited = asked = rows2 = note2 = None
+    files, got = [], []
+    with App(cfg, "removed_give_seen_67", [{"path": x}, {"path": cfg.a}]) as app:
+        app.to_list()
+        build = app.s.js("return fetch('app.js').then((r) => r.text())"
+                         ".then((s) => s.includes('undefined) gone.seen') ? 'p4 kept' : 'before p4')"
+                         ".catch(() => '?')")
+        wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+        wait_for("a.ts's read", lambda: _walked(app, 2), 300, 0.5)
+        app.open_row(1, "rec.ts")
+        ns.append(app.state()["frames"])
+        app.cut(150, ns[0] - 1)
+        app.ok()
+        app.gone(30)
+        time.sleep(2)
+        for k in (3, 4):
+            with open(x, "ab") as o:
+                o.write(body[at(k - 1) if k > 3 else head:at(k)])
+            time.sleep(2)
+            app.open_row(1, "rec.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.5)
+            ns.append(app.state()["frames"])
+            app.open_row(2, "a.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.0)
+            app.to_list()
+            wait_for("the row ready", lambda: _walked(app, 1), 300, 0.5)
+            time.sleep(1.0)
+        # In the window, still up on a.ts.
+        app.to_editor()
+        _slow52(app, "open_source", 40000)
+        app.open_row(1, "rec.ts", wait=False)
+        app.to_editor()
+        wait_for("the editor on rec.ts", lambda: "rec.ts" in (app.state()["title"] or "")
+                 and app.state()["frames"], 30, 0.2)
+        time.sleep(1.0)
+        ns.append(app.state()["frames"])
+        app.cut(10, 19)
+        time.sleep(0.5)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        waited = _p5_saw_wait(app, 3)
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("クリップ削除", lambda: not app.s.js(
+            "return document.getElementById('remove-clip').disabled"), 15)
+        app.s.click("#remove-clip")
+        asked = app.answer(True, timeout=3)
+        wait_for("one row", lambda: app.rows() == 1, 10)
+        with open(x, "ab") as o:
+            o.write(body[at(4):])
+        time.sleep(1.0)
+        app.to_editor()
+        _slow52(app, "open_source", 0)
+        app.s.click("#walk-wait-give")
+        wait_for("the window on a.ts", lambda: "a.ts" in ((app.state() or {}).get("title") or ""), 120, 0.5)
+        time.sleep(1.5)
+        rows2, note2 = _w62_undo(app)
+        app.to_editor()
+        app.ok()
+        app.gone(60)
+        app.to_list()
+        time.sleep(3)
+        wait_for("the row's read again", lambda: _walked(app, 1), 300, 0.5)
+        time.sleep(1)
+        files = sorted(f for f in app.export(timeout=600)
+                       if not f.endswith(".log") and "rec" in os.path.basename(f))
+        got = [_numbers(f) for f in files]
+    if os.environ.get("GUITEST_KEEPLOG"):
+        shutil.copy(app.log, os.environ["GUITEST_KEEPLOG"])
+    ok = len(files) == 1 and len(got[0]) in (140, 150) and max(got[0]) == 149
+    t.check("67g a cut to the end of a grown recording whose row was taken out while the window waited on its "
+            "walk, このまま渡す, put back: the cut still runs on to the end (no picture past 149)", ok,
+            f"build {build}; visits showed {ns} pictures; waited {waited}, asked {asked}, rows after "
+            f"undo {rows2} ({note2!r}); {[os.path.basename(f) for f in files]}: {[len(g) for g in got]} pictures, "
+            f"tail {got[0][-3:] if got else None}")
+    for f in files:
+        os.remove(f)
+    shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(removed_give_seen_67)
+
+
+def give_outline_end_67(cfg, t):
+    """(67th pass, p4gui; EXTRA, a probe.) A cut to the end made BEFORE the
+    editor's walk lands, on the outline of a recording that has grown since
+    the list read it, handed over with このまま渡す; the recording grows on.
+    The list read rec.ts at 2/5 (200 of 500 pictures); it grows to 3/5 (300)
+    unseen; the row is opened with the editor's walk held, cut from output
+    150 to its last picture on the outline, a.ts double-clicked (the window
+    waits), このまま渡す; it grows to 500; the run. Reports whether the cut
+    ran on (pictures 0..149) or the tail past the outline's end was written."""
+    x, body, head, whole = _dg64_make(cfg, "giveol67")
+    at = lambda k: (len(body) * k // 5) // 188 * 188  # noqa: E731
+    n = waited = None
+    files, got = [], []
+    with App(cfg, "give_outline_end_67", [{"path": x}, {"path": cfg.a}]) as app:
+        app.to_list()
+        wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+        wait_for("a.ts's read", lambda: _walked(app, 2), 300, 0.5)
+        with open(x, "ab") as o:
+            o.write(body[head:at(3)])
+        time.sleep(2)
+        app.open_row(2, "a.ts")
+        _walk_landed(app, 300)
+        time.sleep(1.0)
+        app.to_editor()
+        _slow52(app, "open_source", 40000)
+        app.open_row(1, "rec.ts", wait=False)
+        app.to_editor()
+        wait_for("the editor on rec.ts", lambda: "rec.ts" in (app.state()["title"] or "")
+                 and app.state()["frames"], 30, 0.2)
+        time.sleep(1.0)
+        n = app.state()["frames"]
+        app.cut(150, n - 1)
+        time.sleep(0.5)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        app.to_editor()
+        waited = _p5_saw_wait(app, 3)
+        _slow52(app, "open_source", 0)
+        app.s.click("#walk-wait-give")
+        wait_for("the window on a.ts", lambda: "a.ts" in ((app.state() or {}).get("title") or ""), 120, 0.5)
+        time.sleep(1.0)
+        with open(x, "ab") as o:
+            o.write(body[at(3):])
+        time.sleep(1.0)
+        app.ok()
+        app.gone(60)
+        app.to_list()
+        time.sleep(3)
+        wait_for("the row's read again", lambda: _walked(app, 1), 300, 0.5)
+        files = sorted(f for f in app.export(timeout=600)
+                       if not f.endswith(".log") and "rec" in os.path.basename(f))
+        got = [_numbers(f) for f in files]
+    t.check("67o a cut to the outline's end before the walk, handed over, the recording grown on: "
+            "pictures 0..149 only", len(files) == 1 and got[0] == whole[:150],
+            f"outline {n} pictures; waited {waited}; {[len(g) for g in got]} pictures, "
+            f"tail {got[0][-3:] if got else None}")
+    for f in files:
+        os.remove(f)
+    shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(give_outline_end_67)
+
+
+def finished_outline_end_67(cfg, t):
+    """(67th pass, p5gui; EXTRA.) Stage 4's outline end (`outlineEnd`) on a
+    recording that is NOT growing: a cut to the end made on the outline
+    before the editor's walk lands must write exactly what was shown kept,
+    and the field must not reach the project. The whole 500-picture rec.ts.
+    (r) read by the list first; (u) the list's read stopped (解析を中止) so
+    the row is unread when the cut is made, and read after. Open the row with
+    the editor's walk held, cut output 150 to its last picture on the
+    outline, a.ts double-clicked (the window waits), このまま渡す, 保存 (no
+    `outlineEnd` in the file; a `cutEnd` only at the end), OK on a.ts, the
+    run: pictures 0..149, nothing more, nothing less."""
+    for tag in ("r", "u"):
+        x, body, head, whole = _dg64_make(cfg, f"finol67{tag}")
+        with open(x, "ab") as o:
+            o.write(body[head:])
+        n = waited = saved = None
+        files, got = [], []
+        with App(cfg, f"finished_outline_end_67{tag}", [{"path": x}, {"path": cfg.a}]) as app:
+            app.to_list()
+            if tag == "u":
+                wait_for("解析を中止", lambda: app.s.js(
+                    "const b = document.getElementById('stop-batch'); return !!b && !b.disabled;"), 30, 0.1)
+                app.s.click("#stop-batch")
+                time.sleep(1)
+                app.open_row(2, "a.ts")
+                _walk_landed(app, 300)
+                time.sleep(1.0)
+                app.to_editor()
+            else:
+                wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+                wait_for("a.ts's read", lambda: _walked(app, 2), 300, 0.5)
+                app.open_row(2, "a.ts")
+                _walk_landed(app, 300)
+                time.sleep(1.0)
+                app.to_editor()
+            _slow52(app, "open_source", 40000)
+            app.open_row(1, "rec.ts", wait=False)
+            app.to_editor()
+            wait_for("the editor on rec.ts", lambda: "rec.ts" in (app.state()["title"] or "")
+                     and app.state()["frames"], 30, 0.2)
+            time.sleep(1.0)
+            n = app.state()["frames"]
+            app.cut(150, n - 1)
+            time.sleep(0.5)
+            app.to_list()
+            app.s.double_click("#cliplist > li:nth-child(2) .nm")
+            app.to_editor()
+            waited = _p5_saw_wait(app, 3)
+            _slow52(app, "open_source", 0)
+            app.s.click("#walk-wait-give")
+            wait_for("the window on a.ts", lambda: "a.ts" in ((app.state() or {}).get("title") or ""), 120, 0.5)
+            time.sleep(1.5)
+            saved = app.save()
+            app.to_editor()
+            app.ok()
+            app.gone(60)
+            app.to_list()
+            if tag == "u":
+                wait_for("解析を再開", lambda: app.s.js(
+                    "const b = document.getElementById('stop-batch'); return !!b && !b.disabled;"), 30, 0.2)
+                app.s.click("#stop-batch")
+            time.sleep(3)
+            wait_for("the rows' read", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.5)
+            files = sorted(f for f in app.export(timeout=600)
+                           if not f.endswith(".log") and "rec" in os.path.basename(f))
+            got = [_numbers(f) for f in files]
+        text = json.dumps(saved)
+        row = saved["clips"][0] if saved and saved.get("clips") else {}
+        cut_end = row.get("cutEnd")
+        cuts = cuts_of(saved, 1) if saved else []
+        clean = "outlineEnd" not in text and (cut_end is None or (cuts and abs(cuts[-1][1] - cut_end) < 0.02))
+        t.check(f"67f{tag} a cut to the outline's end before the walk on a finished recording, handed over: "
+                f"pictures 0..149 exactly, no outlineEnd in the project",
+                clean and len(files) == 1 and got[0] == whole[:150],
+                f"outline {n} pictures; waited {waited}; project cuts {cuts} cutEnd {cut_end} "
+                f"outlineEnd in file {'outlineEnd' in text}; {[len(g) for g in got]} pictures, "
+                f"head {got[0][:2] if got else None} tail {got[0][-3:] if got else None}")
+        for f in files:
+            os.remove(f)
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(finished_outline_end_67)
+
+
+
+def editor_partial_detect_67(cfg, t):
+    """(67th pass, tauri; EXTRA.) The editor's own passes (detect_silence,
+    detect_blank, detect_cm) over a recording the editor opened: on the file
+    as opened the answer is whole (`partial` false); once the file is
+    REPLACED in place after the open, the same passes read the open and say
+    so (`partial` true), as the list's `_at` passes do -- the editor then
+    leaves the pass ungreyed (`detectedWith` null) rather than taking an
+    answer about the old open for the file as it is."""
+    a = os.path.expanduser("~/media/sd43.ts")
+    b = os.path.expanduser("~/media/sd169.ts")
+    if not (os.path.exists(a) and os.path.exists(b)):
+        t.check("67p NOT REACHED: no sd43.ts / sd169.ts", True, "")
+        return
+    work = os.path.join(cfg.work, "edpart67")
+    os.makedirs(work, exist_ok=True)
+    x = os.path.join(work, "rec.ts")
+    shutil.copyfile(a, x)
+    ask = ("window.__p67 = undefined; window.__TAURI__.core.invoke(arguments[0], arguments[1])"
+           ".then((r) => { window.__p67 = r === null ? 'none' : r; }, (e) => { window.__p67 = 'err ' + e; });")
+
+    def asked(app, cmd, args, timeout=900):
+        app.s.js(ask, cmd, args)
+        return wait_for(cmd, lambda: app.s.js("return window.__p67"), timeout, 0.3)
+
+    def part(r):
+        return r.get("partial") if isinstance(r, dict) else f"?{str(r)[:80]}"
+
+    quiet = {"path": x, "thresholdDb": -50, "minSeconds": 0.5}
+    blank = {"path": x, "minSeconds": 3, "minPictures": 10, "black": True, "white": True,
+             "levels": {"blackLevel": 0.1, "whiteLevel": 0.92, "coverage": 0.98}}
+    try:
+        with App(cfg, "editor_partial_detect_67", [{"path": x}]) as app:
+            _p7_row_ready(app, 1, 300)
+            app.open_row(1, "rec", wait=True)
+            app.to_editor()
+            app.to_list()
+            q0 = asked(app, "detect_silence", quiet)
+            t.check("67p the editor's quiet pass over the file as opened is whole", part(q0) is False,
+                    f"partial {part(q0)}")
+            tmp = x + ".new"
+            with open(b, "rb") as f_, open(tmp, "wb") as o:
+                o.write(f_.read((os.path.getsize(b) * 6 // 10) // 188 * 188))
+            os.replace(tmp, x)
+            time.sleep(1.5)
+            q = asked(app, "detect_silence", quiet)
+            t.check("67p the editor's quiet pass over a file replaced since the open is partial",
+                    part(q) is True, f"partial {part(q)}")
+            bl = asked(app, "detect_blank", blank)
+            t.check("67p the editor's black/white pass over a file replaced since the open is partial",
+                    part(bl) is True, f"partial {part(bl)}")
+            c = asked(app, "detect_cm", {"path": x, "inserts": False}, 1200)
+            t.check("67p the editor's CM pass over a file replaced since the open is partial",
+                    part(c) is True, f"partial {part(c)}")
+            app.to_editor()
+            app.escape(discard=True, expect_dialog=False)
+            app.gone()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+EXTRA.append(editor_partial_detect_67)
+
+
+def _tt67_make(d, ext):
+    """A film of two moving video tracks, the SMALLER one first and flagged
+    default as muxers flag the first (a PiP / commentary picture), the larger
+    second and unflagged; all-intra x264 so every picture is an entry point
+    and a cut is a pure copy (picture for picture comparable)."""
+    x = os.path.join(d, f"tt67.{ext}")
+    if not os.path.exists(x):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc=size=480x270:rate=30:duration=20",
+                        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=20",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20",
+                        "-map", "0:v", "-map", "1:v", "-map", "2:a",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "1", "-crf", "30", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-disposition:v:0", "default", "-disposition:v:1", "0",
+                        x + ".part." + ext], check=True)
+        os.replace(x + ".part." + ext, x)
+    return x
+
+
+def _tt67_md5s(path, sel):
+    out = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", sel, "-f", "framemd5", "-"],
+                         capture_output=True, text=True).stdout
+    return [ln.split(",")[-1].strip() for ln in out.splitlines() if ln and not ln.startswith("#")]
+
+
+def two_tracks_editor_67(cfg, t):
+    """(67th pass, mainjs; EXTRA: makes two 20 s films.) (g) 883d11c in the
+    editor: a .mkv / .mp4 of two moving video tracks whose SMALLER track is
+    the first and flagged default is read by the larger (the maintainer's
+    decision). The editor must show, count, cut and hand on the 1280x720
+    track -- the info line, the counter (600), the stage's picture, a cut of
+    pictures 150-300 written (449 pictures, picture for picture the larger
+    track less 150..300), and reopened from the saved project (449)."""
+    d = os.path.join(cfg.work, "tt67")
+    os.makedirs(d, exist_ok=True)
+    for ext in ("mkv", "mp4"):
+        x = _tt67_make(d, ext)
+        name = os.path.basename(x)
+        src = _tt67_md5s(x, "0:v:1")
+        with App(cfg, f"two_tracks_editor_67{ext}", [{"path": x}]) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 300, 0.5)
+            app.open_row(1, name)
+            _walk_done(app)
+            time.sleep(1.5)
+            info = app.s.js("return document.getElementById('info').innerText")
+            frames = app.state()["frames"]
+            app.goto(100)
+            time.sleep(1.5)
+            nat = app.s.js("const i = document.getElementById('preview'); return [i.naturalWidth, i.naturalHeight]")
+            app.cut(150, 300)
+            left = app.state()["frames"]
+            app.ok()
+            app.gone(30)
+            time.sleep(2)
+            p = app.save()
+            cuts = cuts_of(p, 1)
+            outs = [f for f in app.export(timeout=600) if not f.endswith(".log")]
+            dims = None
+            got = None
+            if len(outs) == 1:
+                dims = sorted({d_.strip(",") for d_ in subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height",
+                     "-of", "csv=p=0", outs[0]], capture_output=True, text=True).stdout.split()})
+                got = _tt67_md5s(outs[0], "0:v:0")
+            for f in outs:
+                os.remove(f)
+            app.to_list()
+            app.s.click('button.tab[data-screen="input"]')
+            app.open_row(1, name)
+            _walk_done(app)
+            time.sleep(1.5)
+            again = app.state()["frames"]
+            app.escape(expect_dialog=False)
+            app.gone(30)
+        want = src[:150] + src[301:]
+        t.check(f"67t {ext}: the editor says the larger track's size", "1280x720" in (info or ""), f"info {info!r}")
+        t.check(f"67t {ext}: the counter counts the larger track (600)", frames == 600, f"frames {frames}")
+        t.check(f"67t {ext}: the stage shows the larger track (16:9, taller than 270)",
+                isinstance(nat, list) and nat[1] > 270 and abs(nat[0] / max(nat[1], 1) - 16 / 9) < 0.02,
+                f"natural {nat}")
+        t.check(f"67t {ext}: the cut is written from the larger track, picture for picture",
+                dims is not None and "1280,720" in dims and got == want and left == 449 and again == 449
+                and len(cuts) == 1,
+                f"written {dims}, {None if got is None else len(got)} pictures, same as source less 150..300 "
+                f"{got == want}; shown {left}, again {again}; cuts {fmt(cuts)}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(two_tracks_editor_67)
+
+
+def _oj67_make(d, name, other_day):
+    """A cat of two recordings of one channel whose clock goes back at the
+    join by 8 s -- LESS than the spacing of the 64 places an open looks at
+    (13 min of 1 Mbit/s: ~12.6 s apart), so only the walk finds the join.
+    `other_day`: True, the later recording's time and offset tables say a
+    day later (a recording of the same channel on another day whose clock
+    happens to sit 8 s behind: an ordinary join, both copies kept); "none",
+    the later recording sends no time and offset table (a remux that left
+    the tables out: the overlap cannot be told, both copies kept); False,
+    the same broadcast (an overlap of 8 s, dropped)."""
+    out = os.path.join(d, name)
+    if os.path.exists(out):
+        return out
+    base = _p3h_make(d, "oj67base.ts", [(0, None)], rate="1M", secs=820)
+    whole = base + ".whole.ts"
+    pcr0, times, n = None, [], 0
+    with open(whole, "rb") as f:
+        while True:
+            buf = f.read(188 * 8192)
+            if len(buf) < 188:
+                break
+            for i in range(0, len(buf) - 187, 188):
+                p = buf[i:i + 188]
+                if p[3] & 0x20 and p[4] >= 7 and p[5] & 0x10:
+                    v = (p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7)
+                    pcr0 = v if pcr0 is None else pcr0
+                    times.append((n, (v - pcr0) / 90000))
+                n += 1
+    at = lambda sec: 0 if sec <= 0 else next(k for k, t_ in times if t_ >= sec)  # noqa: E731
+    bcd = lambda b: (b >> 4) * 10 + (b & 15)  # noqa: E731
+    with open(whole, "rb") as f, open(out + ".part", "wb") as o:
+        for a, b, later in ((0, 400, False), (392, None, other_day)):
+            lo, hi = at(a), (n if b is None else at(b))
+            f.seek(lo * 188)
+            left = hi - lo
+            while left > 0:
+                buf = bytearray(f.read(188 * min(8192, left)))
+                left -= len(buf) // 188
+                if later:
+                    for i in range(0, len(buf) - 187, 188):
+                        if ((buf[i + 1] & 0x1F) << 8 | buf[i + 2]) == 0x14 and buf[i + 5] == 0x73:
+                            if later == "none":
+                                buf[i:i + 188] = b"\x47\x1f\xff\x10" + b"\xff" * 184
+                                continue
+                            secs = bcd(buf[i + 10]) * 3600 + bcd(buf[i + 11]) * 60 + bcd(buf[i + 12])
+                            buf[i:i + 188] = _p3h_tot(secs + 86400, buf[i + 3] & 0xF)
+                o.write(buf)
+    os.replace(out + ".part", out)
+    return out
+
+
+def other_join_walk_67(cfg, t):
+    """(67th pass, mainjs; EXTRA: two 125 MB cats read slowly.) A .ts of two
+    recordings of ONE channel joined with cat, its clock going back 8 s at
+    the join -- less than the spacing of the places the open looks at, so the
+    outline reads the file on the clock it states and only the walk finds
+    the join. A cut made by hand during the walk on a picture after the join
+    (frame 18000 = 600 s), OK (it waits for the walk), output. (o) the later
+    recording's tables say the same broadcast: an overlap, dropped -- the cut
+    is moved by `rejoinedOnto` (the 66th's question: by more than a picture?).
+    (d) they say another day, (n) the later one sends none: an ordinary join,
+    both kept -- `cat_moves` is empty and nothing moves the cut. Want, all: the output leaves out the 30
+    pictures the editor showed cut and nothing else."""
+    d = os.path.join(cfg.work, "oj67")
+    os.makedirs(d, exist_ok=True)
+    m = lambda n: n % 4096  # noqa: E731
+    f = 18000
+    tags = os.environ.get("OJ67_TAGS", "odn")
+    for tag, other in (("o", False), ("d", True), ("n", "none")):
+        if tag not in tags:
+            continue
+        path = _oj67_make(d, f"oj67slow{tag}.ts", other)
+        nums = _numbers(path)
+        j = next(k for k in range(1, len(nums)) if nums[k] != (nums[k - 1] + 1) % 4096)
+        c2 = min((k for k in range(11000, 12500) if m(k) == nums[j]), key=lambda k: abs(k - 392 * 30))
+        app = App(cfg, f"other_join_walk_67{tag}", [{"path": path}])
+        flag = _p6_slow(cfg, app, "oj67slow", 1_500_000)
+        with app:
+            _p5_open_walking(app, 1, os.path.basename(path), path)
+            frames0 = app.state()["frames"]
+            app.goto(f)
+            time.sleep(1.5)
+            n0 = _shown_number(app, 360)
+            app.cut(f, f + 29)
+            mid = _p5_walking(app)
+            app.ok()
+            time.sleep(0.5)
+            os.remove(flag)
+            app.gone(600)
+            app.export(timeout=900)
+            got = _p5_output(app, 1)
+        # The picture the counter stood on: frame f of the outline, which reads
+        # the file on the broadcast's clock (picture f of the numbered
+        # recording); the stage's own picture during the walk is a nearby one.
+        p0 = f
+        # Read off the output by the pictures' own numbers: after the join, the
+        # picture before the one shown at IN followed at once by the one after
+        # the 30 shown cut. (The numbers repeat every 4096; the one nearest
+        # where the later recording puts that picture is the one meant.)
+        ok, near = False, None
+        if got is not None and p0 is not None:
+            guess = j + (p0 - c2)
+            hits = [k for k in range(max(1, j - 200), len(got) - 1) if got[k] == m(p0 - 1)]
+            if hits:
+                k = min(hits, key=lambda x: abs(x - guess))
+                near = got[k - 1:k + 4]
+                ok = got[k + 1] == m(p0 + 30) and len(got) >= len(nums) - 30 - 8 * 30 - 120
+            # And where the 30 pictures really went: the first place after the
+            # join where the numbers jump.
+            gaps = [(x, got[x - 1], got[x]) for x in range(j, len(got)) if got[x] != (got[x - 1] + 1) % 4096]
+            near = (near, "jumps", gaps[:3])
+        t.check(f"67j {tag}: cut during the walk (outline {frames0} frames, shown {n0} = picture {p0}): "
+                "the output leaves out the 30 pictures shown cut",
+                mid and ok,
+                f"walking {mid}; written {None if got is None else len(got)} of a cat of {len(nums)}; "
+                f"after picture {None if p0 is None else m(p0 - 1)} came {near} (want {None if p0 is None else m(p0 + 30)} next)")
+        os.remove(path)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(other_join_walk_67)
+
+
 if __name__ == "__main__":
     sys.exit(main())

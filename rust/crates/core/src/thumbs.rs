@@ -951,7 +951,10 @@ pub fn differences_near(src: &Source, at: f64, window: f64) -> Result<Vec<(f64, 
     } else {
         crate::index::seek_to_entry(&mut ictx, src, entry)
     };
-    if landed.is_none() {
+    // From the open at the head where the pictures are not the stream the
+    // seek goes by: see [`crate::preview::read_from_the_open`].
+    let head = src.points.first().is_none_or(|p| entry - src.seek_margin <= p.time);
+    if landed.is_none() && !(head && crate::preview::read_from_the_open(&ictx, src)) {
         let target = front_or(src, entry - src.seek_margin);
         let _ = ictx.seek(target, ..target);
     }
@@ -1270,7 +1273,10 @@ pub fn refine(src: &Source, at: f64) -> Result<f64> {
     } else {
         crate::index::seek_to_entry(&mut ictx, src, from)
     };
-    if landed.is_none() {
+    // From the open at the head where the pictures are not the stream the
+    // seek goes by: see [`crate::preview::read_from_the_open`].
+    let head = src.points.first().is_none_or(|p| from - src.seek_margin <= p.time);
+    if landed.is_none() && !(head && crate::preview::read_from_the_open(&ictx, src)) {
         let target = front_or(src, from - src.seek_margin);
         let _ = ictx.seek(target, ..target);
     }

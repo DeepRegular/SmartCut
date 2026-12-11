@@ -162,7 +162,8 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// ([`crate::input::main_pictures`]), where libav's best stream was taken
 /// before. A broadcast in two layers was walked on its 352x240 copy. Only
 /// such a recording's index is written as 22, and one of 21 is refused for
-/// it ([`Unfit::Pictures`]). Every other recording was walked on the
+/// it ([`Unfit::Pictures`]), as is one of 22 for a recording whose larger
+/// stream is not chosen when it is read. Every other recording was walked on the
 /// pictures it is read on now: its index is still written as 21, the bytes
 /// 0.9.9 writes, so that it is neither read again here nor by 0.9.9 when a
 /// user goes back to it.
@@ -364,8 +365,10 @@ pub enum Unfit {
     /// since 0.9.2 ([`crate::restamp::cat_of`]), walked by an older version
     /// on the clock the file states.
     Clock,
-    /// It was written by 0.9.9 or before for a recording of two streams of
-    /// moving pictures, on the smaller one ([`VERSION`] 22).
+    /// It was walked on another of the recording's video streams than the
+    /// one read now: written by 0.9.9 or before for a recording of two
+    /// streams of moving pictures, on the smaller one ([`VERSION`] 22), or
+    /// written as 22 for a recording whose larger stream is not chosen now.
     Pictures,
 }
 
@@ -386,8 +389,8 @@ impl std::fmt::Display for Unfit {
             ),
             Unfit::Pictures => write!(
                 f,
-                "the seek index was made by SmartCut 0.9.9 or earlier from the recording's smaller \
-                 pictures"
+                "the seek index was made from another of the recording's video streams than the \
+                 one read now (SmartCut 0.9.9 and earlier read the smaller of two)"
             ),
             Unfit::Older => write!(
                 f,
@@ -451,8 +454,11 @@ impl index::IndexSource for SeekIndex {
         }
         // **One walked on the smaller of two pictures** ([`VERSION`] 22):
         // its entry points, length and thumbnails are of the copy, and the
-        // cut is of the other.
-        if self.version < 22 && crate::input::pictures_chosen_by_size(&input.ictx) {
+        // cut is of the other. And the other way round: a 22 is written only
+        // where the larger was chosen, so one read where libav's own choice
+        // stands now -- a rule of [`crate::input::main_pictures`] narrowed
+        // since it was written -- was walked on pictures that are not cut.
+        if (self.version >= 22) != crate::input::pictures_chosen_by_size(&input.ictx) {
             return Err(Unfit::Pictures.into());
         }
         // **Recordings joined end to end in a transport stream** are read on

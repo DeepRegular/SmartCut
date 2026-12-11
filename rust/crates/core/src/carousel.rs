@@ -93,6 +93,37 @@ const PCR_WRAP: i64 = 1 << 33;
 /// up on. Many seconds of any broadcast, which sends one every tenth.
 const NO_CLOCK: usize = 32 << 20;
 
+/// How many clock references in a row have to come off damaged packets before
+/// one of them is taken at all.
+///
+/// A reference off a packet the receiver marked damaged is not believed on
+/// its own: its bytes are what the reception left of them. Passing over the
+/// odd one costs nothing -- the next arrives a tenth of a second later. But
+/// in a long spell of rain every packet of the clock's PID can come marked,
+/// and passing over all of them held the clock where it stood: every carried
+/// packet read meanwhile came due at once, and after [`NO_CLOCK`] the range
+/// was given up on, the data broadcast and the guide with it, for the rest of
+/// the range -- where the references themselves had come through intact. So
+/// once this many have gone by without a sound one, a damaged reading is
+/// taken where the one after it agrees with it ([`DAMAGED_AGREE`]) and it
+/// does not put the clock back. Counted again from nought after each one
+/// taken, so the clock steps on about every this many references and no
+/// reading of the damaged spell is leant on for longer than that.
+const DAMAGED_RUN: u32 = 8;
+
+/// How far on from a damaged reading the next one may be and still be read as
+/// agreeing with it: two of the intervals a broadcast sends its references
+/// at, so one lost in between does not part them. Two readings the reception
+/// garbled agree with each other by chance about once in a million pairs.
+const DAMAGED_AGREE: i64 = 18_000;
+
+/// How many damaged references in a row, none of them taken, before the clock
+/// is held to be lost in the damage rather than merely between two readings:
+/// twice [`DAMAGED_RUN`], the most a spell whose readings came through intact
+/// goes without one taken. Past it, carried packets are passed over until a
+/// reference is taken again, rather than dealt in at a clock that stood still.
+const DAMAGED_LOST: u32 = 2 * DAMAGED_RUN;
+
 /// The recording's data-broadcast packets, in the order they were sent, each
 /// with the moment in the finished file it belongs at.
 ///
@@ -133,6 +164,13 @@ pub struct Reader {
     done: bool,
     /// Bytes read since the last clock reference. See [`NO_CLOCK`].
     unclocked: usize,
+    /// The last reading off a damaged packet, and how many such readings
+    /// have gone by since a reading was last taken. See [`DAMAGED_RUN`].
+    doubted: Option<i64>,
+    damaged_run: u32,
+    /// Whether the last reading taken came off a damaged packet. See
+    /// [`DAMAGED_AGREE`] where it is used.
+    took_damaged: bool,
 }
 
 impl Reader {
@@ -175,6 +213,9 @@ impl Reader {
             held: None,
             done: false,
             unclocked: 0,
+            doubted: None,
+            damaged_run: 0,
+            took_damaged: false,
         })
     }
 
@@ -239,26 +280,71 @@ impl Reader {
                 return Ok(());
             }
             let pid = pid_of(packet);
-            // Not a reference off a packet the receiver marked damaged: its
-            // bytes are what the reception left of them, and one such
-            // reading taken for the clock put it a wrap ahead (or seconds
-            // on), which ended the carrying for the rest of the range -- a
-            // whole programme's data broadcast and guide after one bad
-            // packet.
-            if pid == self.pcr_pid && packet[1] & 0x80 == 0 {
-                if let Some(ticks) = pcr_of(packet) {
-                    if self.last.is_some_and(|was| ticks < was) {
-                        self.wraps += 1;
-                    }
-                    self.last = Some(ticks);
+            // Not a reference off a packet the receiver marked damaged, as a
+            // rule: its bytes are what the reception left of them, and one
+            // such reading taken for the clock put it a wrap ahead (or
+            // seconds on), which ended the carrying for the rest of the range
+            // -- a whole programme's data broadcast and guide after one bad
+            // packet. Except through a long spell of nothing else; see
+            // [`DAMAGED_RUN`].
+            let reading = (pid == self.pcr_pid).then(|| pcr_of(packet)).flatten();
+            let damaged = packet[1] & 0x80 != 0;
+            let reading = match reading {
+                Some(ticks) if damaged => {
+                    self.damaged_run = self.damaged_run.saturating_add(1);
+                    // The clock's PID is still sending, damaged or not: this
+                    // is not the recording whose map names a clock that is
+                    // not there, and giving up after [`NO_CLOCK`] lost the
+                    // rest of the range when sound references came back.
+                    // What is read meanwhile is passed over instead; see
+                    // [`DAMAGED_LOST`].
                     self.unclocked = 0;
-                    let seconds = (ticks + self.wraps * PCR_WRAP) as f64 / 90_000.0;
-                    self.clock = Some(seconds);
-                    // The first reference is what the range's own start is
-                    // measured from: the picture it opens on arrived about
-                    // here, and the range itself begins `skip` later.
-                    self.origin.get_or_insert(seconds + self.skip);
+                    let agrees = self
+                        .doubted
+                        .is_some_and(|was| (1..=DAMAGED_AGREE).contains(&(ticks - was)));
+                    self.doubted = Some(ticks);
+                    // Nor further on from the last reading taken than the
+                    // references gone by since could have carried the clock:
+                    // two garbled the same way agree with each other, and
+                    // one wrong high byte is minutes or hours.
+                    let since = i64::from(self.damaged_run) + 1;
+                    (agrees
+                        && self.damaged_run > DAMAGED_RUN
+                        && self
+                            .last
+                            .is_none_or(|was| (0..=since * DAMAGED_AGREE).contains(&(ticks - was))))
+                    .then_some(ticks)
                 }
+                sound => {
+                    if sound.is_some() {
+                        self.doubted = None;
+                    }
+                    sound
+                }
+            };
+            if let Some(ticks) = reading {
+                self.damaged_run = 0;
+                // **Nor a step back from a damaged reading for a wrap.** The
+                // damaged one taken may have been garbled a little ahead and
+                // still agreed with the one before it -- up to
+                // [`DAMAGED_AGREE`] less an interval -- and where the spell
+                // ends right after it, the first sound reading is behind it:
+                // read as a wrap, the clock leapt a day on and the carrying
+                // ended for the rest of the range, as one damaged reading
+                // ended it before the readings were weighed at all.
+                let slipped = self.took_damaged && self.last.is_some_and(|was| was - ticks <= DAMAGED_AGREE);
+                if self.last.is_some_and(|was| ticks < was) && !slipped {
+                    self.wraps += 1;
+                }
+                self.took_damaged = damaged;
+                self.last = Some(ticks);
+                self.unclocked = 0;
+                let seconds = (ticks + self.wraps * PCR_WRAP) as f64 / 90_000.0;
+                self.clock = Some(seconds);
+                // The first reference is what the range's own start is
+                // measured from: the picture it opens on arrived about here,
+                // and the range itself begins `skip` later.
+                self.origin.get_or_insert(seconds + self.skip);
             }
             let (Some(clock), Some(origin)) = (self.clock, self.origin) else {
                 continue;
@@ -271,6 +357,12 @@ impl Reader {
                 return Ok(());
             }
             if !self.pids.contains(&pid) {
+                continue;
+            }
+            // Not at a clock the damage has left standing: dealt in at its
+            // last reading, a whole spell of rain came out bunched at one
+            // moment. What the reception sent in such a spell is the rain's.
+            if self.damaged_run > DAMAGED_LOST {
                 continue;
             }
             // Timed by the last reference seen rather than by anything in
@@ -329,6 +421,10 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
         return 0.0;
     };
     let (mut first, mut last) = (None, None);
+    // Off damaged packets, only where two in a row agree, and only for a
+    // window that holds no sound reading at all: a spell of rain where the
+    // range begins. See [`DAMAGED_RUN`].
+    let (mut doubted, mut first_doubted, mut last_doubted) = (None::<i64>, None, None);
     let mut carried = 0usize;
     let mut at = base;
     while at + PACKET <= buf.len() {
@@ -338,19 +434,28 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
             break;
         }
         let pid = pid_of(p);
-        // Not off a damaged packet; see [`Reader::fill`].
-        if pid == pcr_pid && p[1] & 0x80 == 0 {
+        if pid == pcr_pid {
             if let Some(ticks) = pcr_of(p) {
-                first.get_or_insert(ticks);
-                last = Some(ticks);
+                if p[1] & 0x80 == 0 {
+                    first.get_or_insert(ticks);
+                    last = Some(ticks);
+                } else {
+                    if doubted.is_some_and(|was| (1..=DAMAGED_AGREE).contains(&(ticks - was))) {
+                        first_doubted.get_or_insert(ticks);
+                        last_doubted = Some(ticks);
+                    }
+                    doubted = Some(ticks);
+                }
             }
         }
         if pids.contains(&pid) {
             carried += 1;
         }
     }
-    let (Some(first), Some(last)) = (first, last) else {
-        return 0.0;
+    let (first, last) = match (first.zip(last), first_doubted.zip(last_doubted)) {
+        (Some(sound), _) => sound,
+        (None, Some(doubted)) => doubted,
+        (None, None) => return 0.0,
     };
     // Across a wrap of the clock, too: read as a step backwards, the window
     // came out as no time at all and the rate as nothing.
@@ -508,6 +613,143 @@ mod tests {
         assert_eq!(got.len(), 6 * per_second, "six seconds of it, damage or not");
     }
 
+    /// A long spell of rain in which every clock reference comes off a packet
+    /// marked damaged, the readings themselves intact. Passed over one and
+    /// all, the clock stood still at the last sound one: everything read
+    /// meanwhile came due at once, and on a real recording the range was given
+    /// up on after [`NO_CLOCK`]. Readings that agree with each other through
+    /// such a spell keep the clock going.
+    #[test]
+    fn a_long_spell_of_damaged_clock_packets_keeps_the_clock() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for tick in 0..12 * PER_SECOND {
+            let mut clock = clock_packet(tick as i64 * 90_000 / PER_SECOND as i64);
+            if (3 * PER_SECOND..9 * PER_SECOND).contains(&tick) {
+                clock[1] |= 0x80;
+                // And now and then one the reception did garble.
+                if tick % 7 == 0 {
+                    clock[6] ^= 0x5A;
+                }
+            }
+            out.extend_from_slice(&clock);
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-rain.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 0.0,
+            length: 10.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let per_second = (PER_SECOND * BETWEEN) as i64;
+        let by_six = drain(&mut reader, 0.0, 6.0);
+        assert!(
+            (by_six.len() as i64 - 6 * per_second).abs() <= 2 * per_second,
+            "about six seconds' worth by six seconds in, got {}",
+            by_six.len()
+        );
+        let rest = drain(&mut reader, 6.01, 12.0);
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(
+            by_six.len() + rest.len(),
+            10 * per_second as usize,
+            "the whole range, rain or not"
+        );
+    }
+
+    /// The same spell with every reading garbled: nothing to keep the clock
+    /// by. What was sent in it is passed over rather than bunched at the last
+    /// sound reading, and the range carries on once sound readings return --
+    /// however many bytes the spell ran to.
+    #[test]
+    fn a_garbled_spell_is_passed_over_and_the_range_goes_on() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for tick in 0..12 * PER_SECOND {
+            let mut clock = clock_packet(tick as i64 * 90_000 / PER_SECOND as i64);
+            if (3 * PER_SECOND..7 * PER_SECOND).contains(&tick) {
+                clock[1] |= 0x80;
+                clock[6] ^= (tick as u8).wrapping_mul(37) | 1;
+            }
+            out.extend_from_slice(&clock);
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-garbled.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 0.0,
+            length: 10.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 12.0);
+        let _ = std::fs::remove_file(&at);
+        let per_second = (PER_SECOND * BETWEEN) as u16;
+        assert_eq!(
+            numbered(got.last().expect("something was carried")),
+            10 * per_second - 1,
+            "carried to the end of the range"
+        );
+        assert!(
+            got.len() as u16 > 6 * per_second && (got.len() as u16) < 9 * per_second,
+            "the spell passed over, the rest carried: {}",
+            got.len()
+        );
+    }
+
+    /// A spell that ends right after a damaged reading was taken, that reading
+    /// garbled a little ahead (and agreeing with the one before it): the
+    /// first sound reading after it is behind it, and taken for a wrap the
+    /// clock leapt a day on and nothing more of the range was carried.
+    /// References twenty a second, as a broadcast sends them.
+    #[test]
+    fn a_step_back_from_a_damaged_reading_is_not_a_wrap() {
+        const STEP: i64 = 4_500;
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for k in 0..200i64 {
+            let mut clock = clock_packet(k * STEP);
+            // Nine damaged readings from 3 s, the last of them -- the first
+            // one a spell takes -- garbled 8,000 ticks ahead; sound after.
+            if (60..69).contains(&k) {
+                clock[1] |= 0x80;
+                if k == 68 {
+                    clock = clock_packet(k * STEP + 8_000);
+                    clock[1] |= 0x80;
+                }
+            }
+            out.extend_from_slice(&clock);
+            out.extend_from_slice(&data_packet(n));
+            n += 1;
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-slip.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 0.0,
+            length: 9.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 10.0);
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(
+            numbered(got.last().expect("something was carried")),
+            179,
+            "carried to the end of the range"
+        );
+    }
+
     /// Nothing comes out before it was sent. The packets are dealt into the
     /// output where they arrived in the recording, and a caller whose clock
     /// has not got there yet is told there is nothing due.
@@ -548,6 +790,34 @@ mod tests {
             "{got} bits per second against {want}"
         );
         let _ = std::fs::remove_file(&at);
+    }
+
+    /// And where every clock reference in the window came off a packet marked
+    /// damaged: readings that agree with each other measure it, where passing
+    /// over every one of them stated no rate at all.
+    #[test]
+    fn the_rate_is_measured_through_damaged_clock_packets() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for tick in 0..10 * PER_SECOND {
+            let mut clock = clock_packet(tick as i64 * 90_000 / PER_SECOND as i64);
+            clock[1] |= 0x80;
+            out.extend_from_slice(&clock);
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-rate-rain.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let want = (PER_SECOND * BETWEEN * PACKET * 8) as f64;
+        let got = rate(&input, &[DATA], CLOCK, 0);
+        let _ = std::fs::remove_file(&at);
+        assert!(
+            (got - want).abs() < want * 0.05,
+            "{got} bits per second against {want}"
+        );
     }
 
     /// The same over a window the clock wraps in.

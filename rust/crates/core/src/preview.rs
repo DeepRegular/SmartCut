@@ -2106,13 +2106,42 @@ fn place(ictx: &mut crate::input::Demux, src: &Source, from: f64, margin: f64) -
     // The threshold is that first entry point rather than zero, because
     // nothing before it can be decoded anyway: aiming at it would land
     // past it and cost a whole second pass to find that out.
-    let target = if src.points.first().is_none_or(|p| landing <= p.time) {
+    let head = src.points.first().is_none_or(|p| landing <= p.time);
+    if head && read_from_the_open(ictx, src) {
+        return Ok(None);
+    }
+    let target = if head {
         crate::input::head_seek(ictx)
     } else {
         ((landing + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64
     };
     let _ = ictx.seek(target, ..target);
     Ok(None)
+}
+
+/// Whether a demuxer just opened is to be read from where the open left it
+/// rather than sought to its head: where the pictures read are not the
+/// stream libavformat seeks by, as the cut reads the head (`seek_to` in
+/// [`crate::cut`]).
+///
+/// **A head seek goes by libavformat's default stream**, the first video
+/// stream, and not by [`crate::input::main_pictures`]' choice. On a `.mkv`
+/// of a 640x360 H.264 track first and a 1280x720 MPEG-2 track second, cut
+/// from the larger since 0.9.10, the seek landed on the H.264's first cue --
+/// past the MPEG-2's first key picture, which the file holds ahead of it --
+/// and a still at 0.1 s was the picture at 0.52 s: the editor showed the
+/// first GOP's wrong pictures, and `--verify` of a cut from the head counted
+/// 488 pictures where the cut had rightly written 500. Read from the open,
+/// as the cut reads it, the head is the cut's head.
+///
+/// Every recording whose pictures are the stream the seek goes by is sought
+/// as before, and so is a Matroska file with WebVTT whose open lost some of
+/// its head ([`crate::sound::sought_at_head`]), which the cut seeks too.
+pub(crate) fn read_from_the_open(ictx: &crate::input::Demux, src: &Source) -> bool {
+    // SAFETY: the context is open and only read here.
+    let default = unsafe { ff::ffi::av_find_default_stream_index(ictx.as_ptr() as *mut _) };
+    usize::try_from(default).ok() != Some(src.video.stream_index)
+        && !crate::sound::sought_at_head(ictx, &src.input.url)
 }
 
 /// **A picture whose own time is damage, put back where the cut copies

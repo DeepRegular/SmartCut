@@ -1922,6 +1922,10 @@ fn take_range(
         // started, and the holes between its frames so far.
         let mut reached: Option<f64> = None;
         let mut latest: Option<f64> = None;
+        // Where the last frame handed to the re-encoder reaches, which is
+        // what a re-encoded range's frames are asked to carry on from at its
+        // end (`reached` and `before` are the copy's). See `gapped` below.
+        let mut fed_to: Option<f64> = None;
         let mut holes = 0.0f64;
         // Whether `owed` was laid.
         let mut kept_owed = false;
@@ -1995,9 +1999,29 @@ fn take_range(
                 // of sound for 10.5 s). A frame that carries on from the one
                 // before, or a gap followed by frames that carry on from the
                 // frame after it, ends the range as it always did.
-                let gapped = reached.or(before).is_some_and(|r| t - r > dur / 2.0 + 1e-3);
+                //
+                // **A re-encoded range as well**, against where the frames
+                // handed to the encoder reach: asked only of the copy, a
+                // frame stamped 23 s ahead at 22.5 s of `--keep 20-25
+                // --audio-mode reencode` ended the range there, 2.5 s of its
+                // sound lost, where the cut with pictures now goes on
+                // (`fed_to` in [`crate::cut`]). And where nothing of the
+                // track came before -- a range from the head of the file --
+                // against the range's start, as the cut asks it: a frame
+                // that carries on from no frame is gapped only if the frame
+                // after it says it is out of place.
+                let reach = if recoder.is_some() { fed_to } else { reached.or(before) }.unwrap_or(range.0);
+                let gapped = t - reach > dur / 2.0 + 1e-3;
                 if !gapped || !next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
                     break;
+                }
+                // Not handed to the encoder, which places by the stamp, and
+                // not laid where no frame came before it to lay it after (the
+                // head of the file): left out, a frame's hole, as the cut
+                // leaves it. Laid there at its stamp, it opened the range
+                // seconds late and every frame after it went as `behind` it.
+                if recoder.is_some() || reached.or(before).is_none() {
+                    continue;
                 }
             }
             // **A dropout an MP4 keeps as the length of the frame before it,
@@ -2049,6 +2073,9 @@ fn take_range(
                 // left out -- a whole second of WavPack in a short .mkv. The
                 // window trims what is early.
                 if whole <= 0.0 || t + 2.0 * whole > range.0 {
+                    if t < range.1 {
+                        fed_to = Some(t + whole.max(0.0));
+                    }
                     re.take(&packet, track, src.start_time, win, ramp, at_out)?;
                     let mut out = Vec::new();
                     re.drain(&mut out)?;
@@ -2095,10 +2122,26 @@ fn take_range(
             // late, was carried as drift into every later range (one frame
             // for `--keep 2-5 --keep 20-25` of a broadcast whose frame at
             // 2.005 s is stamped 23 s ahead).
+            //
+            // And where no frame was passed over before it -- a range from
+            // the head of the file -- where the frame after it says: a whole
+            // frame before that one, which starts at least half a frame
+            // before this one's stamp (a repeated millisecond stamp, a
+            // TrueHD unit's in Matroska, is not out of place). Taken at its
+            // stamp, the first sound frame of a broadcast knocked 0.73 s
+            // ahead lost the sound-only file the 0.73 s behind it, where the
+            // cut with pictures has it.
             let mut head_stray = None;
             if first.is_none() && t - pick_from > dur / 2.0 + 1e-3 {
-                if let Some(b) = before.filter(|&b| t - b > whole / 2.0 + 1e-3) {
-                    if next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
+                let after_one = before.filter(|&b| t - b > whole / 2.0 + 1e-3);
+                if after_one.is_some() || (before.is_none() && whole > 0.0) {
+                    let laid = next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0);
+                    let from_head = || {
+                        let after = due.front()?.pts()? as f64 * in_tb - src.start_time;
+                        (after <= t - whole / 2.0).then_some(after - whole)
+                    };
+                    let b = if laid { after_one.or_else(from_head) } else { None };
+                    if let Some(b) = b {
                         if std::env::var("SMARTCUT_DEBUG").is_ok() {
                             crate::say!("  sound stamp {t:.4} out of place at the head of range {:.4}-{:.4}, belongs at {b:.4}", range.0, range.1);
                         }

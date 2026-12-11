@@ -8014,12 +8014,17 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
 }
 
 /// Where the walk found the recording to be recordings of one channel joined
-/// end to end, each overlapping the next, that the outline `old` read on the
-/// clock the file states: a time on that clock, on the walk's (`full`). The
-/// stated clock is the broadcast's own and holds each overlap once; the
-/// walk's lays the recordings one after another and leaves the copy before
-/// each join out (`cat_moves` in the backend), so a time at or past a hole's
-/// start is a time that far on. `null` for every other walk.
+/// end to end whose clock steps back at every join, that the outline `old`
+/// read on the clock the file states: a time on that clock, on the walk's
+/// (`full`). Per join the backend gives the stretch of the joined clock the
+/// stated one does not reach (`cat_moves`): for a join whose overlap the walk
+/// drops, the hole it leaves where the copy before the join is left out (the
+/// stated clock is the broadcast's own and holds the overlap once); for one
+/// it keeps whole (no time and offset table, or one that does not agree),
+/// how far the stated clock steps back there. Either way a time at or past a
+/// stretch's start is a time that far on. `null` for every other walk -- one
+/// whose clock leaps forward at a join among them, which the backend leaves
+/// empty.
 function rejoinedOnto(old, full) {
   if (!old || !full || old.joined !== false || full.joined !== true) return null;
   const moves = (Array.isArray(full.cat_moves) ? full.cat_moves : [])
@@ -10205,6 +10210,10 @@ function captureEdit(waited = false) {
     // read by the list while its recording was still being written is told
     // by it which of its cuts ran to the end (`lastCutOn` in app.js).
     seen: walked() ? src.duration : undefined,
+    // And before the walk, the end of the outline on screen: a cut made by
+    // hand to the end there ends at it, not at any end the list knows (see
+    // `editor-state` in app.js). Not part of the edit either.
+    outlineEnd: !walked() && src && src.duration > 0 ? src.duration : undefined,
   };
   // Said, so that the list can pass over one for a row it has divided or put
   // back together since the window left it (see `editor-state` in app.js).

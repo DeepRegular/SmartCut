@@ -472,6 +472,12 @@ let before = null;
 /// ...and whether the row was already marked as edited then, for the same
 /// reason. See `edited` on a clip.
 let editedBefore = false;
+/// ...and the end of the window's timeline the row held then (`seen`): put
+/// back with the edit, or the cancelled visit's end -- a grown file's --
+/// stayed on the row, and `lastCutOn` took a cut to the old end put back
+/// with `before` for one made inside a longer timeline (`sawMore`) and did
+/// not run it on: the run wrote the grown tail under a cut to the end.
+let seenBefore;
 /// The row's commercial answer as it stood before a finding landed on a
 /// first visit that somebody had edited in, for キャンセル to hand back: with
 /// nothing to go back to, the finding would go with the edit, and the row
@@ -483,7 +489,7 @@ let owedBack = null;
 /// which opening the row takes off it (`openEditor`): the visit's to hand
 /// back where it ends with that cut still there (`cutFromBack`).
 let cutBefore;
-/// What `before`, `editedBefore`, `owedBack` and `cutBefore` were for each row the window
+/// What `before`, `editedBefore`, `seenBefore`, `owedBack` and `cutBefore` were for each row the window
 /// has left since it was opened, for an open that fails and leaves the row
 /// before it on screen: the window goes back to that row (`editor-back`),
 /// and so does what キャンセル puts back. Emptied when the window goes.
@@ -563,6 +569,7 @@ async function edit(clip) {
   const arrived = () => {
     before = clip.edit ? JSON.parse(JSON.stringify(clip.edit)) : null;
     editedBefore = clip.edited;
+    seenBefore = clip.seen;
     owedBack = null;
     // A window built again for the row it was on keeps the visit's.
     if (!again) cutBefore = heldFrom;
@@ -572,7 +579,7 @@ async function edit(clip) {
   // settles below (`takePlays` on an edit the visit made): a visit put back
   // to no edit at all -- キャンセル over a next open that failed or had not
   // come up -- owes them again, or the row was written whole.
-  if (left) leftVisits.set(left.id, { before, editedBefore, owedBack, playsOwed: !!left.playsOwed, cutFrom: cutBefore });
+  if (left) leftVisits.set(left.id, { before, editedBefore, seenBefore, owedBack, playsOwed: !!left.playsOwed, cutFrom: cutBefore });
   editing = clip;
   // The end the row's last cut runs to as the list reads it (`cutEndOf`):
   // a project's `cutEnd` not walked yet, or the walk's, for the editor to run
@@ -767,10 +774,30 @@ if (listen) {
 
   // The editor as it works, not only when it is done.
   listen("editor-state", (ev) => {
-    const { shown, walkOwed, seen, ...state } = ev.payload;
+    const { shown, walkOwed, seen, outlineEnd, ...state } = ev.payload;
     // The length of the editor's timeline, kept beside the edit as
     // `walkOwed` is; see `lastCutOn`.
     const seenEnd = Number.isFinite(seen) && seen > 0 ? seen : undefined;
+    // Before the walk, where a cut made by hand runs to the end of the
+    // outline on screen (`outlineEnd`): that end, as the walk's would be.
+    // Kept beside it, a cut to the end of a recording that has grown since
+    // the list read it -- OK before the walk of a file that owes none, or
+    // このまま渡す, or a walk that failed -- was at neither the list's end
+    // nor `seen`, and the tail written after it went into the output.
+    // Only by hand (the row's own cuts are on the timeline `seen` already
+    // holds), and only where the outline is not shorter than the list's
+    // read (`seenOn` would run the cut on over pictures the list found
+    // past an outline that fell short -- a cat read on another clock).
+    const outlineSeen = (row) => {
+      if (seenEnd !== undefined || !state.touched || !Number.isFinite(outlineEnd) || !(outlineEnd > 0)) return undefined;
+      if (!Array.isArray(state.cuts) || !state.cuts.length || /\.iso[\\/]|@\d+-\d+$/i.test(row.path)) return undefined;
+      const last = state.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity);
+      const half = halfPictureOf(row);
+      if (!(Math.abs(last - outlineEnd) <= half)) return undefined;
+      const len = row.info ? row.info.duration : NaN;
+      if (Number.isFinite(len) && outlineEnd < len - half) return undefined;
+      return outlineEnd;
+    };
     const clip = byId(state.id);
     if (!clip) {
       // A row taken out of the list while the editor waited on its walk
@@ -798,7 +825,15 @@ if (listen) {
           !(gone.edit && state.cmNote === gone.edit.cmNote);
         if (state.touched) gone.edited = true;
         gone.edit = state;
-        gone.seen = seenEnd;
+        // The end of its timeline only where the walk has given one: a
+        // report that no longer owes the walk without it having landed
+        // (このまま渡す, a walk that failed) carries no `seen`, and its cuts
+        // are still on the timeline the visit began on, whose end the
+        // removal put back (`seenBefore`, see `editor-state` below). Cleared,
+        // a cut to the end of a grown recording came back from 削除を元に戻す
+        // at neither end, and the tail was written under it.
+        const ended = seenEnd !== undefined ? seenEnd : outlineSeen(gone);
+        if (ended !== undefined) gone.seen = ended;
         gone.walkOwed = false;
         // With the commercial answer that edit took, where the removal put
         // the one from before the visit back (`cmTaken`, see `remove`): the
@@ -891,7 +926,15 @@ if (listen) {
     // every detection are not edits, whichever window ran them.
     if (state.touched) clip.edited = true;
     clip.edit = state;
-    clip.seen = seenEnd;
+    // A report from before the window's walk has landed says no end (no
+    // walk yet): its cuts are still on the timeline the visit opened on,
+    // whose end the row already holds -- kept. Cleared, a cut to the end of
+    // a recording the window had seen longer than the list had read it
+    // (the list's read again still under way), handed back by OK before the
+    // walk, was found at neither end when that read landed, and the grown
+    // tail was written under it.
+    const ended = seenEnd !== undefined ? seenEnd : outlineSeen(clip);
+    if (ended !== undefined) clip.seen = ended;
     // The band of the older finding is in the edit now: a newer answer of
     // nothing owes the editor its taking down (see `runCm`).
     if (newer && !clip.cmPending && Array.isArray(state.cmBlocks) && state.cmBlocks.length) clip.cmNothingOwed = true;
@@ -1037,6 +1080,19 @@ if (listen) {
       }
       if (clip === editing) before = next;
       else visit.before = next;
+      // Taken whole (nothing done in there), it is the visit's timeline:
+      // its last cut already run on to the window's end (`ranTo`), which
+      // is the end it is to be judged by when put back (`seenBefore`).
+      // Left at the visit's start, a recording grown on again before the
+      // window went had that cut not reach either end, and the tail was
+      // written under it. Not by a report from before the walk (no `seen`):
+      // that state's cuts are still on the timeline the visit began on,
+      // whose end `seenBefore` holds; cleared, the cut to that end came back
+      // at neither end and the grown tail was written.
+      if (!state.touched && seenEnd !== undefined) {
+        if (clip === editing) seenBefore = seenEnd;
+        else visit.seenBefore = seenEnd;
+      }
     }
     paintRow(clip);
     // The detect buttons down the side are about the selection, which this
@@ -1060,8 +1116,10 @@ if (listen) {
 
   // A row put back as a visit found it: its edit, its commercial answer where
   // a finding had taken it, and the mark that says it has been edited.
-  const putBack = (clip, was, wasEdited, owed, plays = false) => {
+  const putBack = (clip, was, wasEdited, owed, plays = false, seen = clip.seen) => {
     clip.edit = was;
+    // And the end of the timeline that edit was made on (`seenBefore`).
+    clip.seen = seen;
     // And the playlist's cuts, owed again where they were when the visit
     // began; see `leftVisits`.
     if (plays) clip.playsOwed = true;
@@ -1093,6 +1151,7 @@ if (listen) {
     if (!clip || clip !== editing) return;
     before = clip.edit ? JSON.parse(JSON.stringify(clip.edit)) : null;
     editedBefore = clip.edited;
+    seenBefore = clip.seen;
     owedBack = null;
   });
 
@@ -1115,6 +1174,7 @@ if (listen) {
     // by キャンセル, it went into the row's edit and the project file.
     delete now.walkOwed;
     delete now.seen;
+    delete now.outlineEnd;
     const was = clip === editing ? before : visit.before;
     let next = was;
     if (!state.touched) next = now;
@@ -1129,6 +1189,13 @@ if (listen) {
     }
     if (clip === editing) before = next;
     else visit.before = next;
+    // And, taken whole, the end of the timeline it was on (see the same
+    // in `editor-state`), where the walk has given one.
+    const seenEnd = Number.isFinite(state.seen) && state.seen > 0 ? state.seen : undefined;
+    if (!state.touched && seenEnd !== undefined) {
+      if (clip === editing) seenBefore = seenEnd;
+      else visit.seenBefore = seenEnd;
+    }
   });
 
   listen("editor-cancel", (ev) => {
@@ -1145,12 +1212,12 @@ if (listen) {
     // together or taken it out since (`leftVisits` no longer holds it).
     const shown = said.shown !== undefined && said.shown !== null ? byId(said.shown) : null;
     const visit = shown && shown !== clip ? leftVisits.get(shown.id) : null;
-    if (clip) putBack(clip, before, editedBefore, owedBack);
+    if (clip) putBack(clip, before, editedBefore, owedBack, false, seenBefore);
     owedBack = null;
     // Its last cut, run on where the visit began owing that, goes with the
     // window (`editor-closed`, `cutFromBack`); the row it was on before, here.
     if (visit) {
-      putBack(shown, visit.before, visit.editedBefore, visit.owedBack, visit.playsOwed);
+      putBack(shown, visit.before, visit.editedBefore, visit.owedBack, visit.playsOwed, visit.seenBefore);
       cutFromBack(shown, visit.cutFrom);
       leftVisits.delete(shown.id);
       // As `editor-closed` does for the row the window was on: the
@@ -1261,7 +1328,7 @@ if (listen) {
     if (!editing || editing.id !== id) return;
     const visit = leftVisits.get(id);
     if (!visit) return;
-    ({ before, editedBefore, owedBack, cutFrom: cutBefore } = visit);
+    ({ before, editedBefore, seenBefore, owedBack, cutFrom: cutBefore } = visit);
     if (visit.playsOwed) editing.playsOwed = true;
   });
 
@@ -1286,7 +1353,7 @@ if (listen) {
       return;
     }
     editing = clip;
-    ({ before, editedBefore, owedBack, cutFrom: cutBefore } = visit);
+    ({ before, editedBefore, seenBefore, owedBack, cutFrom: cutBefore } = visit);
     // Owed again for as long as the window is back on it, as on the visit
     // before: leaving it for the row that failed took them as handed over,
     // and キャンセル now puts it back to what that visit found.
@@ -2375,7 +2442,10 @@ async function walkAgain(clip) {
   // old end over a row read to the new one, and the tail was written.
   const visit = clip === editing ? null : leftVisits.get(clip.id);
   const back = clip === editing ? before : visit ? visit.before : null;
-  if (back && Array.isArray(back.cuts)) lastCutOn({ edit: back, info: clip.info }, was, now);
+  // Judged by the end of the timeline it was made on, as the row is once it
+  // is put back (`seenBefore`, `putBack`).
+  const backSeen = clip === editing ? seenBefore : visit ? visit.seenBefore : undefined;
+  if (back && Array.isArray(back.cuts)) lastCutOn({ edit: back, info: clip.info }, was, now, backSeen);
   if (!lastCutOn(clip, was, now, clip.seen)) return true;
   paintRow(clip);
   paintTotals();
@@ -4448,8 +4518,9 @@ function divideRows(found) {
     });
     clips.splice(clips.indexOf(clip) + 1, 0, ...rows.slice(1));
     // With the length it had then, which 分割を元に戻す runs that edit's
-    // last cut on from (`undivide`).
-    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur });
+    // last cut on from (`undivide`), and the end of the editor's timeline
+    // that edit was made on (`seen`), which goes back with it.
+    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur, seen: clip.seen });
     parts += rows.length;
   }
   if (!made.length) return;
@@ -4509,6 +4580,13 @@ async function undivide(taken) {
   clips = clips.filter((c) => !gone.has(c));
   for (const m of taken.divided) {
     m.clip.edit = m.edit;
+    // And the end of the timeline it was made on, as キャンセル puts a
+    // visit's back (`putBack`): left at part 1's visit's -- longer, on a
+    // recording grown since -- the read of that visit landing after this
+    // took the edit's cut to the end the row had for one made inside a
+    // longer timeline (`sawMore` in `lastCutOn`), and the grown tail was
+    // written under it.
+    m.clip.seen = m.seen;
     m.clip.reencode = m.reencode;
     m.clip.posterSig = null;
     // Its last cut, where it ran to the end the row had when it was divided
@@ -4517,7 +4595,7 @@ async function undivide(taken) {
     // would have been (`lastCutOn`). Put back at the old end on a row read
     // to the new one, the grown tail was written under a cut to the end.
     if (m.clip.info && Number.isFinite(m.length)) {
-      lastCutOn(m.clip, m.length, m.clip.info.duration);
+      lastCutOn(m.clip, m.length, m.clip.info.duration, m.seen);
       // And, on a part nobody has opened (a row divided twice, put back
       // once), what it cuts away to stay a part (`partCuts`), which its
       // first visit merges a Trim line with: left at the old end, the merge
@@ -4595,10 +4673,11 @@ async function remove(doomed, { undoable = true } = {}) {
     // left that cut on the row, and 削除を元に戻す put it back on that clock.
     for (const c of doomed) {
       if (!c.walkOwed) continue;
-      const visit = c === editing ? { before, editedBefore, owedBack } : leftVisits.get(c.id);
+      const visit = c === editing ? { before, editedBefore, seenBefore, owedBack } : leftVisits.get(c.id);
       if (!visit) continue;
       c.edit = visit.before;
       c.edited = visit.editedBefore;
+      c.seen = visit.seenBefore;
       // And the commercial answer, where a finding landed on that visit
       // with nothing before it to go back to (`owedBack`), as キャンセル
       // puts it back (`putBack`): the finding went with the edit, and the

@@ -485,21 +485,11 @@ fn read_sound(
     let mut last_end = 0.0;
     let mut told = -1.0;
 
-    // One decoded frame: where its loud samples begin and end, against the
-    // stretch of quiet running when it arrived.
-    let mut heard = |frame: &ff::frame::Audio| {
-        let Some(pts) = frame.pts() else { return };
-        let t = pts as f64 * audio.time_base - src.start_time;
-        // The frame's own rate, which is the one its samples are counted
-        // at: HE-AAC declares the core's half rate in the container and
-        // decodes to the full one, and counting at the declared rate put
-        // every silence's edges twice as far into its frame as they are.
-        let rate = match frame.rate() {
-            0 => rate,
-            own => f64::from(own),
-        };
-        let dur = frame.samples() as f64 / rate;
-        match loud_bounds(frame, floor) {
+    // One decoded frame: where it starts, how long it lasts and where its
+    // loud samples begin and end, against the stretch of quiet running when
+    // it arrived.
+    let mut heard = |t: f64, rate: f64, dur: f64, bounds: Option<(usize, usize)>| {
+        match bounds {
             // The sound comes back at the first loud sample, which is
             // where a stretch of quiet ends.
             Some((first, last)) => {
@@ -529,6 +519,46 @@ fn read_sound(
             }
         }
     };
+    // **One frame stamped out of place.** A frame whose time alone was
+    // knocked ahead or back -- a bit of its PES header flipped in reception,
+    // by a tenth of a second or by hours -- with the frame after it where the
+    // sound carries on: taken at its stamp, a loud one ended the quiet
+    // stretch running when it came at that stamp, and the editor's quiet lane
+    // and the CM candidates had one silence running on for as long as the
+    // stamp was knocked ahead. Each frame is held until the next one is
+    // decoded, and goes down end to end where it is such a frame (see
+    // [`out_of_place`]). A real gap in the sound is followed by frames that
+    // carry on from the frame after it, and is left as it is.
+    // Where a frame starts, its rate, how long it lasts, and its loud
+    // samples' bounds.
+    type Heard = (f64, f64, f64, Option<(usize, usize)>);
+    let mut held: Option<Heard> = None;
+    let mut ended: Option<f64> = None;
+    let mut hand_on = |next: Option<f64>, held: Heard| {
+        let (mut t, rate, dur, bounds) = held;
+        if let Some(end) = ended.filter(|&end| out_of_place(end, t, dur, next)) {
+            t = end;
+        }
+        ended = Some(t + dur);
+        heard(t, rate, dur, bounds);
+    };
+    let mut take = |frame: &ff::frame::Audio| {
+        let Some(pts) = frame.pts() else { return };
+        let t = pts as f64 * audio.time_base - src.start_time;
+        // The frame's own rate, which is the one its samples are counted
+        // at: HE-AAC declares the core's half rate in the container and
+        // decodes to the full one, and counting at the declared rate put
+        // every silence's edges twice as far into its frame as they are.
+        let rate = match frame.rate() {
+            0 => rate,
+            own => f64::from(own),
+        };
+        let dur = frame.samples() as f64 / rate;
+        let bounds = loud_bounds(frame, floor);
+        if let Some(before) = held.replace((t, rate, dur, bounds)) {
+            hand_on(Some(t), before);
+        }
+    };
     for (stream, packet) in ictx.read_packets() {
         if stream.index() != audio.stream_index {
             marks.take(stream.index(), &packet, src);
@@ -538,7 +568,7 @@ fn read_sound(
             continue;
         }
         while decoder.receive_frame(&mut frame).is_ok() {
-            heard(&frame);
+            take(&frame);
         }
     }
     // Whatever a decoder is still holding is the end of the recording, and
@@ -549,8 +579,12 @@ fn read_sound(
     // that does; [`crate::blank`] drains its pictures the same way.
     if decoder.send_eof().is_ok() {
         while decoder.receive_frame(&mut frame).is_ok() {
-            heard(&frame);
+            take(&frame);
         }
+    }
+    // The last frame, with nothing after it to say it is out of place.
+    if let Some(last) = held.take() {
+        hand_on(None, last);
     }
     if let Some(f) = progress.as_mut() {
         f(1.0);
@@ -570,6 +604,30 @@ fn read_sound(
         marks.settle()
     };
     Ok((out, resets))
+}
+
+/// Whether a sound frame stamped `t`, `dur` long, is one stamped out of place
+/// rather than the first after a real gap: past the end of the frame before
+/// it (`ended`) by more than half itself, with the frame after it (`next`)
+/// starting before its middle -- the rule `stray_stamp` in
+/// [`crate::playback_audio`] keeps.
+///
+/// Or knocked back by more than half itself, with the frame after it carrying
+/// on from where the sound had got to. Taken at its stamp, a loud one cut the
+/// quiet stretch it fell in in two and the half after it began where the
+/// stamp put the frame, seconds early; a quiet one that opened a stretch
+/// opened it there. Two recordings joined with `cat` whose clock goes back,
+/// and a recorder's seam whose sound overlaps by a frame, have the frames
+/// after the join carrying on from the first of them -- one frame on by their
+/// own stamps -- and stand. The last frame, with none after it, is where it
+/// is stamped.
+pub(crate) fn out_of_place(ended: f64, t: f64, dur: f64, next: Option<f64>) -> bool {
+    next.is_some_and(|next| {
+        (t - ended > dur / 2.0 + 1e-3 && next < t + dur / 2.0)
+            || (ended - t > dur / 2.0 + 1e-3
+                && next > ended - dur / 2.0
+                && next - t > dur * 1.5 + 1e-3)
+    })
 }
 
 /// Rank the silences by how much they look like commercial junctions.
@@ -1183,6 +1241,31 @@ mod tests {
         let out = resets_over(&holes, &joined, 1812.0);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!((out[0].start - 600.0).abs() < 1e-9 && (out[0].end - 762.0).abs() < 1e-9, "{out:?}");
+    }
+
+    /// A sound frame whose stamp alone was knocked ahead or back goes down
+    /// end to end; the first frame after a real gap, and after a clock that
+    /// really goes back, stays where it is stamped.
+    #[test]
+    fn a_sound_frame_stamped_ahead_alone_is_put_back() {
+        let f = 1024.0 / 48000.0;
+        // A bit of the stamp flipped, 23.3 s or 0.364 s ahead, the frame
+        // after it where the sound carries on.
+        assert!(out_of_place(10.0, 10.0 + 23.3, f, Some(10.0 + f)));
+        assert!(out_of_place(10.0, 10.0 + 0.364, f, Some(10.0 + f)));
+        // A real gap: the frames after it carry on from it.
+        assert!(!out_of_place(10.0, 10.5, f, Some(10.5 + f)));
+        // Where it belongs, and the last frame of the recording.
+        assert!(!out_of_place(10.0, 10.0, f, Some(10.0 + f)));
+        assert!(!out_of_place(10.0, 33.3, f, None));
+        // Knocked back, the frame after it carrying on from 10 s...
+        assert!(out_of_place(10.0, 10.0 - 23.3, f, Some(10.0 + f)));
+        // ...and a clock that really goes back, at a `cat` join.
+        assert!(!out_of_place(10.0, 4.0, f, Some(4.0 + f)));
+        // ...or by a frame, at a recorder's seam: every frame after it is
+        // where it is stamped, not each moved on by the one before.
+        assert!(!out_of_place(10.0, 10.0 - f, f, Some(10.0)));
+        assert!(!out_of_place(10.0, 10.0 - 1.2 * f, f, Some(10.0 - 0.2 * f)));
     }
 
     /// The quiet lane leaves out what the earlier copy of an overlap holds,
