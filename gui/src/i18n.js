@@ -1516,6 +1516,11 @@ const CATALOG = {
     "engine.coverOnly":
       "{path} には、カットの対象になる映像がありません。映像はカバー画像 1 枚だけです（オーディオブックや音楽ファイル）。" +
       "SmartCut は映像をもとにカットするので、音声は音声ファイル用のツールでカットしてください",
+    "engine.picturesSpan":
+      "注意: カットに使う映像（{size}、この録画の映像のうち大きいほう）は {first} から {last} までしかないので、" +
+      "範囲 {from}〜{to} は{kept}",
+    "engine.picturesSpanKept": " {a}〜{b} だけを書き出します",
+    "engine.picturesSpanNone": "何も書き出しません",
     "engine.restampLeft":
       "注意: {path} の到着時刻（.m2ts の各パケットの時刻）は書き直せなかったので、書き出したときのままです（{why}）",
     "engine.vc1Matroska":
@@ -2973,6 +2978,11 @@ const CATALOG = {
     "engine.coverOnly":
       "{path} carries no pictures to cut: its only picture is an attached cover (an audiobook or a music " +
       "file), and this program cuts recordings by their pictures. Cut its sound with a tool for sound files",
+    "engine.picturesSpan":
+      "note: the pictures cut ({size}, the larger of the recording's video tracks) run only from {first} to {last}, " +
+      "so range {from}-{to} {kept}",
+    "engine.picturesSpanKept": "keeps {a}-{b}",
+    "engine.picturesSpanNone": "keeps nothing",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
@@ -3167,6 +3177,18 @@ const ENGINE = [
     /^([\s\S]*): this AVI stores its MPEG-4 B pictures packed [\s\S]*mpeg4_unpack_bframes out\.avi$/,
     "engine.aviPacked",
     (m) => ({ path: m[1] }),
+  ],
+  [
+    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing)$/,
+    "engine.picturesSpan",
+    (m) => ({
+      size: m[1],
+      first: m[2],
+      last: m[3],
+      from: m[4],
+      to: m[5],
+      kept: m[6] ? t("engine.picturesSpanKept", { a: m[6], b: m[7] }) : t("engine.picturesSpanNone"),
+    }),
   ],
   [
     /^note: the arrival times in ([\s\S]*) were left as written: ([\s\S]*)$/,

@@ -2979,6 +2979,14 @@ fn run() -> Result<()> {
             }
         }
     }
+    // Where the pictures cut are the larger of two video tracks, they need
+    // not run as long as the file: a range outside them is written only where
+    // they are, sound and all (the maintainer's rule for which track is cut,
+    // 0.9.10 on). Said, rather than left to be found in the output. Not of
+    // the sound alone, which runs as asked.
+    for line in if sound_only { Vec::new() } else { smartcut_core::ranges_past_the_pictures(&src, &ranges) } {
+        smartcut_core::say!("{line}");
+    }
     // Planned as asked on its own, a range past the end is only a copy that
     // stops where the packets do. Followed by another recording it is more:
     // a crossing and the sound's fade are laid over the range's last

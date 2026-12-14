@@ -3359,6 +3359,109 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
     ((end - stated).abs() < start / 2.0).then_some(stated - start)
 }
 
+/// Where the pictures that are cut run, from the first to the end of the
+/// last, in seconds rebased like [`AccessPoint::time`]: only where they are
+/// the larger of a recording's video tracks ([`input::main_pictures`]'s
+/// choice by size), which need not run as long as the file. A screen share
+/// that joins a webcam's recording at 8 seconds, or stops at 12 of 20: a
+/// range asked for outside it is written only where it has pictures, the
+/// sound with it, and nothing said so. `None` for every other recording, and
+/// where the end cannot be read.
+///
+/// The end is read: from the last entry point to the end of the file,
+/// packets of that track only, which on a track that runs to the end is the
+/// last GOP.
+pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
+    let key = src.points.first()?.time;
+    let last = src.points.last()?.time;
+    let mut ictx = input::demux(&src.input.url).ok()?;
+    if !input::pictures_chosen_by_size(&ictx) {
+        return None;
+    }
+    let index = src.video.stream_index;
+    let tb = f64::from(ictx.stream(index)?.time_base());
+    if !tb.is_finite() || tb <= 0.0 {
+        return None;
+    }
+    // The first picture of the track, not its first entry point: every
+    // broadcast opens on the tail of a GOP whose key went out before the
+    // recording began, and that is no track starting late. Read from the
+    // head up to the first entry point.
+    let mut first = key;
+    {
+        let mut reading = ictx.read_packets();
+        for (s, p) in reading.by_ref() {
+            if s.index() != index {
+                continue;
+            }
+            let Some(at) = p.pts().or(p.dts()) else { continue };
+            let t = at as f64 * tb - src.start_time;
+            first = first.min(t);
+            if t >= key {
+                break;
+            }
+        }
+    }
+    let from = ((last + src.start_time) / tb).floor() as i64;
+    // SAFETY: the context is open and owned here; a sought read of it.
+    unsafe {
+        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index as i32, from, ff::ffi::AVSEEK_FLAG_BACKWARD) < 0 {
+            return None;
+        }
+    }
+    let mut end = f64::NEG_INFINITY;
+    let mut reading = ictx.read_packets();
+    for (s, p) in reading.by_ref() {
+        if s.index() != index {
+            continue;
+        }
+        let Some(at) = p.pts().or(p.dts()) else { continue };
+        end = end.max((at + p.duration().max(0)) as f64 * tb - src.start_time);
+    }
+    if reading.finished().is_err() || !end.is_finite() || end <= first {
+        return None;
+    }
+    Some((first, end))
+}
+
+/// What to say of `ranges` that reach outside [`chosen_pictures_span`]: one
+/// line for each, naming what it keeps. Empty where the pictures cut run
+/// the whole file, or are not chosen by size. Said by the CLI and handed to
+/// the window with the run's other notes (`gui/src/i18n.js` reads it back).
+pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<String> {
+    let Some((first, last)) = chosen_pictures_span(src) else {
+        return Vec::new();
+    };
+    // A GOP's worth of slack is too much (a range asked for to the end of a
+    // file with seconds of sound after the pictures is an ordinary one); a
+    // frame's too little for a clock a container rounds to the millisecond.
+    const SLACK: f64 = 0.5;
+    let hms = |t: f64| {
+        let ms = (t.max(0.0) * 1000.0).round() as i64;
+        format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
+    };
+    ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            let end = if src.duration > 0.0 { end.min(src.duration) } else { end };
+            if !(start < first - SLACK || end > last + SLACK) {
+                return None;
+            }
+            let (from, to) = (start.max(first), end.min(last));
+            let kept = if to > from { format!("keeps {}-{}", hms(from), hms(to)) } else { "keeps nothing".to_string() };
+            Some(format!(
+                "note: the pictures cut ({}x{}, the larger of the recording's video tracks) run only from {} to {}, so range {}-{} {kept}",
+                src.video.width,
+                src.video.height,
+                hms(first),
+                hms(last),
+                hms(start),
+                hms(end)
+            ))
+        })
+        .collect()
+}
+
 /// Where the container's clock starts, in seconds: what every time in the
 /// program is rebased by.
 ///

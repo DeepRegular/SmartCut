@@ -7022,7 +7022,14 @@ async fn export(
         // Whether the cut is written by the plans above. See [`REPLANNED`].
         let replanned = std::sync::Arc::new(std::sync::OnceLock::new());
         // What the run can only say once the file is written. See [`Exported`].
-        let notes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        // And what it can say now: ranges reaching past the pictures that
+        // are cut, which the sound alone is not held to. See
+        // [`smartcut_core::ranges_past_the_pictures`].
+        let notes = std::sync::Arc::new(Mutex::new(if sound_only {
+            Vec::new()
+        } else {
+            smartcut_core::ranges_past_the_pictures(&src, &ranges)
+        }));
         locked(&REPLANNED).remove(&output);
         let opts = smartcut_core::CutOptions {
             audio_mode: if audio_reencode.unwrap_or(false) {
