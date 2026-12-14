@@ -1525,10 +1525,17 @@ fn hand_on(
     cap: usize,
     stop: &impl Fn() -> bool,
 ) -> bool {
+    // Where a frame stamped out of place belongs, where it is put there.
+    let mut placed = None;
     match *heard_to {
         Some(end) if stray_stamp(*heard_to, held.at, held.lasts, next) => {
-            held.bite.due = here + (end - start);
-            *heard_to = Some(end + held.lasts);
+            // A whole frame before the frame after it, as the cut and
+            // `take_range` lay it: end to end, unless the sound had a real
+            // gap before that (the first frame after a dropout, its stamp
+            // knocked ahead), which is still waited out.
+            let at = if next - held.lasts - end > held.lasts / 2.0 + 1e-3 { next - held.lasts } else { end };
+            *heard_to = Some(at + held.lasts);
+            placed = Some(at);
         }
         // Where nothing of the track came before it (a range from the head
         // of the file), the frame after it says where it belongs: a whole
@@ -1544,9 +1551,30 @@ fn hand_on(
             if at + held.lasts / 2.0 <= start {
                 return true;
             }
-            held.bite.due = here + (at - start).max(0.0);
+            placed = Some(at);
         }
         _ => *heard_to = Some(heard_to.map_or(held.at + held.lasts, |end| end.max(held.at + held.lasts))),
+    }
+    // Put where it belongs, and only from the range's start: its samples
+    // were cut to the range by its stamp, and a frame that belongs across
+    // the start played its part before it, the rest of the range that much
+    // late.
+    if let Some(at) = placed {
+        let frames = held.bite.frames;
+        let skip = if at < start && held.lasts > 0.0 {
+            (((start - at) / held.lasts * frames as f64).round() as usize).min(frames)
+        } else {
+            0
+        };
+        if skip > 0 {
+            let per = held.samples.len() / frames.max(1);
+            held.samples.drain(..skip * per);
+            held.bite.frames -= skip;
+        }
+        held.bite.due = here + (at - start).max(0.0);
+        if held.bite.frames == 0 {
+            return true;
+        }
     }
     push(ring, cap, stop, held.samples, held.bite)
 }
@@ -1676,6 +1704,10 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
         let mut met = false;
 
         let mut ends = crate::sound::TrackStop::default();
+        // Where the last frame read ended, and a frame stamped past the
+        // window waiting on the one after it. See `past` in `feed_from`.
+        let mut ended: Option<f64> = None;
+        let mut past: Option<(Option<f64>, f64, f64)> = None;
         'packets: for (stream, packet) in ictx.read_packets() {
             if stream.index() != idx {
                 // See [`crate::sound::TrackStop`].
@@ -1722,9 +1754,25 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
                 }
                 let t = pts as f64 * audio.time_base - src.start_time;
                 let dur = frame.samples() as f64 / audio.sample_rate.max(1) as f64;
+                // **Not ended by one frame whose stamp alone is past the
+                // window** (see [`stray_stamp`]): the frame after it, back
+                // inside, says the sound goes on, as `feed_from` asks it at a
+                // range's end. Ended there, a broadcast frame knocked ahead by
+                // a damaged header left the meter at nothing for the moment.
+                if let Some((heard, ahead, lasts)) = past.take() {
+                    if !(t < end && stray_stamp(heard, ahead, lasts, t)) {
+                        break 'packets;
+                    }
+                }
                 if t >= end {
+                    let heard = ended.or(Some(time));
+                    if heard.is_some_and(|e| t - e > dur / 2.0 + 1e-3) {
+                        past = Some((heard, t, dur));
+                        continue;
+                    }
                     break 'packets;
                 }
+                ended = Some(t + dur);
                 // Wholly before the window: seeking lands early on purpose.
                 if t + dur <= time {
                     continue;
@@ -1902,6 +1950,31 @@ mod tests {
         assert!(!stray_stamp(Some(10.0), 10.001, f, 10.001 + f));
         assert!(!stray_stamp(None, 10.364, f, 10.0 + f));
         assert!(!stray_stamp(Some(10.0), 10.364, f, f64::INFINITY));
+    }
+
+    #[test]
+    fn a_frame_stamped_ahead_goes_where_the_next_says() {
+        let f = 1024.0 / 48e3;
+        let held = |at: f64| Held {
+            samples: vec![0.0; 1024 * 2],
+            bite: Bite { frames: 1024, channels: 2, peaks: [0.0; METERED], due: at - 9.0 },
+            at,
+            lasts: f,
+        };
+        let due = |heard: f64, at: f64, next: f64| {
+            let ring = Mutex::new(Feed::default());
+            let mut heard_to = Some(heard);
+            assert!(hand_on(held(at), next, &mut heard_to, 0.0, 9.0, &ring, 1 << 20, &|| false));
+            let due = ring.lock().unwrap().due().unwrap();
+            (due, heard_to.unwrap())
+        };
+        // End to end, where the sound carries on.
+        let (d, h) = due(10.0, 10.364, 10.0 + f);
+        assert!((d - 1.0).abs() < 1e-9 && (h - (10.0 + f)).abs() < 1e-9);
+        // After a real gap of half a second (the first frame after a
+        // dropout, its stamp knocked ahead): after the gap, not before it.
+        let (d, h) = due(10.0, 10.864, 10.5 + f);
+        assert!((d - 1.5).abs() < 1e-9 && (h - (10.5 + f)).abs() < 1e-9);
     }
 
     #[test]

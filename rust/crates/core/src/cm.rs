@@ -537,7 +537,7 @@ fn read_sound(
     let mut hand_on = |next: Option<f64>, held: Heard| {
         let (mut t, rate, dur, bounds) = held;
         if let Some(end) = ended.filter(|&end| out_of_place(end, t, dur, next)) {
-            t = end;
+            t = laid_at(end, dur, next);
         }
         ended = Some(t + dur);
         heard(t, rate, dur, bounds);
@@ -628,6 +628,20 @@ pub(crate) fn out_of_place(ended: f64, t: f64, dur: f64, next: Option<f64>) -> b
                 && next > ended - dur / 2.0
                 && next - t > dur * 1.5 + 1e-3)
     })
+}
+
+/// Where a frame [`out_of_place`] goes down: end to end after the frame
+/// before it (`ended`) -- unless the frame after it (`next`) says a real gap
+/// comes first (the first frame after a dropout, or after a recording's
+/// forward leap, its stamp knocked ahead): then a whole frame before that
+/// one, after the gap, as the cut, sound-only and the preview lay it. End to
+/// end there, the frame went down before the gap, its level drawn seconds
+/// early and a notch of silence left where it belongs.
+pub(crate) fn laid_at(ended: f64, dur: f64, next: Option<f64>) -> f64 {
+    match next {
+        Some(next) if next - dur - ended > dur / 2.0 + 1e-3 => next - dur,
+        _ => ended,
+    }
 }
 
 /// Rank the silences by how much they look like commercial junctions.
@@ -1266,6 +1280,14 @@ mod tests {
         // where it is stamped, not each moved on by the one before.
         assert!(!out_of_place(10.0, 10.0 - f, f, Some(10.0)));
         assert!(!out_of_place(10.0, 10.0 - 1.2 * f, f, Some(10.0 - 0.2 * f)));
+        // Where it goes: end to end where the sound carries on...
+        assert_eq!(laid_at(10.0, f, Some(10.0 + f)), 10.0);
+        // ...and, the first frame after a real gap of half a second (its
+        // stamp knocked ahead), a whole frame before the frame after it.
+        assert!(out_of_place(10.0, 10.0 + 23.3, f, Some(10.5 + f)));
+        assert_eq!(laid_at(10.0, f, Some(10.5 + f)), 10.5 + f - f);
+        // Under half a frame of gap is jitter: end to end.
+        assert_eq!(laid_at(10.0, f, Some(10.0 + 1.4 * f)), 10.0);
     }
 
     /// The quiet lane leaves out what the earlier copy of an overlap holds,

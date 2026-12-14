@@ -124,6 +124,13 @@ const DAMAGED_AGREE: i64 = 18_000;
 /// reference is taken again, rather than dealt in at a clock that stood still.
 const DAMAGED_LOST: u32 = 2 * DAMAGED_RUN;
 
+/// How far the clock went on from reading `was` to reading `ticks`, across a
+/// wrap as well: a step back reads as most of a day on, which no damaged
+/// reading is allowed to be.
+fn on_from(was: i64, ticks: i64) -> i64 {
+    (ticks - was).rem_euclid(PCR_WRAP)
+}
+
 /// The recording's data-broadcast packets, in the order they were sent, each
 /// with the moment in the finished file it belongs at.
 ///
@@ -299,9 +306,12 @@ impl Reader {
                     // What is read meanwhile is passed over instead; see
                     // [`DAMAGED_LOST`].
                     self.unclocked = 0;
+                    // On from, across a wrap of the clock too: a spell of
+                    // rain the clock wraps in is read on, as sound readings
+                    // are, rather than passed over from the wrap to its end.
                     let agrees = self
                         .doubted
-                        .is_some_and(|was| (1..=DAMAGED_AGREE).contains(&(ticks - was)));
+                        .is_some_and(|was| (1..=DAMAGED_AGREE).contains(&on_from(was, ticks)));
                     self.doubted = Some(ticks);
                     // Nor further on from the last reading taken than the
                     // references gone by since could have carried the clock:
@@ -312,7 +322,7 @@ impl Reader {
                         && self.damaged_run > DAMAGED_RUN
                         && self
                             .last
-                            .is_none_or(|was| (0..=since * DAMAGED_AGREE).contains(&(ticks - was))))
+                            .is_none_or(|was| (0..=since * DAMAGED_AGREE).contains(&on_from(was, ticks))))
                     .then_some(ticks)
                 }
                 sound => {
@@ -440,7 +450,7 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
                     first.get_or_insert(ticks);
                     last = Some(ticks);
                 } else {
-                    if doubted.is_some_and(|was| (1..=DAMAGED_AGREE).contains(&(ticks - was))) {
+                    if doubted.is_some_and(|was| (1..=DAMAGED_AGREE).contains(&on_from(was, ticks))) {
                         first_doubted.get_or_insert(ticks);
                         last_doubted = Some(ticks);
                     }
@@ -748,6 +758,43 @@ mod tests {
             179,
             "carried to the end of the range"
         );
+    }
+
+    /// A spell of rain the clock wraps in, its readings intact: read on
+    /// through the wrap as sound readings are, where the readings after it
+    /// stood behind the last one taken and the rest of the spell was passed
+    /// over.
+    #[test]
+    fn a_spell_the_clock_wraps_in_keeps_the_clock() {
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        // Five seconds short of the wrap where the recording begins.
+        let from = PCR_WRAP - 5 * 90_000;
+        for tick in 0..12 * PER_SECOND {
+            let ticks = (from + tick as i64 * 90_000 / PER_SECOND as i64).rem_euclid(PCR_WRAP);
+            let mut clock = clock_packet(ticks);
+            if (2 * PER_SECOND..10 * PER_SECOND).contains(&tick) {
+                clock[1] |= 0x80;
+            }
+            out.extend_from_slice(&clock);
+            for _ in 0..BETWEEN {
+                out.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-rain-wrap.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 0.0,
+            length: 11.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 13.0);
+        let _ = std::fs::remove_file(&at);
+        let per_second = PER_SECOND * BETWEEN;
+        assert_eq!(got.len(), 11 * per_second, "the whole range, wrap and rain");
     }
 
     /// Nothing comes out before it was sent. The packets are dealt into the

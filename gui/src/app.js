@@ -933,8 +933,23 @@ if (listen) {
     // (the list's read again still under way), handed back by OK before the
     // walk, was found at neither end when that read landed, and the grown
     // tail was written under it.
+    //
+    // Kept as the visit began, that is (`seenBefore`), and not as the last
+    // report left it: an earlier report of the same visit whose last cut
+    // ended at the outline's end set it to that end (`outlineSeen`), and one
+    // after it with that cut undone -- or undone and an interior cut made --
+    // kept it. Handed over before the walk (このまま渡す, a walk that failed),
+    // the row's cut to the list's old end then met a `seen` past it
+    // (`sawMore` in `lastCutOn`) and was not run on: the grown tail was
+    // written. A report sent for the row on screen while the next row's open
+    // hangs (`shown`) has its visit in `leftVisits` too.
     const ended = seenEnd !== undefined ? seenEnd : outlineSeen(clip);
     if (ended !== undefined) clip.seen = ended;
+    else if (clip === editing) clip.seen = seenBefore;
+    else {
+      const began = visit || leftVisits.get(clip.id);
+      if (began) clip.seen = began.seenBefore;
+    }
     // The band of the older finding is in the edit now: a newer answer of
     // nothing owes the editor its taking down (see `runCm`).
     if (newer && !clip.cmPending && Array.isArray(state.cmBlocks) && state.cmBlocks.length) clip.cmNothingOwed = true;
@@ -2351,7 +2366,30 @@ function recheckLength(clip) {
       clip.outline = now;
       return;
     }
-    if (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames) return;
+    if (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames) {
+      // The same look over a file weighed otherwise now (`info.stamp`): a
+      // recording replaced in place by another of the same length. Not read
+      // again here -- the run reads every row whose weight moved
+      // (`restamp`) -- but what was detected on the other recording is no
+      // longer taken as answered (`staleAnswers`, as that read does): kept
+      // so, the passes stayed greyed until the run over answers that were
+      // not of this recording. One stat, not a read.
+      const stamp = stampOf(clip);
+      if (!stamp) return;
+      let stamps = null;
+      try {
+        stamps = await invoke("clip_stamps", { paths: [clip.path] });
+      } catch {
+        return;
+      }
+      if (!Array.isArray(stamps) || typeof stamps[0] !== "string" || stamps[0] === stamp) return;
+      if (!clips.includes(clip) || clip.state !== "ready" || clip === editing || stampOf(clip) !== stamp) return;
+      staleAnswers(clip);
+      paintRow(clip);
+      paintButtons();
+      if (clip.selected) paintProps();
+      return;
+    }
     clip.outline = now;
     if (!clips.includes(clip) || clip.state !== "ready" || clip === editing) return;
     // And the file weighed, where the walk kept its stamp: a look that
@@ -4483,10 +4521,17 @@ function divideRows(found) {
     for (let k = 1; k <= d.at.length; k++) rows.push(copyRow(clip));
     // Not a row the editor can go back to any more; see `editor-back`.
     leftVisits.delete(clip.id);
+    // Everything after a part is cut away to the end: the list's, or the
+    // editor's where a visit saw the recording longer than the list has read
+    // it yet (`seen`, which every part carries). Cut to the list's alone,
+    // that cut ended inside the timeline `seen` says the row was cut on, and
+    // the run's read of the grown file did not run it on (`sawMore` in
+    // `lastCutOn`): every part but the last was written with the grown tail.
+    const seenMore = Number.isFinite(clip.seen) && clip.seen > dur + halfPictureOf(clip) ? clip.seen : -Infinity;
     rows.forEach((row, k) => {
       const away = [];
       if (k > 0) away.push({ a: 0, b: d.at[k - 1] });
-      if (k < d.at.length) away.push({ a: d.at[k], b: Math.max(dur, d.at[k]) });
+      if (k < d.at.length) away.push({ a: d.at[k], b: Math.max(dur, d.at[k], seenMore) });
       const cuts = normalise(had.concat(away));
       if (fresh) {
         row.edit = {

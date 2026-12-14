@@ -1010,8 +1010,20 @@ impl<'s> Reader<'s> {
 
 /// A timestamp seek to `landing`, or to the very start where nothing before
 /// the first entry point could be decoded anyway.
+///
+/// **The very start is read from the open where the pictures are not the
+/// stream libavformat seeks by**, as [`crate::preview`]'s `place` reads it
+/// ([`crate::preview::read_from_the_open`]); every caller hands over a demuxer
+/// just opened. Sought to the head, a `.mkv` of a small H.264 track first and
+/// a larger MPEG-2 track cut from landed on the H.264's first cue, past the
+/// MPEG-2's first key picture: a reel shown from its head opened on the
+/// picture at 0.5 s, in the window's still and its playback alike.
 fn seek_near(ictx: &mut crate::input::Demux, src: &Source, landing: f64) {
-    let target = if src.points.first().is_none_or(|p| landing <= p.time) {
+    let head = src.points.first().is_none_or(|p| landing <= p.time);
+    if head && crate::preview::read_from_the_open(ictx, src) {
+        return;
+    }
+    let target = if head {
         crate::input::head_seek(ictx)
     } else {
         ((landing + src.start_time) * f64::from(ff::ffi::AV_TIME_BASE)) as i64

@@ -1958,12 +1958,8 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
 fn lasts(ictx: &ff::format::context::Input, s: &ff::format::stream::Stream) -> Option<f64> {
     let matroska = ictx.format().name().split(',').any(|n| n.trim() == "matroska");
     if matroska {
-        return s.metadata().iter().find_map(|(k, v)| {
-            let k = k.to_ascii_uppercase();
-            if k != "DURATION" && !k.starts_with("DURATION-") {
-                return None;
-            }
-            // HH:MM:SS.fraction
+        // HH:MM:SS.fraction
+        let time = |v: &str| {
             let mut parts = v.trim().split(':');
             let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
             if parts.next().is_some() {
@@ -1971,7 +1967,21 @@ fn lasts(ictx: &ff::format::context::Input, s: &ff::format::stream::Stream) -> O
             }
             let t = h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?;
             (t.is_finite() && t > 0.0).then_some(t)
-        });
+        };
+        // **The muxer's own first.** A track copied out of a MakeMKV file
+        // keeps that file's `DURATION-eng` -- the whole film's length --
+        // and ffmpeg, which does not write over a tag in another language,
+        // puts its own `DURATION` after it: read first, the stale one made
+        // a one-picture cover cut that way last as long as the film. One in
+        // a language only where there is no other (MakeMKV's own files).
+        let tagged = |own: bool| {
+            s.metadata().iter().find_map(|(k, v)| {
+                let k = k.to_ascii_uppercase();
+                let named = if own { k == "DURATION" } else { k.starts_with("DURATION-") };
+                named.then(|| time(v)).flatten()
+            })
+        };
+        return tagged(true).or_else(|| tagged(false));
     }
     // SAFETY: the stream belongs to the open context and is only read.
     let d = unsafe { (*s.as_ptr()).duration };

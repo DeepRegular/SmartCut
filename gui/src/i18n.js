@@ -544,6 +544,9 @@ const CATALOG = {
     "mi.flag.visual": "視覚障害者向け",
     "mi.flag.comment": "解説",
     "mi.flag.cover": "カバー画像",
+    // The video stream the cut reads, where the file has more than one
+    // (`mediainfo.rs`, the flag word "cut").
+    "mi.flag.cut": "カットに使う映像",
     "props.none": "クリップが選択されていません",
     "props.many": "クリップ {n} 本を選択中",
     "props.queued": "{name}\n解析待ちです",
@@ -2034,6 +2037,7 @@ const CATALOG = {
     "mi.flag.visual": "visually impaired",
     "mi.flag.comment": "commentary",
     "mi.flag.cover": "cover art",
+    "mi.flag.cut": "the pictures that are cut",
     "props.none": "No clip selected",
     "props.many": "{n} clip{n?s} selected",
     "props.queued": "{name}\nWaiting to be read",

@@ -390,7 +390,8 @@ impl std::fmt::Display for Unfit {
             Unfit::Pictures => write!(
                 f,
                 "the seek index was made from another of the recording's video streams than the \
-                 one read now (SmartCut 0.9.9 and earlier read the smaller of two)"
+                 one read now (versions before this one chose between two video streams \
+                 another way)"
             ),
             Unfit::Older => write!(
                 f,

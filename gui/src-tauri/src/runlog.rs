@@ -66,11 +66,19 @@ pub fn run_log_open(app: tauri::AppHandle, stamp: String, head: Vec<String>) -> 
     // list window and the batch tool) starting a run in the same second were
     // both given the one name, and their lines went into one file between
     // each other's.
+    // Every name tried, the last one too: the loop used to end on the name it
+    // had just made without trying it, and a thousandth run in one second
+    // wrote on into the 999th's file.
     let mut at = dir.join(format!("{stem}.log"));
-    for n in 2..1000 {
+    let mut n = 1;
+    loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&at) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 999 => {
+                n += 1;
                 at = dir.join(format!("{stem}-{n}.log"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{}: {e}", at.display()));
             }
             _ => break,
         }

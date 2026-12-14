@@ -71,6 +71,17 @@ pub fn media_info(path: &str) -> Result<MediaInfo> {
     if size > 0 {
         push(&mut general, "size", bytes(size as u64));
     }
+    // As long as the list says, where a Matroska states where it ends
+    // rather than how long it lasts: see [`crate::container_length`].
+    let stated = duration;
+    let duration = if duration != ff::ffi::AV_NOPTS_VALUE && duration > 0 {
+        (crate::container_length(&ictx, &input.url) * ff::ffi::AV_TIME_BASE as f64).round() as i64
+    } else {
+        duration
+    };
+    // libavformat works its own figure out from the size and the length it
+    // was told, so that one goes with the length too.
+    let bit_rate = if duration != stated && size > 0 { 0 } else { bit_rate };
     if duration != ff::ffi::AV_NOPTS_VALUE && duration > 0 {
         push(&mut general, "duration", clock(duration as f64 / ff::ffi::AV_TIME_BASE as f64));
     }
@@ -116,6 +127,13 @@ pub fn media_info(path: &str) -> Result<MediaInfo> {
             push(&mut general, "service", one_line(&v));
         }
     }
+
+    // Which pictures a cut is made of, where there is more than one video
+    // stream to choose from: by [`input::main_pictures`], the choice every
+    // writer makes -- which is not always libav's, nor the one with the
+    // default flag (a broadcast's two layers, a re-encoded cover track).
+    let videos = ictx.streams().filter(|s| s.parameters().medium() == ff::media::Type::Video).count();
+    let cut = if videos > 1 { input::main_pictures(&ictx).map(|s| s.index()) } else { None };
 
     let mut streams = Vec::new();
     for s in ictx.streams() {
@@ -314,7 +332,13 @@ pub fn media_info(path: &str) -> Result<MediaInfo> {
         if s.id() != 0 {
             push(&mut facts, "id", format!("{0} (0x{0:X})", s.id()));
         }
-        let flags = disposition(s.disposition());
+        let mut flags = disposition(s.disposition());
+        if cut == Some(s.index()) {
+            if !flags.is_empty() {
+                flags.push(',');
+            }
+            flags.push_str("cut");
+        }
         push(&mut facts, "flags", flags);
         streams.push(StreamFacts { kind, index: s.index(), facts });
     }

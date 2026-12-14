@@ -4285,9 +4285,11 @@ fn take_audio(
     // whose frame at 22.0 s is stamped 45.3 s kept 338 of its 1430 sound
     // frames, a stamp 91 ms ahead at a range's head lost four frames. So a
     // frame more than half itself past where the sound reaches, whose next
-    // frame is stamped at least half a frame BEFORE it -- the clock going
-    // back from this frame alone -- goes down where that next frame says it
-    // belongs (end to end where the range has written sound, never over it),
+    // frame is stamped BEFORE it -- the clock going back from this frame
+    // alone; by a hair over a frame too, a stamp 22.8 ms ahead of a 21.3 ms
+    // AAC frame, whose next frame clashed with it and was left out -- goes
+    // down where that next frame says it belongs (end to end where the
+    // range has written sound, never over it),
     // as `sound::take_range` lays it; where that is before the range opens,
     // it is passed over as the frame there would be. A real gap is followed
     // by frames that carry on from the frame after it, and every frame of
@@ -4297,7 +4299,7 @@ fn take_audio(
     if let Some(next) = next {
         let written = writer.audio[audio.track].end.map(|end| end - audio.offset);
         let reach = written.unwrap_or(audio.range_in);
-        if dur > 0.0 && t - reach > dur / 2.0 + 1e-3 && next <= t - dur / 2.0 {
+        if dur > 0.0 && t - reach > dur / 2.0 + 1e-3 && (next <= t - dur / 2.0 || next < t - 1e-3) {
             let at = match written {
                 Some(reach) => (next - dur).max(reach),
                 None => next - dur,

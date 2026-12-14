@@ -215,8 +215,9 @@ impl WaveBuilder {
 
     /// **One frame stamped out of place** -- its time alone knocked ahead or
     /// back by a damaged header, the frame after it where the sound carries
-    /// on -- is drawn end to end, where the quiet detection puts it
-    /// ([`crate::cm::out_of_place`]): drawn at its stamp, it left a notch of
+    /// on -- is drawn end to end (after a real gap, just before the frame
+    /// after it), where the quiet detection puts it
+    /// ([`crate::cm::out_of_place`], [`crate::cm::laid_at`]): drawn at its stamp, it left a notch of
     /// silence a bucket wide where it belongs and its level seconds away.
     /// Each frame is held until the next is decoded for that; a real gap is
     /// followed by frames that carry on from the frame after it, and every
@@ -225,10 +226,11 @@ impl WaveBuilder {
         let (mut t, rate, levels) = frame;
         let dur = levels.len() as f64 / rate;
         if let Some(end) = self.ended.filter(|&end| crate::cm::out_of_place(end, t, dur, next)) {
+            let at = crate::cm::laid_at(end, dur, next);
             if std::env::var("SMARTCUT_DEBUG").is_ok() {
-                crate::say!("  outline: sound stamp {t:.4} out of place, drawn at {end:.4}");
+                crate::say!("  outline: sound stamp {t:.4} out of place, drawn at {at:.4}");
             }
-            t = end;
+            t = at;
         }
         self.ended = Some(t + dur);
         for (n, &v) in levels.iter().enumerate() {

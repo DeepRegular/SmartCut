@@ -1037,7 +1037,15 @@ struct Glancer {
     /// against: where the recording says it begins, and how long it says it
     /// runs.
     start: f64,
+    /// How long the container says it runs, and the recording's own name to
+    /// put that right by ([`crate::stated_end_length`]): worked out only for
+    /// a landing at a fraction of it, the one that needs it -- that takes a
+    /// second open and a read of the file's tail on a Matroska that starts
+    /// late, which every other glance (the strip's cards, the stage's
+    /// picture) is spared.
     duration: f64,
+    url: String,
+    length: Option<f64>,
     /// Whether a glance has been taken out of this one already, which is what
     /// says the file has to be wound back before one is taken from the front.
     used: bool,
@@ -1101,6 +1109,9 @@ impl Glancer {
         // Read before `keep_only` switches the other streams off, as the
         // walk's own are: the start is the earliest stream's. See
         // [`crate::container_start`].
+        // The length as the outline has it is worked out from these where a
+        // glimpse at a fraction of it asks (see `length`), so that it lands
+        // where the list's does: see [`crate::container_length`].
         let (duration, start) = (crate::container_duration(&ictx), crate::container_start(&ictx));
         // One core, because this runs beside the passes that want the rest of
         // them, and because frame threading holds the first pictures back
@@ -1154,6 +1165,8 @@ impl Glancer {
             sar,
             start,
             duration,
+            url: input.url.clone(),
+            length: None,
             used: false,
             in_force,
             lent: None,
@@ -1194,6 +1207,8 @@ impl Glancer {
             sar,
             start,
             duration,
+            url,
+            length,
             used,
             in_force,
             lent,
@@ -1208,7 +1223,11 @@ impl Glancer {
         // A recording whose length the container will not say is read from the
         // beginning: there is no fraction to take of nothing.
         let want = match landing {
-            Landing::Fraction(into) => start + duration.max(0.0) * into.clamp(0.0, 1.0),
+            Landing::Fraction(into) => {
+                let length =
+                    *length.get_or_insert_with(|| crate::stated_end_length(ictx, url, *duration, start).unwrap_or(*duration));
+                start + length.max(0.0) * into.clamp(0.0, 1.0)
+            }
             // Rebased seconds in, container time out, as everywhere else.
             Landing::At(at) => start + at.max(0.0),
         };

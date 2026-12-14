@@ -1717,6 +1717,7 @@ fn assemble(
         subpictures,
         dropped,
         duration,
+        stated_end,
         start_time,
         chapters,
         byte_seekable,
@@ -2028,6 +2029,11 @@ fn assemble(
         }
         (end, _) => end,
     };
+    // **Not the stated end of a Matroska read as one** ([`stated_end_length`]):
+    // a seek index written before keeps the length that was read off it then,
+    // that figure to the bit, and taken as the walk's end it put the start
+    // back on. Every other end an index holds is the pictures' own.
+    let end = end.filter(|e| stated_end.is_none_or(|s| e.to_bits() != s.to_bits()));
     let duration = match end {
         Some(end) if end > duration => end,
         _ => duration,
@@ -2091,6 +2097,10 @@ pub struct Outline {
     /// to come back as eight seconds. Only the walk can correct that; see
     /// [`index::Index::end`].
     pub duration: f64,
+    /// The length the container stated, where it was read as where the
+    /// recording ends instead and `duration` is it less the start: see
+    /// [`stated_end_length`]. Kept to know a seek index that holds it.
+    pub(crate) stated_end: Option<f64>,
     /// Container start time. MPEG-TS does not begin at zero.
     pub start_time: f64,
     /// The chapter points the container itself carries, in seconds on the
@@ -2588,7 +2598,11 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     // file's own numbers below, because describing the sound needs them: see
     // [`audio::settled_shape`], which is told where the middle of the
     // recording is.
-    let (duration, start_time) = (container_duration(&ictx), container_start(&ictx));
+    let (stated, start_time) = (container_duration(&ictx), container_start(&ictx));
+    // A Matroska's stated length can be where it ends: see
+    // [`stated_end_length`].
+    let read_as_end = stated_end_length(&ictx, &input.url, stated, start_time);
+    let duration = read_as_end.unwrap_or(stated);
 
     let read_audio = |a: &ff::format::stream::Stream| {
         let p = a.parameters();
@@ -3138,6 +3152,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         subpictures,
         dropped,
         duration,
+        stated_end: read_as_end.map(|_| stated),
         start_time,
         chapters,
         byte_seekable,
@@ -3270,6 +3285,78 @@ pub(crate) fn container_duration(ictx: &input::Demux) -> f64 {
     } else {
         d as f64 / ff::ffi::AV_TIME_BASE as f64
     }
+}
+
+/// [`container_duration`] as the outline takes it: less the start, where a
+/// Matroska states where it ends rather than how long it lasts
+/// ([`stated_end_length`]). For the readers that open a recording without
+/// its outline -- a glimpse placed at a fraction of the length, the media
+/// information -- so that they and the list agree on how long it is. Read
+/// before `keep_only`, as [`container_start`] is.
+pub(crate) fn container_length(ictx: &input::Demux, url: &str) -> f64 {
+    let (stated, start) = (container_duration(ictx), container_start(ictx));
+    stated_end_length(ictx, url, stated, start).unwrap_or(stated)
+}
+
+/// How long a Matroska file lasts where the `Duration` it states is where its
+/// last block ends rather than a length -- `None` where it is a length, or
+/// cannot be shown not to be.
+///
+/// **Two writers, two meanings, one element.** libavformat's muxer (ffmpeg,
+/// and OBS and HandBrake through it) writes the largest end of a block, on
+/// the file's own clock; mkvmerge writes the last block's end less the first
+/// block's time. Opened, both are read as a length from the start. A file
+/// whose clock starts at nought cannot tell them apart and needs nothing; one
+/// that does not -- `ffmpeg -copyts -i rec.ts -c copy rec.mkv` keeps a
+/// broadcast's clock, hours in -- was read as long again as its start: joined
+/// whole, the reel ran that far past its last picture, a hole or a frozen
+/// picture before the next one.
+///
+/// So the file is asked: where do the blocks at its end end? Where that is
+/// the stated figure, the figure is an end, and the length is it less the
+/// start; where it is the start plus the figure (mkvmerge, a linked part
+/// whose clock goes on from the one before), it is a length and stands.
+/// Asked only of a Matroska starting half a second or more in, which no
+/// ordinary encode or remux does; nothing else pays the open and the read.
+pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, start: f64) -> Option<f64> {
+    /// A start below this is an encoder's delay, a frame or two, and the
+    /// length is as near right either way as it always was.
+    const LEAST_START: f64 = 0.5;
+    /// How much of the end of the file is read for its last blocks: seconds
+    /// of the fastest recording, and the cues and tags after them.
+    const TAIL: i64 = 4 << 20;
+    if !(start >= LEAST_START && stated > start)
+        || !ictx.format().name().split(',').any(|n| n.trim() == "matroska")
+    {
+        return None;
+    }
+    let mut tail = input::demux(url).ok()?;
+    let size = unsafe {
+        let pb = (*tail.as_ptr()).pb;
+        if pb.is_null() {
+            return None;
+        }
+        ff::ffi::avio_size(pb)
+    };
+    if size <= 0 {
+        return None;
+    }
+    unsafe {
+        if ff::ffi::av_seek_frame(tail.as_mut_ptr(), -1, (size - TAIL).max(0), ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
+            return None;
+        }
+    }
+    let mut end = f64::NEG_INFINITY;
+    let mut reading = tail.read_packets();
+    for (s, p) in reading.by_ref() {
+        let Some(at) = p.pts().or(p.dts()) else { continue };
+        end = end.max((at + p.duration().max(0)) as f64 * f64::from(s.time_base()));
+    }
+    if reading.finished().is_err() || !end.is_finite() {
+        return None;
+    }
+    // Nearer the stated figure than the start plus it: an end.
+    ((end - stated).abs() < start / 2.0).then_some(stated - start)
 }
 
 /// Where the container's clock starts, in seconds: what every time in the

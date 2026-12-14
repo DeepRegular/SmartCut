@@ -224,7 +224,10 @@ pub fn waited(payload: &[u8], elapsed: f64) -> Option<Vec<u8>> {
         if end + 2 > payload.len() {
             return None;
         }
-        if is_statement(id) {
+        // Only a group whose CRC checks, as [`data_groups`] reads them: the
+        // CRC is written again below, which would make one the reception
+        // damaged check, and a receiver show it.
+        if is_statement(id) && crc16(&payload[i..end + 2]) == 0 {
             let body = i + 5;
             let first = payload[body];
             let tmd = first >> 6;
@@ -1647,6 +1650,11 @@ mod tests {
         assert_eq!(out.len(), payload.len());
         // Nothing left of it: not written at all.
         assert_eq!(waited(&payload, 2.28), None);
+        // A group the reception damaged is not written again with a CRC
+        // that checks.
+        let mut damaged = payload.clone();
+        damaged[18] ^= 0x01;
+        assert_eq!(waited(&damaged, 1.0), None);
         // Two waits: not a shape this shortens.
         let mut two = sent.to_vec();
         two.splice(19..19, [0x9D, 0x20, 0x45]);

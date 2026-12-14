@@ -2140,7 +2140,22 @@ fn take_range(
                         let after = due.front()?.pts()? as f64 * in_tb - src.start_time;
                         (after <= t - whole / 2.0).then_some(after - whole)
                     };
-                    let b = if laid { after_one.or_else(from_head) } else { None };
+                    // After the frame passed over, end to end -- unless the
+                    // frame after it says a real hole comes first (the first
+                    // frame after a dropout): then a whole frame before that
+                    // one, as the cut lays it.
+                    let past_a_hole = |b: f64| {
+                        let after = due.front()?.pts()? as f64 * in_tb - src.start_time;
+                        (after - whole - b > whole / 2.0 + 1e-3).then_some(after - whole)
+                    };
+                    let b = if laid {
+                        match after_one {
+                            Some(b) => Some(past_a_hole(b).unwrap_or(b)),
+                            None => from_head(),
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(b) = b {
                         if std::env::var("SMARTCUT_DEBUG").is_ok() {
                             crate::say!("  sound stamp {t:.4} out of place at the head of range {:.4}-{:.4}, belongs at {b:.4}", range.0, range.1);
@@ -2268,11 +2283,18 @@ fn take_range(
                     read_on(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track.stream_index, src.start_time, range.1);
                 }
                 if let Some(after) = due.front().and_then(|p| p.pts()) {
-                    if (after as f64 * in_tb - src.start_time) < t + dur / 2.0 {
+                    let after = after as f64 * in_tb - src.start_time;
+                    if after < t + dur / 2.0 {
                         if std::env::var("SMARTCUT_DEBUG").is_ok() {
                             crate::say!("  sound stamp {:.4} out of place in range {:.4}-{:.4}", t, range.0, range.1);
                         }
-                        hole = 0.0;
+                        // A whole frame before the frame after it, as the cut
+                        // lays it: end to end, unless the sound had a real
+                        // hole before that (the first frame after a dropout
+                        // or a recording's forward leap, its stamp knocked
+                        // ahead), which stays a hole. End to end there, the
+                        // frame went down before the hole, seconds early.
+                        hole = hole_before(reached, after - dur, dur);
                         stray = true;
                     }
                 }
@@ -2321,7 +2343,8 @@ fn take_range(
             // and went down a frame late, and the rest of the range with it: a
             // frame late more for every such stamp.
             reached = Some(match reached {
-                Some(r) if stray || at <= r - dur / 2.0 => r + dur,
+                Some(r) if stray => r + hole + dur,
+                Some(r) if at <= r - dur / 2.0 => r + dur,
                 Some(r) => r.max(at + dur),
                 None => head_stray.unwrap_or(at) + dur,
             });

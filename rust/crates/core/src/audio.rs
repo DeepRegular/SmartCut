@@ -913,6 +913,10 @@ pub struct Reencoder {
     /// How long the last frame taken was, in the recording's samples: what
     /// "well past" is measured by.
     last_n: i64,
+    /// Where the packet being decoded belongs, in the recording's samples,
+    /// where its stamp alone is out of place: its first frame goes there and
+    /// any more follow on. See `take`.
+    place_at: Option<i64>,
 }
 
 /// A packet [`Reencoder::take`] has not decoded yet, with what it was
@@ -1071,6 +1075,7 @@ impl Reencoder {
             wide,
             ahead: None,
             last_n: 0,
+            place_at: None,
         })
     }
 
@@ -1271,18 +1276,79 @@ impl Reencoder {
             let slack = (self.last_n / 2).max(i64::from(self.sample_rate) / 100);
             if let Some(held) = self.ahead.take() {
                 // Carrying on from where the held one belongs: a frame after
-                // the sound reached, the held one's own place.
-                if first - self.next <= self.last_n + slack {
+                // the sound reached, the held one's own place. Or stamped
+                // behind the held one at all -- frames lost right after it,
+                // so that this one does not carry on from the sound either:
+                // taken at its stamp, the held one laid its silence down,
+                // and this frame and every one after it, no longer offered
+                // again, went out behind it, the rest of the range (all the
+                // rest, sound-only) as late as the stamp was wrong. Its own
+                // hole is this frame's to fill, below. The copy reads it
+                // the same way (`next` in `take_audio`, [`crate::cut`]).
+                //
+                // **Laid where it belongs, not passed over.** Its sound is
+                // the recording's own, only its stamp is wrong: a whole
+                // frame before this one, or end to end where this one
+                // carries on from the sound, as the copy and `sound` lay it.
+                // Passed over, its place was laid as silence, and the
+                // decoder, handed the frame after it with the one before,
+                // made a click of the seam. An Ogg Vorbis track (.ogv) has
+                // one at every change from long blocks to short:
+                // libavformat stamps one packet 448 samples late and the
+                // next where it belongs, and at 44.1 kHz that is past the
+                // slack.
+                let behind = self.stamped_at(&held.packet, &held.audio, held.start_time).is_some_and(|h| first < h);
+                if behind || first - self.next <= self.last_n + slack {
                     if std::env::var("SMARTCUT_DEBUG").is_ok() {
-                        crate::say!("  sound frame stamped ahead of the sound around it passed over (re-encoded)");
+                        crate::say!("  sound frame stamped ahead of the sound around it laid where it belongs (re-encoded)");
                     }
+                    // End to end where this one carries on; after frames
+                    // lost, a whole frame before this one. Not by the held
+                    // packet's own length where it carries on: an Ogg Vorbis
+                    // packet's says the block's, and the frame it decodes to
+                    // is the overlap with the block before.
+                    let at = if behind && first - self.next > self.last_n + slack {
+                        let own = self.own_samples(&held.packet, &held.audio).unwrap_or(self.last_n);
+                        (first - own).max(self.next)
+                    } else {
+                        self.next
+                    };
+                    self.place_at = Some(at);
+                    let done = self.decode(&held.packet, &held.audio, held.start_time, held.window, held.fades);
+                    self.place_at = None;
+                    done?;
                 } else {
                     self.decode(&held.packet, &held.audio, held.start_time, held.window, held.fades)?;
                 }
+                // **Offered again after the held one, as above.** The test
+                // above ran before the held one was taken, against the
+                // packet before it. A broadcast's lost TS packets leave
+                // libavformat a frame pieced from what was left, with no
+                // place in the file and the next frame's stamp, and then
+                // that frame: read with the held one taken first, as it was
+                // before anything was held, it is the one offered again. Taken
+                // as well, both went down, and the rest of the range's sound
+                // (all the rest, sound-only) was a frame late.
+                if let (Some(pts), Some(h)) = (packet.pts(), held.packet.pts()) {
+                    let at = held.packet.position() as i64;
+                    if pts == h && (pos < 0 || at < 0 || pos <= at) {
+                        return Ok(());
+                    }
+                }
             }
+            // Held at the slack a hole before this frame is filled at (see
+            // `take_frame`), where its own length is shorter than the last
+            // frame's: a short Vorbis block after a long one, stamped 448
+            // samples late, went down after 10 ms of silence at 44.1 kHz,
+            // and an Ogg Vorbis track re-encoded (a `.wav` of it, a fade, an
+            // `--audio-mode reencode` cut) ran 2.6 % long, half a second late
+            // after twenty. Frames of one length are held as they were.
+            let own_slack = self
+                .own_samples(packet, audio)
+                .map_or(slack, |n| slack.min((n / 2).max(i64::from(self.sample_rate) / 100)));
             if self.last_n > 0
                 && self.next > self.opens.max(window.0)
-                && first - self.next > slack
+                && first - self.next > own_slack
             {
                 self.ahead = Some(Ahead { packet: packet.clone(), audio: audio.clone(), start_time, window, fades });
                 return Ok(());
@@ -1297,6 +1363,13 @@ impl Reencoder {
         let t = packet.pts()? as f64 * audio.time_base - start_time;
         t.is_finite()
             .then(|| ((t * self.sample_rate as f64).round() as i64).clamp(i64::MIN / 4, i64::MAX / 4))
+    }
+
+    /// How long a packet says it lasts, in the recording's samples, where it
+    /// says. See `take`.
+    fn own_samples(&self, packet: &ff::Packet, audio: &AudioInfo) -> Option<i64> {
+        let n = packet.duration() as f64 * audio.time_base * self.sample_rate as f64;
+        (packet.duration() > 0 && n.is_finite() && n >= 1.0).then(|| (n.round() as i64).min(i64::MAX / 4))
     }
 
     /// Take a packet held back by `take`, where nothing came after it to say
@@ -1359,6 +1432,10 @@ impl Reencoder {
         // Held well inside i64: a crafted time stamp saturates the cast,
         // and the frame's length added to it then overflowed.
         let mut first = ((t * self.sample_rate as f64).round() as i64).clamp(i64::MIN / 4, i64::MAX / 4);
+        let placed = self.place_at.is_some();
+        if let Some(at) = self.place_at {
+            first = at;
+        }
         // On a clock coarser than a sample -- a Matroska track keeps
         // milliseconds, 44 or 48 samples -- a frame's stamp is its start
         // rounded, and a frame that follows on within that rounding does
@@ -1383,6 +1460,9 @@ impl Reencoder {
             }
             _ => frame.samples() as i64,
         };
+        if placed {
+            self.place_at = Some(first + n);
+        }
         let opens = self.opens.max(window.0);
         let lo = opens.max(first);
         let hi = window.1.min(first + n);
