@@ -1149,6 +1149,12 @@ struct Writer {
     /// Pictures left out for having nowhere to go on the timeline. See
     /// [`Writer::emit_one`].
     skipped: i64,
+    /// Pictures of no bytes taken into the picture before them, which is
+    /// kept up over their time instead. See [`Writer::queue`].
+    repeats: i64,
+    /// Theora into Ogg, where a picture's time is how many came before it.
+    /// See [`OggTheora`].
+    ogg_theora: Option<OggTheora>,
     /// How many of the written pictures were half a frame.
     ///
     /// The plan counts frames and `written` counts pictures, which are the
@@ -2003,6 +2009,27 @@ impl Writer {
     }
 
     fn queue(&mut self, e: Emitted) -> Result<()> {
+        // **A picture of no bytes is the one before it again** (Theora's
+        // repeat; see [`Writer::emit_one`]), and no muxer takes it. Left out
+        // after the picture before it was written, that picture stopped
+        // where the repeat began: a sound-less `.ogv` of a nearly still
+        // scene re-encoded at a range's end, `--keep 5-11.5 -o x.mkv`, came
+        // out 4.04 s long, the last 2.46 s gone. So it is taken into the picture
+        // before it while that one still waits, which is then up until the
+        // repeat would have ended -- and the next picture, or the end, says
+        // the rest. Only where pictures are written in the order they show,
+        // and not into Ogg: there a picture's length is no length at all but
+        // the granule it is filed under (its start and length added), and a
+        // picture made longer was filed as shown where its hold ends.
+        if e.packet.size() == 0 && self.depth <= 0 && self.takes_repeats_in() {
+            if let Some(back) =
+                self.pending.back_mut().filter(|b| b.packet.size() > 0 && b.display < e.display)
+            {
+                back.fields = back.fields.max(e.display + e.fields - back.display);
+                self.repeats += 1;
+                return Ok(());
+            }
+        }
         self.seen.push(std::cmp::Reverse(e.display));
         self.pending.push_back(e);
         // **The queue is measured in halves of a frame, not in pictures.**
@@ -2021,7 +2048,13 @@ impl Writer {
         // minute, and only those seven want the extra room. A picture shown
         // for *three* fields is still one frame and still counts two, so
         // pulldown does not move the boundary either.
-        let keep = (self.depth * 2).max(0) + if self.keep_last { 2 } else { 0 };
+        //
+        // And one picture more where the pictures are Theora, whose encoder
+        // writes the repeats taken in above: the last one waits for the one
+        // after it, which may be a repeat it has to take in.
+        let theora = self.takes_repeats_in()
+            && self.octx.stream(0).is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA);
+        let keep = (self.depth * 2).max(0) + if self.keep_last || theora { 2 } else { 0 };
         while self.held_halves() > keep {
             // A copied P picture can be followed by three B pictures while
             // has_b_frames says two. Writing it now loses the chance to set
@@ -2039,6 +2072,12 @@ impl Writer {
             self.emit_one()?;
         }
         Ok(())
+    }
+
+    /// Whether a picture of no bytes is taken into the one before it rather
+    /// than left out. See [`Writer::queue`].
+    fn takes_repeats_in(&self) -> bool {
+        !matches!(self.octx.format().name(), "ogg" | "ogv" | "oga")
     }
 
     /// Halves of a frame the queue is holding. See [`Writer::push`].
@@ -2246,6 +2285,34 @@ impl Writer {
         // the answer is usually the holes.
         let (pts, dts) = (e.packet.pts().unwrap_or(0), e.packet.dts().unwrap_or(0));
         let (written, display) = (self.written, e.display);
+        // **A picture of no bytes is the one before it again.** Theora codes
+        // a picture that does not change as an empty packet, and libtheora
+        // writes one wherever a re-encoded picture repeats the one before:
+        // a still or a held picture re-encoded at a range's head or tail
+        // (`--keep 3-7` of an .ogv of a slide, of a variable .ogv whose range
+        // opens in a hold), and writing the empty packet failed with "Invalid
+        // data found" -- no cut at all. (The binding refuses it; handed to
+        // libav directly, its muxers drop it without a word.) Not written,
+        // the picture before stays up until the next one, which is what the
+        // empty packet says. No other encoder here writes one. Most never get
+        // here: [`Writer::queue`] takes them into the picture before, except
+        // into Ogg.
+        //
+        // **Into Ogg the empty packet is a picture that codes nothing,** and
+        // so is every frame between two pictures. See [`OggTheora`].
+        if self.ogg_theora.is_some() {
+            if e.packet.size() == 0 && self.written > 0 {
+                let still = self.ogg_still(&e.packet, e.packet.pts().unwrap_or(0), e.packet.duration());
+                e.packet = still;
+            }
+            if e.packet.size() > 0 {
+                self.ogg_fill(&mut e.packet)?;
+            }
+        }
+        if e.packet.size() == 0 && self.written > 0 {
+            self.written += 1;
+            return Ok(());
+        }
         self.write(e.packet, None)?.with_context(|| {
             format!(
                 "writing picture {} of the output (display {display}, pts {pts}, dts {dts})",
@@ -2340,7 +2407,82 @@ impl Writer {
             self.emit_one()?;
         }
         self.ends = None;
+        self.ogg_close()
+    }
+
+    /// A picture that codes nothing, in the place of `like`: Theora's
+    /// repeat of the picture before. See [`OggTheora`].
+    fn ogg_still(&self, like: &ff::Packet, pts: i64, duration: i64) -> ff::Packet {
+        let bytes = self.ogg_theora.as_ref().map_or_else(Vec::new, |o| theora_still(o.superblocks, &o.qis));
+        let mut packet = ff::Packet::copy(&bytes);
+        packet.set_stream(like.stream());
+        packet.set_pts(Some(pts));
+        packet.set_dts(Some(pts));
+        packet.set_duration(duration);
+        packet.set_position(-1);
+        packet
+    }
+
+    /// Stills over the frames between the last picture and `packet`, which
+    /// is then made one frame long. See [`OggTheora`].
+    fn ogg_fill(&mut self, packet: &mut ff::Packet) -> Result<()> {
+        let Some(ogg) = self.ogg_theora.as_ref() else { return Ok(()) };
+        let (Some(tick), Some(pts)) = (ogg.tick, packet.pts()) else { return Ok(()) };
+        if let Some(at) = ogg.next {
+            self.ogg_stills(packet.stream(), at, pts)?;
+        }
+        let until = pts + packet.duration().max(tick);
+        packet.set_duration(tick);
+        let ogg = self.ogg_theora.as_mut().expect("ogg");
+        ogg.filed(pts, tick, packet.is_key());
+        ogg.next = Some(pts + tick);
+        ogg.until = Some(until);
+        ogg.like = Some(packet.stream());
+        if let Some(qis) = packet.data().and_then(theora_qis) {
+            ogg.qis = qis;
+        }
         Ok(())
+    }
+
+    /// Stills up until the last picture's end. See [`OggTheora`].
+    fn ogg_close(&mut self) -> Result<()> {
+        let Some(ogg) = self.ogg_theora.as_ref() else { return Ok(()) };
+        let (Some(at), Some(until), Some(stream)) = (ogg.next, ogg.until, ogg.like) else {
+            return Ok(());
+        };
+        let at = self.ogg_stills(stream, at, until)?;
+        let ogg = self.ogg_theora.as_mut().expect("ogg");
+        ogg.next = Some(at);
+        Ok(())
+    }
+
+    /// Stills from `at` up until `to`, one a frame; the answer is where
+    /// they ended. See [`OggTheora`].
+    ///
+    /// **Not one a frame past where Ogg would file a still as a key.** The
+    /// muxer counts the frames since the last key in the low bits of a
+    /// granule, and where they no longer fit it starts the count again as
+    /// though the packet were a key. A player that seeks by granule then
+    /// takes that still for the key to decode from, and has nothing to show
+    /// until a real one: a range kept past its last picture -- the sound
+    /// running on, the picture held 8 s -- showed no picture at all after a
+    /// seek into the last 6 s in GStreamer. So where the next still would be
+    /// filed so, one still is up for the rest of the stretch instead: filed
+    /// where the stretch ends, as a picture held there always was.
+    fn ogg_stills(&mut self, stream: usize, mut at: i64, to: i64) -> Result<i64> {
+        let Some(tick) = self.ogg_theora.as_ref().and_then(|o| o.tick) else { return Ok(at) };
+        let mut like = ff::Packet::empty();
+        like.set_stream(stream);
+        while at < to {
+            let ogg = self.ogg_theora.as_ref().expect("ogg");
+            let length = if ogg.files_as_key(at, tick) { to - at } else { tick.min(to - at) };
+            let still = self.ogg_still(&like, at, length);
+            self.write(still, None)?
+                .with_context(|| format!("writing a repeated picture of the output (pts {at})"))?;
+            self.ogg_theora.as_mut().expect("ogg").filed(at, length, false);
+            at += length;
+        }
+        Ok(at)
     }
 
     /// A sound frame's length as the frame itself has it, where the
@@ -10139,6 +10281,305 @@ fn open_encoder(
     open_encoder_as(codec, video, bit_rate, params, opts, signalling, None)
 }
 
+/// Theora written into Ogg, where a picture has no time of its own.
+///
+/// **Ogg files a Theora picture under how many pictures came before it**
+/// (its granule), and a reader counts: libav gives each packet the granule
+/// of the one before it, the specification the packet's own. The two agree
+/// only where no frame is missing, and a cut left frames missing two ways.
+/// libtheora writes a picture that repeats the one before as an empty
+/// packet, which the muxer drops: `--keep 3-7 -o x.ogv` of a 22.05 kHz
+/// `.ogv` whose seam re-encode repeated a picture put the picture of 0.270 s
+/// at 0.033 s, a quarter of a second ahead of its sound to the end of the
+/// range, and a near-still kept for 6.5 s came out as 4.0 s of pictures.
+/// And a picture held over several frames -- a recording's own gaps, copied
+/// -- was filed where its hold ended, so libav showed the picture after it
+/// up to a hold early, in every `.ogv` of such a recording.
+///
+/// So every frame of the output's timeline gets a packet: each picture is
+/// written one frame long, and each frame it was held for over that, as
+/// well as each empty repeat, is a [`theora_still`].
+#[derive(Clone)]
+struct OggTheora {
+    /// Superblocks in a picture. See [`theora_still`].
+    superblocks: usize,
+    /// The quantisers of the last picture written, which a still repeats.
+    /// See [`theora_still`].
+    qis: Vec<u8>,
+    /// Output ticks per frame, where a frame is a whole number of them.
+    tick: Option<i64>,
+    /// The tick after the last picture written.
+    next: Option<i64>,
+    /// Where the last picture written was to be up until.
+    until: Option<i64>,
+    /// The stream it was written to.
+    like: Option<usize>,
+    /// The width of the granule's count of frames since a key (KFGSHIFT).
+    shift: u32,
+    /// The bitstream's revision: from 1 on, a packet is filed where it ends.
+    vrev: u8,
+    /// Where the muxer counts the frames since the last key from: its
+    /// `last_kf_pts`, followed packet by packet. See [`Writer::ogg_stills`].
+    key: i64,
+}
+
+impl OggTheora {
+    fn of(octx: &ff::format::context::Output) -> Option<Self> {
+        if !matches!(octx.format().name(), "ogg" | "ogv" | "oga") {
+            return None;
+        }
+        let stream = octx.stream(0)?;
+        let par = stream.parameters();
+        if par.id() != ff::codec::Id::THEORA {
+            return None;
+        }
+        let extradata = unsafe {
+            let p = par.as_ptr();
+            let (data, size) = ((*p).extradata, (*p).extradata_size);
+            if data.is_null() || size <= 0 {
+                return None;
+            }
+            std::slice::from_raw_parts(data, size as usize).to_vec()
+        };
+        let superblocks = theora_superblocks(&extradata)?;
+        let at = extradata.windows(7).position(|w| w == b"\x80theora")?;
+        let h = extradata.get(at..at + 42)?;
+        let frn = i64::from(u32::from_be_bytes([h[22], h[23], h[24], h[25]]));
+        let frd = i64::from(u32::from_be_bytes([h[26], h[27], h[28], h[29]]));
+        let tb = stream.time_base();
+        let (num, den) = (i64::from(tb.numerator()), i64::from(tb.denominator()));
+        // One frame is frd/frn seconds, and a tick num/den. (In 128 bits: a
+        // header's two 32-bit numbers times the time base's overflow 64.)
+        let (frame, unit) = (i128::from(frd) * i128::from(den), i128::from(frn) * i128::from(num));
+        let tick = (unit > 0 && frame % unit == 0)
+            .then(|| i64::try_from(frame / unit).ok())
+            .flatten()
+            .filter(|&t| t > 0);
+        let shift = u32::from((h[40] & 3) << 3 | h[41] >> 5);
+        Some(OggTheora { superblocks, qis: vec![0], tick, next: None, until: None, like: None, shift, vrev: h[9], key: 0 })
+    }
+
+    /// Where libavformat's Ogg muxer files a Theora packet: its end from
+    /// revision 1 on, its start before.
+    fn filed_at(&self, pts: i64, duration: i64) -> i64 {
+        if self.vrev < 1 { pts } else { pts + duration }
+    }
+
+    /// Whether a packet that is not a key, at `pts` for `duration`, would be
+    /// filed under a granule that says it is one: the frames since the last
+    /// key no longer fit their bits. Never said where a still a frame long
+    /// cannot be filed otherwise anyway (no bits, or the first revision).
+    fn files_as_key(&self, pts: i64, duration: i64) -> bool {
+        (1..31).contains(&self.shift) && self.vrev >= 1 && self.filed_at(pts, duration) - self.key >= 1 << self.shift
+    }
+
+    /// Follow the muxer's count of frames since a key past one packet.
+    fn filed(&mut self, pts: i64, duration: i64, key: bool) {
+        let at = self.filed_at(pts, duration);
+        if key {
+            self.key = at;
+        }
+        if self.shift < 31 && at - self.key >= 1 << self.shift {
+            self.key = at;
+        }
+    }
+}
+
+/// The width of a Theora record's count of frames since a key (KFGSHIFT),
+/// from its identification header; `None` where there is none to read.
+fn theora_key_shift(extradata: &[u8]) -> Option<u32> {
+    let at = extradata.windows(7).position(|w| w == b"\x80theora")?;
+    let h = extradata.get(at..at + 42)?;
+    Some(u32::from((h[40] & 3) << 3 | h[41] >> 5))
+}
+
+/// Write `shift` into a Theora record's identification header as its
+/// KFGSHIFT, leaving every other bit as it was.
+fn set_theora_key_shift(extradata: &mut [u8], shift: u32) {
+    let Some(at) = extradata.windows(7).position(|w| w == b"\x80theora") else { return };
+    if let Some(h) = extradata.get_mut(at..at + 42) {
+        let shift = shift.min(31) as u8;
+        h[40] = (h[40] & !3) | shift >> 3;
+        h[41] = (h[41] & 0x1f) | (shift & 7) << 5;
+    }
+}
+
+/// **An Ogg Theora join's granules, wide enough for every reel's keys.**
+/// The output keeps the master's record, and with it the width of the
+/// granule's count of frames since a key -- which says how far apart the
+/// master's keys may be, and nothing of the other reels'. Where the count
+/// ran out on a picture that is not a key, the muxer filed it as one (see
+/// [`OggTheora`]), and a player that seeks by granule began decoding there
+/// and had nothing to show until a real key: `.ogv` recordings made with
+/// keys 300 frames apart (`-g 300`) joined after one made with ffmpeg's
+/// default 12, every 64th picture of the second filed as a key, and a
+/// GStreamer seek anywhere into it past the first two seconds showed no
+/// picture; so did one into a crossing longer than about two seconds,
+/// which this program's encoder keys up to 600 frames apart (see
+/// [`open_encoder_as`]). The widest any reel's record says, and ten bits
+/// where there is a crossing to encode; `None` where the master's is wide
+/// enough already -- every single recording, and every join of records
+/// alike without a crossing, keeps its own.
+///
+/// **And as wide as a reel written whole in the master's shape is keyed.**
+/// That reel's pictures are the encoder's, keyed as far apart as the
+/// master's own keys are (see [`master_gop`]) -- or 600 pictures apart
+/// where the master has too few keys to say: a three-second `.ogv` title
+/// joined before a recording of another size filed every 64th picture of
+/// that recording as a key, and a GStreamer seek anywhere into its first 20
+/// seconds showed the picture at 20 seconds. `fits` says which reels are
+/// written whole; see [`cut_into`].
+fn ogg_key_shift(
+    params: &ff::codec::Parameters,
+    reels: &[Reel],
+    master: usize,
+    fits: &[crate::conform::Fit],
+) -> Option<u32> {
+    if params.id() != ff::codec::Id::THEORA || reels.len() < 2 {
+        return None;
+    }
+    // SAFETY: the master's record, read while its parameters are held.
+    let ours = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return None;
+        }
+        theora_key_shift(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))?
+    };
+    let mut wanted = ours;
+    for reel in reels.iter().filter(|r| r.src.video.codec == "theora") {
+        let Ok((ictx, index)) = open_input(&reel.src.input.url) else { continue };
+        let Some(stream) = ictx.stream(index) else { continue };
+        let params = stream.parameters();
+        // SAFETY: the reel's own record, read while its demuxer is open.
+        let theirs = unsafe {
+            let p = params.as_ptr();
+            if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                None
+            } else {
+                theora_key_shift(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))
+            }
+        };
+        wanted = wanted.max(theirs.unwrap_or(0));
+    }
+    if reels.iter().any(|r| r.after.happens()) {
+        wanted = wanted.max(10);
+    }
+    // The bits that count up to one short of the reel's key spacing.
+    if fits.iter().enumerate().any(|(n, f)| n != master && f.video) {
+        let gop = reels.get(master).and_then(|r| master_gop(r.src)).unwrap_or(600).max(1);
+        wanted = wanted.max(u32::BITS - (gop as u32 - 1).leading_zeros());
+    }
+    (wanted > ours && wanted < 31).then_some(wanted)
+}
+
+/// Superblocks in a Theora picture, from the identification header in
+/// `extradata`; `None` where there is none to read.
+pub(crate) fn theora_superblocks(extradata: &[u8]) -> Option<usize> {
+    let at = extradata.windows(7).position(|w| w == b"\x80theora")?;
+    let h = extradata.get(at..at + 42)?;
+    let fmbw = usize::from(u16::from_be_bytes([h[10], h[11]]));
+    let fmbh = usize::from(u16::from_be_bytes([h[12], h[13]]));
+    let (lw, lh) = (fmbw * 16, fmbh * 16);
+    let (cw, ch) = match (h[41] >> 3) & 3 {
+        0 => (lw / 2, lh / 2),
+        2 => (lw / 2, lh),
+        3 => (lw, lh),
+        _ => return None,
+    };
+    let superblocks = |w: usize, h: usize| w.div_ceil(32) * h.div_ceil(32);
+    Some(superblocks(lw, lh) + 2 * superblocks(cw, ch)).filter(|&n| n > 0)
+}
+
+/// The quantiser indices a Theora picture's header names (one to three);
+/// `None` where `data` is not a picture.
+pub(crate) fn theora_qis(data: &[u8]) -> Option<Vec<u8>> {
+    let bit = |i: usize| data.get(i / 8).map(|b| b >> (7 - i % 8) & 1);
+    let six = |i: usize| (0..6).try_fold(0u8, |v, k| bit(i + k).map(|b| v << 1 | b));
+    if bit(0)? != 0 {
+        return None;
+    }
+    let mut qis = vec![six(2)?];
+    let mut at = 8;
+    while qis.len() < 3 && bit(at)? == 1 {
+        qis.push(six(at + 1)?);
+        at += 7;
+    }
+    Some(qis)
+}
+
+/// A Theora picture that codes nothing: an inter frame whose every
+/// superblock is uncoded, which a decoder shows as the picture before it
+/// again -- what libtheora's empty packet means, with bytes in it.
+///
+/// The bits, per the Theora specification (7.1-7.7): a data packet, inter,
+/// the quantisers; the partially coded superblocks and then the fully coded
+/// ones, each a long-run bit string of zeros; a mode scheme (read whatever
+/// follows); the vector mode; the DC and AC Huffman table choices. Nothing
+/// is coded, so nothing else is read.
+///
+/// **The quantisers are the picture before's** (`qis`), so that nothing a
+/// decoder keeps from one picture to the next changes at a still. Nothing
+/// is dequantised in one, but libavcodec's frame-threaded Theora decoder
+/// hands its tables on between threads only where it sees the quantiser
+/// change, and a still is no reason to make it.
+///
+/// A packet is one of these where it equals the one built from its own
+/// quantisers (see [`theora_qis`]), which is how a reader of the output
+/// tells the frames that only repeat from the pictures.
+pub(crate) fn theora_still(superblocks: usize, qis: &[u8]) -> Vec<u8> {
+    let nsbs = superblocks;
+    let mut bits: Vec<bool> = Vec::new();
+    let put = |value: u32, n: u32, bits: &mut Vec<bool>| {
+        for i in (0..n).rev() {
+            bits.push(value >> i & 1 == 1);
+        }
+    };
+    // data packet, inter frame, the quantisers
+    put(0, 1, &mut bits);
+    put(1, 1, &mut bits);
+    let qis = if qis.is_empty() { &[0][..] } else { &qis[..qis.len().min(3)] };
+    for (k, &qi) in qis.iter().enumerate() {
+        if k > 0 {
+            put(1, 1, &mut bits);
+        }
+        put(u32::from(qi & 63), 6, &mut bits);
+    }
+    if qis.len() < 3 {
+        put(0, 1, &mut bits);
+    }
+    // A long-run bit string of `nsbs` zeros, twice (7.2.1, Table 7.7).
+    for _ in 0..2 {
+        put(0, 1, &mut bits);
+        let mut left = nsbs;
+        loop {
+            let run = left.min(4129) as u32;
+            match run {
+                1 => put(0b0, 1, &mut bits),
+                2..=3 => put(0b10 << 1 | (run - 2), 3, &mut bits),
+                4..=5 => put(0b110 << 1 | (run - 4), 4, &mut bits),
+                6..=9 => put(0b1110 << 2 | (run - 6), 6, &mut bits),
+                10..=17 => put(0b11110 << 3 | (run - 10), 8, &mut bits),
+                18..=33 => put(0b111110 << 4 | (run - 18), 10, &mut bits),
+                _ => put(0b111111 << 12 | (run - 34), 18, &mut bits),
+            }
+            left -= run as usize;
+            if left == 0 {
+                break;
+            }
+            // after a run of 4129 the next bit is read, not flipped
+            put(0, 1, &mut bits);
+        }
+    }
+    put(1, 3, &mut bits); // mode scheme 1, no alphabet to read
+    put(0, 1, &mut bits); // vector mode
+    put(0, 8, &mut bits); // DC tables, luma and chroma
+    put(0, 8, &mut bits); // AC tables
+    bits.chunks(8)
+        .map(|byte| byte.iter().enumerate().fold(0u8, |b, (i, &on)| b | u8::from(on) << (7 - i)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_encoder_as(
     codec: ff::codec::codec::Codec,
@@ -16663,10 +17104,25 @@ fn cut_into(
     // The containers that keep a ProRes or HAP fourcc. See `source_tag`.
     let keeps_fourcc = matches!(octx.format().name(), "mov" | "matroska");
     let into_avi = octx.format().name() == "avi";
+    // See [`ogg_key_shift`].
+    let key_shift = matches!(octx.format().name(), "ogg" | "ogv" | "oga")
+        .then(|| ogg_key_shift(&params, reels, master, &fits))
+        .flatten();
     {
         let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None))?;
         ost.set_parameters(params.clone());
         ost.set_time_base(grid.time_base());
+        if let Some(shift) = key_shift {
+            // SAFETY: the output stream's own record, copied from the
+            // master's just above and not yet handed to the muxer.
+            unsafe {
+                let p = ost.parameters().as_mut_ptr();
+                if !(*p).extradata.is_null() && (*p).extradata_size > 0 {
+                    let record = std::slice::from_raw_parts_mut((*p).extradata, (*p).extradata_size as usize);
+                    set_theora_key_shift(record, shift);
+                }
+            }
+        }
         unsafe {
             (*ost.as_mut_ptr()).sample_aspect_ratio = display_sar;
             // libavformat requires these two output fields to agree. This is
@@ -17716,6 +18172,8 @@ fn cut_into(
         last_dts: None,
         written: 0,
         skipped: 0,
+        repeats: 0,
+        ogg_theora: None,
         halves: 0,
         audio: audio_tracks,
         lengths: Default::default(),
@@ -17739,6 +18197,7 @@ fn cut_into(
         h264_sets: None,
         mpeg4_delay: None,
     };
+    writer.ogg_theora = OggTheora::of(&writer.octx);
 
     // What a reel that does not match is written into: the master's own
     // size, rate, codec and pixels, and what its pictures cost per second.
@@ -18488,7 +18947,7 @@ fn cut_into(
         shrink.say();
     }
 
-    if writer.written + writer.skipped != pictures {
+    if writer.written + writer.skipped + writer.repeats != pictures {
         bail!(
             "segments reported {pictures} pictures, wrote {}",
             writer.written
@@ -19143,7 +19602,7 @@ mod tests {
             octx: output, av1_mp4: None, on_a_ts: false, into_ts: false,
             field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, depth: 2,
             pending: Default::default(), seen: Default::default(), shown: Default::default(),
-            first_shown: None, last_dts: None, written: 0, skipped: 0, halves: 0,
+            first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
             audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
@@ -19176,6 +19635,163 @@ mod tests {
         assert_eq!(writer.written, count as i64 + 1);
         assert_eq!(writer.skipped, 0);
         writer.octx.write_trailer().unwrap();
+    }
+
+    /// Theora's repeats (pictures of no bytes) are taken into the picture
+    /// before them, which is then up over their time: a cut ending on them
+    /// ends where they would have, not where they began.
+    #[test]
+    fn theora_repeats_are_taken_into_the_picture_before() {
+        ff::init().unwrap();
+        let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let mut output = ff::format::output_as(sink, "null").unwrap();
+        {
+            let mut stream = output.add_stream(ff::encoder::find(ff::codec::Id::THEORA)).unwrap();
+            stream.set_time_base((1, 50));
+            let mut parameters = stream.parameters();
+            unsafe {
+                let p = parameters.as_mut_ptr();
+                (*p).codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+                (*p).codec_id = ff::ffi::AVCodecID::AV_CODEC_ID_THEORA;
+                (*p).width = 16;
+                (*p).height = 16;
+            }
+        }
+        output.write_header().unwrap();
+        let out_tb = output.stream(0).unwrap().time_base();
+        let mut writer = Writer {
+            octx: output, av1_mp4: None, on_a_ts: false, into_ts: false,
+            field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, depth: 0,
+            pending: Default::default(), seen: Default::default(), shown: Default::default(),
+            first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
+            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
+            graphics: Vec::new(), subpictures: None, converted: Vec::new(),
+            progress: None, expected: 0, shrink: None, held: None, opening: false,
+            keep_last: false, hold_latest: false, ends: None, top_written: None, h264_sets: None,
+            mpeg4_delay: None,
+        };
+        let picture = |display: i64, bytes: usize| Emitted {
+            packet: if bytes > 0 { ff::Packet::new(bytes) } else { ff::Packet::empty() },
+            display,
+            fields: 2,
+        };
+        writer.queue(picture(0, 64)).unwrap();
+        for d in [2, 4, 6] {
+            writer.queue(picture(d, 0)).unwrap();
+        }
+        assert_eq!(writer.written, 0);
+        assert_eq!(writer.pending.len(), 1);
+        assert_eq!(writer.pending[0].fields, 8);
+        writer.queue(picture(8, 64)).unwrap();
+        assert_eq!(writer.written, 1);
+        writer.queue(picture(10, 0)).unwrap();
+        assert_eq!(writer.pending[0].fields, 4);
+        writer.flush().unwrap();
+        assert_eq!((writer.written, writer.repeats, writer.skipped), (2, 4, 0));
+        writer.octx.write_trailer().unwrap();
+    }
+
+    /// Stills are written a frame each only while the Ogg muxer can file
+    /// them as what they are: one more and the count of frames since the
+    /// key overflows its bits and the granule calls the still a key.
+    /// A Theora record's KFGSHIFT is read and rewritten in place: bits 0-1
+    /// of byte 40 and 5-7 of byte 41 of the identification header, the
+    /// pixel format and reserved bits beside them left as they were.
+    #[test]
+    fn a_theora_key_shift_is_rewritten_alone() {
+        let mut record = vec![0u8; 3];
+        record.extend_from_slice(b"\x80theora");
+        record.resize(3 + 42, 0xAA);
+        record[3 + 40] = 0b1010_1000; // shift 0 high bits, rest kept
+        record[3 + 41] = 0b0001_1010; // shift 0 low bits, 4:2:2 + reserved
+        assert_eq!(theora_key_shift(&record), Some(0));
+        for shift in [6, 9, 10, 30, 31] {
+            let mut r = record.clone();
+            set_theora_key_shift(&mut r, shift);
+            assert_eq!(theora_key_shift(&r), Some(shift));
+            assert_eq!(r[3 + 40] & !3, record[3 + 40] & !3);
+            assert_eq!(r[3 + 41] & 0x1f, record[3 + 41] & 0x1f);
+            assert_eq!(theora_superblocks(&r), theora_superblocks(&record));
+        }
+        assert_eq!(theora_key_shift(b"\x80theora short"), None);
+    }
+
+    #[test]
+    fn ogg_stills_stop_short_of_a_granule_that_says_key() {
+        let mut ogg = OggTheora {
+            superblocks: 1, qis: vec![0], tick: Some(1), next: None, until: None, like: None,
+            shift: 6, vrev: 1, key: 0,
+        };
+        ogg.filed(10, 1, true);
+        assert!(!ogg.files_as_key(10 + 63, 1));
+        assert!(ogg.files_as_key(10 + 64, 1));
+        // One still over the rest is filed where it ends, and the count
+        // starts again there, as the muxer starts it.
+        ogg.filed(74, 300, false);
+        assert_eq!(ogg.key, 374);
+        assert!(!ogg.files_as_key(374, 1));
+        // The first revision files a packet where it starts, and a granule
+        // with no bits for the count has nothing to stop short of.
+        assert!(!OggTheora { vrev: 0, ..ogg.clone() }.files_as_key(1000, 1));
+        assert!(!OggTheora { shift: 0, ..ogg }.files_as_key(1000, 1));
+    }
+
+    /// The picture that codes nothing, which stands in for Theora's empty
+    /// repeat in Ogg, decodes to the picture before it -- at a size whose
+    /// superblocks fit in one long run and at one that needs three.
+    #[test]
+    fn a_theora_still_decodes_to_the_picture_before() {
+        ff::init().unwrap();
+        let Some(codec) = ff::encoder::find_by_name("libtheora") else { return };
+        for (w, h) in [(64u32, 48u32), (3840, 2160)] {
+            let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().video().unwrap();
+            enc.set_width(w);
+            enc.set_height(h);
+            enc.set_format(ff::format::Pixel::YUV420P);
+            enc.set_time_base((1, 25));
+            enc.set_bit_rate(400_000);
+            enc.set_gop(250);
+            let mut enc = enc.open().unwrap();
+            let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, w, h);
+            for plane in 0..3 {
+                let stride = frame.stride(plane);
+                for (i, b) in frame.data_mut(plane).iter_mut().enumerate() {
+                    *b = ((i % stride) * 7 + (i / stride) * 3 + plane * 40) as u8;
+                }
+            }
+            frame.set_pts(Some(0));
+            enc.send_frame(&frame).unwrap();
+            enc.send_eof().unwrap();
+            let mut key = ff::Packet::empty();
+            enc.receive_packet(&mut key).unwrap();
+            let extradata = unsafe {
+                let e = enc.as_ptr();
+                std::slice::from_raw_parts((*e).extradata, (*e).extradata_size as usize).to_vec()
+            };
+            let qis = theora_qis(key.data().unwrap()).unwrap();
+            let still = theora_still(theora_superblocks(&extradata).unwrap(), &qis);
+            assert_eq!(theora_qis(&still).unwrap(), qis);
+
+            let mut dec = ff::codec::context::Context::new_with_codec(
+                ff::decoder::find(ff::codec::Id::THEORA).unwrap(),
+            );
+            unsafe {
+                let d = dec.as_mut_ptr();
+                (*d).extradata = ff::ffi::av_mallocz(extradata.len() + 64) as *mut u8;
+                std::ptr::copy_nonoverlapping(extradata.as_ptr(), (*d).extradata, extradata.len());
+                (*d).extradata_size = extradata.len() as i32;
+            }
+            let mut dec = dec.decoder().video().unwrap();
+            let mut shown = Vec::new();
+            for packet in [key, ff::Packet::copy(&still)] {
+                dec.send_packet(&packet).unwrap();
+                let mut out = ff::frame::Video::empty();
+                dec.receive_frame(&mut out).unwrap();
+                shown.push((0..3).map(|p| out.data(p).to_vec()).collect::<Vec<_>>());
+            }
+            assert!(still.len() < 64, "{} bytes", still.len());
+            assert!(shown[0] == shown[1], "{w}x{h}: the still is not the picture before it");
+        }
     }
 
     /// Every `.sup` of one cut has a name of its own. A transport stream's

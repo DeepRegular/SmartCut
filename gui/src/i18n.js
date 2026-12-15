@@ -1521,6 +1521,10 @@ const CATALOG = {
       "範囲 {from}〜{to} は{kept}",
     "engine.picturesSpanKept": " {a}〜{b} だけを書き出します",
     "engine.picturesSpanNone": "何も書き出しません",
+    // A range running past the last picture of a track that stops early:
+    // the sound goes on to the range's end over the last picture.
+    "engine.picturesSpanSound": "映像 {a}〜{b} と音声 {c}〜{d} を書き出します",
+    "engine.picturesSpanSoundOnly": "音声 {c}〜{d} だけを書き出します（この範囲に映像はありません）",
     "engine.restampLeft":
       "注意: {path} の到着時刻（.m2ts の各パケットの時刻）は書き直せなかったので、書き出したときのままです（{why}）",
     "engine.vc1Matroska":
@@ -2983,6 +2987,8 @@ const CATALOG = {
       "so range {from}-{to} {kept}",
     "engine.picturesSpanKept": "keeps {a}-{b}",
     "engine.picturesSpanNone": "keeps nothing",
+    "engine.picturesSpanSound": "keeps pictures {a}-{b} and sound {c}-{d}",
+    "engine.picturesSpanSoundOnly": "keeps no pictures of its own, only sound {c}-{d}",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
@@ -3179,7 +3185,7 @@ const ENGINE = [
     (m) => ({ path: m[1] }),
   ],
   [
-    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing)$/,
+    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing|pictures (\S+)-(\S+) and sound (\S+)-(\S+)|no pictures of its own, only sound (\S+)-(\S+))$/,
     "engine.picturesSpan",
     (m) => ({
       size: m[1],
@@ -3187,7 +3193,16 @@ const ENGINE = [
       last: m[3],
       from: m[4],
       to: m[5],
-      kept: m[6] ? t("engine.picturesSpanKept", { a: m[6], b: m[7] }) : t("engine.picturesSpanNone"),
+      // Which of the four the engine said: "keeps A-B", "keeps nothing", and
+      // past the last picture of a track that stops early, "keeps pictures
+      // A-B and sound C-D" or "keeps no pictures of its own, only sound C-D".
+      kept: m[6]
+        ? t("engine.picturesSpanKept", { a: m[6], b: m[7] })
+        : m[8]
+          ? t("engine.picturesSpanSound", { a: m[8], b: m[9], c: m[10], d: m[11] })
+          : m[12]
+            ? t("engine.picturesSpanSoundOnly", { c: m[12], d: m[13] })
+            : t("engine.picturesSpanNone"),
     }),
   ],
   [

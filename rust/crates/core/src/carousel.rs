@@ -342,8 +342,17 @@ impl Reader {
                 // read as a wrap, the clock leapt a day on and the carrying
                 // ended for the rest of the range, as one damaged reading
                 // ended it before the readings were weighed at all.
-                let slipped = self.took_damaged && self.last.is_some_and(|was| was - ticks <= DAMAGED_AGREE);
-                if self.last.is_some_and(|was| ticks < was) && !slipped {
+                // Behind it across a wrap too: the damaged one taken just past
+                // the wrap and the sound one after it just short of it is the
+                // same slip back, and the wrap counted for the damaged one is
+                // taken back -- left counted, the clock stood a day on.
+                let slipped = self.took_damaged
+                    && self.last.is_some_and(|was| on_from(ticks, was) <= DAMAGED_AGREE);
+                if slipped {
+                    if self.last.is_some_and(|was| ticks > was) {
+                        self.wraps -= 1;
+                    }
+                } else if self.last.is_some_and(|was| ticks < was) {
                     self.wraps += 1;
                 }
                 self.took_damaged = damaged;
@@ -743,6 +752,49 @@ mod tests {
             n += 1;
         }
         let at = std::env::temp_dir().join("smartcut-carousel-slip.ts");
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span {
+            pos: 0,
+            skip: 0.0,
+            length: 9.0,
+        };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 10.0);
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(
+            numbered(got.last().expect("something was carried")),
+            179,
+            "carried to the end of the range"
+        );
+    }
+
+    /// The same slip back with the wrap between the two: the damaged reading
+    /// taken is garbled past the wrap and the sound one after it is just
+    /// short of it. The wrap counted for the first is taken back, where it
+    /// stood the clock a day on and ended the range there.
+    #[test]
+    fn a_step_back_across_the_wrap_from_a_damaged_reading_is_not_a_wrap() {
+        const STEP: i64 = 4_500;
+        // The ninth damaged reading's true time 6,000 ticks short of the
+        // wrap, its garbled one 2,000 past it, the next sound one 1,500 short.
+        let from = PCR_WRAP - 6_000 - 68 * STEP;
+        let mut out = Vec::new();
+        let mut n = 0u16;
+        for k in 0..200i64 {
+            let ticks = (from + k * STEP).rem_euclid(PCR_WRAP);
+            let mut clock = clock_packet(ticks);
+            if (60..69).contains(&k) {
+                if k == 68 {
+                    clock = clock_packet((ticks + 8_000).rem_euclid(PCR_WRAP));
+                }
+                clock[1] |= 0x80;
+            }
+            out.extend_from_slice(&clock);
+            out.extend_from_slice(&data_packet(n));
+            n += 1;
+        }
+        let at = std::env::temp_dir().join("smartcut-carousel-slip-wrap.ts");
         std::fs::write(&at, &out).expect("write the sample");
         let input = crate::input::Input::plain(&at.to_string_lossy());
         let span = Span {

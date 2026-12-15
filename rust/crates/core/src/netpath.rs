@@ -201,7 +201,12 @@ impl Machine {
             (h.parse::<std::net::IpAddr>().is_err() && !h.starts_with('['))
                 .then(|| h.split('.').next().unwrap_or(h).to_lowercase())
         };
-        if let (Some(a), Some(b)) = (short(&self.name), short(other)) {
+        // One of the two bare, as the note above says: `web.a.example` and
+        // `web.b.example` are two machines with a first label in common, and
+        // a share on the one is no path to a share of the same name on the
+        // other. Two spellings that both carry a domain go by their addresses.
+        let bare = !self.name.contains('.') || !other.contains('.');
+        if let (Some(a), Some(b), true) = (short(&self.name), short(other), bare) {
             if a == b && !a.is_empty() {
                 return true;
             }
@@ -592,6 +597,7 @@ mod tests {
         assert!(Machine::of("nas").is("NAS.local"));
         assert!(Machine::of("nas.lan").is("nas"));
         assert!(!Machine::of("nas").is("nas2.local"));
+        assert!(!Machine::of("web.a.invalid").is("web.b.invalid"));
         assert!(Machine::of("localhost").is("127.0.0.1"));
         assert!(Machine::of("127.0.0.1").is("localhost"));
         assert!(Machine::of("192.168.0.10").is("192.168.0.10"));

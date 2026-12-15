@@ -917,6 +917,12 @@ pub struct Reencoder {
     /// where its stamp alone is out of place: its first frame goes there and
     /// any more follow on. See `take`.
     place_at: Option<i64>,
+    /// How far the sound taken runs past `next`, after a frame stamped
+    /// more than the slack behind it; and where, in the recording's
+    /// samples, the sound taken in this window really reaches, which that
+    /// is measured from. See `take_frame`.
+    over: i64,
+    reach: i64,
 }
 
 /// A packet [`Reencoder::take`] has not decoded yet, with what it was
@@ -1076,6 +1082,8 @@ impl Reencoder {
             ahead: None,
             last_n: 0,
             place_at: None,
+            over: 0,
+            reach: 0,
         })
     }
 
@@ -1218,6 +1226,8 @@ impl Reencoder {
             self.close_window();
             self.window = Some(window);
             self.next = window.0;
+            self.reach = window.0;
+            self.over = 0;
             self.opens = window.0;
             self.stage_tail = fades.tail;
             if let Some(at) = at_out {
@@ -1298,7 +1308,40 @@ impl Reencoder {
                 // next where it belongs, and at 44.1 kHz that is past the
                 // slack.
                 let behind = self.stamped_at(&held.packet, &held.audio, held.start_time).is_some_and(|h| first < h);
-                if behind || first - self.next <= self.last_n + slack {
+                // **Unless it was read from before what has been taken since.**
+                // A frame stamped ahead out of the stretch before this window
+                // (a re-encoded head of a range, refusing it there) is handed
+                // on to the window its stamp falls in, after the frames that
+                // really followed it went out in the stretch before. Its own
+                // place has gone by: laid end to end here it was its sound
+                // twice and the rest of the range a frame late. Passed over,
+                // as it was before frames were laid where they belong. A
+                // frame read in file order -- the Ogg one, the one before
+                // frames lost -- is from no earlier than the last taken.
+                //
+                // **Nor where the frame taken last had no place in the file.**
+                // That is a frame libavformat pieced together from a PES
+                // whose head was not there, carrying the stamp of the frame
+                // read after it -- this one, before its own stamp was knocked
+                // ahead. It already stands in the held one's place (read in
+                // order, the held one is its twin, offered again), and laid
+                // there as well it was one frame too many: the rest of the
+                // range, all of a sound-only file, a frame late. Only where
+                // this one carries on from the sound with no room left for
+                // the held one: no place in the file is also every frame of
+                // a PES after its first (an MP2 or AAC broadcast that packs
+                // two or more frames to a PES, a DVD's AC-3), and there the
+                // frame after one stamped ahead of a PES of its own leaves
+                // its place open, where the copy lays it. Passed over, that
+                // frame was silence.
+                let held_at = held.packet.position() as i64;
+                let pieced = self.last_pts.is_some() && self.last_pos < 0 && first - self.next <= slack;
+                let gone_by = pieced || (held_at >= 0 && self.last_pos >= 0 && held_at < self.last_pos);
+                if gone_by && (behind || first - self.next <= self.last_n + slack) {
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  sound frame stamped ahead of the sound around it passed over (re-encoded; read before the frames taken)");
+                    }
+                } else if behind || first - self.next <= self.last_n + slack {
                     if std::env::var("SMARTCUT_DEBUG").is_ok() {
                         crate::say!("  sound frame stamped ahead of the sound around it laid where it belongs (re-encoded)");
                     }
@@ -1484,9 +1527,44 @@ impl Reencoder {
         // of its pictures from the drop on, and a frame further at each
         // drop after that.
         let slack = (n / 2).max(i64::from(self.sample_rate) / 100);
-        if lo - self.next > slack {
-            self.silence((lo - self.next) as usize);
+        // **Less the sound already laid down past `next`.** A frame whose
+        // stamp alone was knocked back by less than a frame (more and it is
+        // one offered again) is laid whole where the sound had reached, yet
+        // moved `next` only to where its stamp says it ends: the frame after
+        // it, carrying on where it belongs, looked like a hole that long and
+        // got silence for it. A broadcast's AC-3 or MP2 frame 22.8 ms back
+        // (a whole PES of them, MP2) put the rest of the range that much
+        // late, re-encoded; 11.4 ms for AAC. How far the sound laid down
+        // runs past `next` is measured at such a frame, and a hole of just
+        // that length after it, to the stamps' own rounding, is no hole.
+        // Any other hole is filled as it always was: lost TS packets leave
+        // frames pieced from a false sync, decoded at another rate and
+        // running on over the next one, and a frame lost after it -- a hole
+        // a few milliseconds off what ran past -- is a hole of its own.
+        // A frame in order is never stamped more than the slack behind
+        // `next`, so for every other one nothing changes.
+        let gap = lo - self.next;
+        let close = (tick.ceil() as i64).max(2);
+        let ran_past = self.over > 0 && (gap - self.over).abs() <= close;
+        // **And where whole frames were lost right after such a frame**, the
+        // hole is those frames and no more: what ran past is taken off it.
+        // Filled whole, the frame after the knocked one lost as well (a
+        // burst of damage takes both), the rest of the range was late by the
+        // knock, 11.4 ms for AAC and 22.8 for AC-3 or MP2, as before what ran
+        // past was measured. Only where what is left is whole frames, to
+        // the stamps' rounding: the run-on of a frame pieced from a false
+        // sync is no such length, and those holes are filled as they were.
+        let rest = gap - self.over;
+        let whole = self.over > 0 && n > 0 && rest > slack && (rest % n <= close || n - rest % n <= close);
+        if gap > slack && !ran_past {
+            let lay = if whole { rest } else { gap };
+            self.silence(lay as usize);
+            self.reach += lay;
         }
+        if ran_past || gap.abs() > close {
+            self.over = 0;
+        }
+        let knocked = self.next - lo > slack;
         self.next = self.next.max(hi);
         // A damaged frame decoded as some other number of channels than the
         // track has, in no order swresample can rematrix -- 53 of them, at a
@@ -1496,6 +1574,10 @@ impl Reencoder {
             Ok(src) => src,
             Err(_) if frame.channels() != audio.channels => {
                 self.silence((hi - lo) as usize);
+                self.reach += hi - lo;
+                if knocked {
+                    self.over = (self.reach - self.next).max(0);
+                }
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -1513,6 +1595,10 @@ impl Reencoder {
         let a = ((lo - first) as usize).min(have);
         let b = ((hi - first) as usize).min(have);
         take_samples(src, self.channels, &mut self.stage, (a, b));
+        self.reach += (b - a) as i64;
+        if knocked {
+            self.over = (self.reach - self.next).max(0);
+        }
         // And as integers, from the frame as it was decoded.
         if let Some(w) = self.wide.as_mut() {
             let at = self.stage[0].len() - (b - a);
@@ -1646,6 +1732,8 @@ impl Reencoder {
                 let skip = (-short * f64::from(self.sample_rate) / out).round() as i64;
                 self.opens = from.saturating_add(skip).min(to);
                 self.next = self.opens;
+                self.reach = self.opens;
+                self.over = 0;
             }
         }
     }

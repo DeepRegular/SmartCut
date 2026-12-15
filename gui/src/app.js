@@ -2235,7 +2235,13 @@ async function runIndex(clip) {
     // share cut short is not; see `alreadyDetected`), so it can be asked
     // again of the file as it is now.
     const nowStamp = typeof clip.info.stamp === "string" ? clip.info.stamp : null;
-    if (Number.isFinite(had) && ((hadStamp && nowStamp && hadStamp !== nowStamp) || Math.abs(clip.info.duration - had) > halfPictureOf(clip))) {
+    // Not again for a weight `recheckLength` has already found the file at
+    // over this walk (`staleFrom`), the length the same: what was asked
+    // since was asked of the file as it is now. Taken back here, a run's
+    // read of a touched file (`restamp`) threw away the answers asked again
+    // after the visit that found it moved.
+    const staled = !!clip.staleFrom && clip.staleFrom.walk === hadStamp && clip.staleFrom.now === nowStamp;
+    if (Number.isFinite(had) && ((hadStamp && nowStamp && hadStamp !== nowStamp && !staled) || Math.abs(clip.info.duration - had) > halfPictureOf(clip))) {
       staleAnswers(clip);
     }
     clip.state = "ready";
@@ -2376,14 +2382,20 @@ function recheckLength(clip) {
       // not of this recording. One stat, not a read.
       const stamp = stampOf(clip);
       if (!stamp) return;
+      // Against the weight it was last found at here (`staleFrom`), while
+      // the walk's is still the one it read: compared with the walk's alone,
+      // which only a read again renews, every later visit of a file that
+      // has not moved since took back the answers asked again of it.
+      const known = clip.staleFrom && clip.staleFrom.walk === stamp ? clip.staleFrom.now : stamp;
       let stamps = null;
       try {
         stamps = await invoke("clip_stamps", { paths: [clip.path] });
       } catch {
         return;
       }
-      if (!Array.isArray(stamps) || typeof stamps[0] !== "string" || stamps[0] === stamp) return;
+      if (!Array.isArray(stamps) || typeof stamps[0] !== "string" || stamps[0] === known) return;
       if (!clips.includes(clip) || clip.state !== "ready" || clip === editing || stampOf(clip) !== stamp) return;
+      clip.staleFrom = { walk: stamp, now: stamps[0] };
       staleAnswers(clip);
       paintRow(clip);
       paintButtons();
@@ -2484,6 +2496,18 @@ async function walkAgain(clip) {
   // is put back (`seenBefore`, `putBack`).
   const backSeen = clip === editing ? seenBefore : visit ? visit.seenBefore : undefined;
   if (back && Array.isArray(back.cuts)) lastCutOn({ edit: back, info: clip.info }, was, now, backSeen);
+  // And the visit's own end to run on from (`cutBefore`, a left visit's
+  // `cutFrom`), where it has none: the window, before its own walk, still
+  // has the row's last cut at `was` (its `ranTo`), and its next report puts
+  // it back there over the one this read ran on -- with no end of a walk
+  // (`seen`) to run it on again from. Left so, the visit's end found the
+  // cut at neither end, the run (the file weighed as read) wrote the grown
+  // tail under a cut to the end, and a project saved then lost it for good.
+  // Run on, as one out of a project is, when the visit ends (`cutFromBack`),
+  // and written as `cutEnd` meanwhile (`savedCutEnd`).
+  if (clip === editing) {
+    if (!Number.isFinite(cutBefore)) cutBefore = was;
+  } else if (visit && !Number.isFinite(visit.cutFrom)) visit.cutFrom = was;
   if (!lastCutOn(clip, was, now, clip.seen)) return true;
   paintRow(clip);
   paintTotals();
@@ -2553,7 +2577,7 @@ function cutFromBack(clip, from, gone = false) {
   const last = e.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity);
   const at = (end) => Number.isFinite(end) && end > 0 && Math.abs(last - end) <= halfPictureOf(clip);
   if (clip.state === "ready" && clip.info) {
-    if ((at(from) && lastCutOn(clip, from, clip.info.duration)) || seenOn(clip)) {
+    if ((at(from) && lastCutOn(clip, from, clip.info.duration, clip.seen)) || seenOn(clip)) {
       paintRow(clip);
       paintTotals();
     }
@@ -2594,7 +2618,16 @@ function cutEndOf(c) {
   const len = c.info ? c.info.duration : NaN;
   const last = c.edit.cuts.reduce((m, r) => Math.max(m, Number(r.b) || 0), 0);
   const half = halfPictureOf(c);
-  if (Number.isFinite(len) && len > 0 && Math.abs(last - len) <= half) return len;
+  // Not where the window saw the recording longer (`seen`): it ran a cut to
+  // the list's end on to its own as it opened, so one still ending there is
+  // a cut made there, which `lastCutOn` keeps (`sawMore`). Written as
+  // `cutEnd`, a project saved during or just after that visit ran it on to
+  // the end when opened again, over the grown part the window showed kept.
+  // Not a title read out of an image or a disc's playlist, whose two
+  // readings can stand a field apart (`seenOn`) and which nobody writes to.
+  const sawMore =
+    Number.isFinite(len) && Number.isFinite(c.seen) && c.seen > len + half && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path);
+  if (Number.isFinite(len) && len > 0 && Math.abs(last - len) <= half && !sawMore) return len;
   if (Number.isFinite(c.seen) && c.seen > 0 && !(c.seen <= len) && Math.abs(last - c.seen) <= half) return c.seen;
   return undefined;
 }
@@ -2608,7 +2641,15 @@ function cutEndOf(c) {
 function savedCutEnd(c) {
   if (c === editing && Number.isFinite(cutBefore) && c.edit && Array.isArray(c.edit.cuts) && c.edit.cuts.length) {
     const last = c.edit.cuts.reduce((m, r) => Math.max(m, Number(r.b) || 0), 0);
-    if (Math.abs(last - cutBefore) <= halfPictureOf(c)) return cutBefore;
+    const half = halfPictureOf(c);
+    // Judged as the visit's end judges it (`cutFromBack` -> `lastCutOn`): a
+    // window that saw the recording longer (`seen`) ran a cut to that end
+    // on as it opened, so one still ending there is a cut made there. Kept
+    // as `cutEnd`, the project opened again ran it on to the end -- a cut
+    // the window had shown with everything after it kept took the grown part
+    // (`cutBefore` set by a list's read again, `walkAgain`).
+    const sawMore = Number.isFinite(c.seen) && c.seen > cutBefore + half && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path);
+    if (Math.abs(last - cutBefore) <= half && !sawMore) return cutBefore;
   }
   return cutEndOf(c);
 }

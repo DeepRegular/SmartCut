@@ -430,6 +430,15 @@ struct Seen {
     hash: u64,
     grid: Grid,
     damaged: bool,
+    /// Where it is shown, in seconds from its range's opening (the picture
+    /// already up there counts from the opening, where the cut lays it),
+    /// past the ranges before it laid end to end: near where the output
+    /// has it. Taken in the recording's own seconds, the step from the last
+    /// picture of one range to the first of the next was the gap between
+    /// the ranges, and the source pictures a `--keep 1-4 --keep 6-9.5` of a
+    /// Theora `.mkv` repeated at the end of the first were paired with the
+    /// second's pictures. See `repeats` below.
+    t: f64,
 }
 
 /// Luma on a sparse grid: every fourth sample of every fourth line.
@@ -896,6 +905,9 @@ pub fn check_placed(
             heard.iter().enumerate().map(|(i, p)| held_in(p, i + 1 == n, stop)).collect::<Vec<_>>()
         });
         let source_side = scope.spawn(move || -> Result<()> {
+            // Where each range opens in the output, near enough: the ranges
+            // before it, end to end. See `Seen::t`.
+            let mut line = 0.0;
             for (src, ranges) in &owned {
                 // What the last range's look-back found in force, and where.
                 let mut known = None;
@@ -944,6 +956,7 @@ pub fn check_placed(
                             hash: picture_hash(frame),
                             grid: if grids { Grid::of(frame) } else { Grid::empty() },
                             damaged: damaged(frame),
+                            t: line + (t - *a).max(0.0),
                             copied: stretch.is_some(),
                             edge: stretch.is_some_and(|&(s, e)| t - s < near || e - t < near),
                         };
@@ -969,6 +982,9 @@ pub fn check_placed(
                     }
                     if gone || stop.load(Ordering::Relaxed) {
                         return Ok(());
+                    }
+                    if (*b - *a).is_finite() {
+                        line += (*b - *a).max(0.0);
                     }
                 }
             }
@@ -998,6 +1014,68 @@ pub fn check_placed(
                 report.first_unlike.get_or_insert(at);
             }
         };
+        // **A Theora output leaves out the pictures its encoder repeated.**
+        // libtheora codes a picture it finds unchanged as an empty packet,
+        // which the cut does not write into Matroska but adds to the picture
+        // before, and writes into Ogg as a still ([`crate::cut`]); paired one
+        // to one, the output was a picture short and every picture after
+        // the first such one was held to the source picture after its own: a
+        // correct `--keep 3-7` of a Theora `.ogv` read "59 written, 60
+        // expected ... lowest 2.4 dB" MISMATCH. So, Theora only, a source
+        // picture is taken as repeated into the output's picture before
+        // where the output's step to the next picture is nearer the source's
+        // step past it than to it, and it looks like that picture: the
+        // source picture after it is the one compared. The source time and
+        // output time of the last pair, the output's picture, and a source
+        // picture read ahead.
+        //
+        // **Only a picture the cut re-encoded.** A copied packet is written
+        // as it was read -- the demuxers hand over no empty one to copy --
+        // so a copied picture missing from the output is one the cut lost,
+        // whatever it looks like: in a slow fade the one before is well over
+        // [`LIKE_DB`] from it, and a `.mkv` cut with one copied picture
+        // taken out by hand read "203 written, 203 expected" OK.
+        //
+        // Into Matroska, which keeps each picture's own time, and into Ogg,
+        // whose pictures are timed by their count but whose every frame has
+        // a packet (see `stills` below), which makes the count the time.
+        let theora = video
+            .and_then(|i| ictx.stream(i))
+            .is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA);
+        // **An Ogg Theora output's stills are the picture before, held.** The
+        // cut writes every frame of an `.ogv`'s timeline, and each frame a
+        // picture is held over -- a recording's own hold, an encoder's
+        // repeat, the hold at the end -- as a [`crate::cut::theora_still`],
+        // which a decoder shows as the picture before again. Counted as
+        // pictures, an ordinary `--keep 0-7` of a Theora `.ogv` read "210
+        // written, 87 expected" MISMATCH. So they are not decoded or counted,
+        // and only say how long the picture before is up: the superblocks a
+        // still of this output codes, where it is one.
+        let ogg = ictx.format().name().split(',').any(|n| matches!(n.trim(), "ogg" | "ogv"));
+        let stills = video.filter(|_| theora && ogg).and_then(|i| {
+            let stream = ictx.stream(i)?;
+            let params = stream.parameters();
+            let extradata = unsafe {
+                let p = params.as_ptr();
+                if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                    return None;
+                }
+                std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+            };
+            crate::cut::theora_superblocks(extradata)
+        });
+        let is_still = |data: &[u8]| {
+            stills.is_some_and(|sb| {
+                crate::cut::theora_qis(data).is_some_and(|qis| data == crate::cut::theora_still(sb, &qis).as_slice())
+            })
+        };
+        // The last still's time, which the last picture is up to.
+        let mut still_last: Option<i64> = None;
+        let repeats = theora
+            && (stills.is_some() || ictx.format().name().split(',').any(|n| n.trim() == "matroska"));
+        let mut paired: Option<(f64, f64)> = None;
+        let mut last_out: Option<Grid> = None;
+        let mut ahead: Option<Seen> = None;
         let mut on_picture = |frame: &ff::frame::Video, report: &mut Report| {
             // The best guess where there is no presentation time: Matroska
             // holds VC-1 by its decode times alone, and every picture of one
@@ -1005,6 +1083,8 @@ pub fn check_placed(
             guessed |= frame.pts().is_none();
             let pts = frame.pts().or_else(|| frame.timestamp());
             let at = pts.map(|p| (p as f64 * v_tb - origin).max(0.0)).unwrap_or(0.0);
+            // The time without a picture this one ends, as counted into `gone`.
+            let mut counted = 0.0;
             if let Some(p) = pts {
                 first_pts = Some(first_pts.map_or(p, |f: i64| f.min(p)));
                 last_pts = Some(last_pts.map_or(p, |l: i64| l.max(p)));
@@ -1012,6 +1092,7 @@ pub fn check_placed(
                     let gap = (p - was) as f64 * v_tb;
                     if gap > 2.5 * gap_frame {
                         gone += gap - gap_frame;
+                        counted = gap;
                     }
                 }
                 if shown.is_none_or(|w| p > w) {
@@ -1024,7 +1105,53 @@ pub fn check_placed(
                 report.damaged += 1;
             }
             if report.compared {
-                if let Ok(seen) = rx.recv() {
+                let mut next = ahead.take().or_else(|| rx.recv().ok());
+                let out_at = frame.pts().map(|p| p as f64 * v_tb);
+                if let (true, Some((was_src, was_out)), Some(out_at), Some(mut this)) =
+                    (repeats, paired, out_at, next.take_if(|_| repeats && paired.is_some() && out_at.is_some()))
+                {
+                    let step_out = out_at - was_out;
+                    let mut taken = 0usize;
+                    loop {
+                        let one = this.t - was_src;
+                        if one <= 0.0 || step_out <= 0.0 {
+                            break;
+                        }
+                        let Ok(after) = rx.recv() else { break };
+                        let two = after.t - was_src;
+                        let repeated = !this.copied
+                            && two > one
+                            && (step_out - two).abs() < (step_out - one).abs()
+                            && last_out.as_ref().and_then(|g| g.psnr(&this.grid)).is_some_and(|db| db >= LIKE_DB);
+                        if repeated {
+                            this = after;
+                            taken += 1;
+                        } else {
+                            ahead = Some(after);
+                            break;
+                        }
+                    }
+                    // **The time those repeats are up is no gap.** The
+                    // picture before stands in for them, so the step to this
+                    // one is as long as they are: counted as time with no
+                    // picture, a near-still Theora `.ogv` cut in three ranges,
+                    // whose re-encoded heads the encoder repeated for 0.3 to
+                    // 0.47 s each, read "gaps: 1.467s with no picture"
+                    // MISMATCH, every picture in place. Only what they leave.
+                    if taken > 0 && counted > 0.0 {
+                        gone -= counted - gap_frame;
+                        let left = counted - gap_frame * (taken + 1) as f64;
+                        if left > 1.5 * gap_frame {
+                            gone += left;
+                        }
+                    }
+                    next = Some(this);
+                }
+                if let Some(seen) = next {
+                    if repeats {
+                        paired = out_at.map(|o| (seen.t, o));
+                        last_out = Some(Grid::of(frame));
+                    }
                     if let Some(d) = doubt.take() {
                         judged(d, Some(&seen.grid), report);
                     }
@@ -1101,6 +1228,12 @@ pub fn check_placed(
                 let Some(dec) = decoder.as_mut() else { continue };
                 if let Some(u) = untimed.as_mut() {
                     u.place(&mut packet, doubted);
+                }
+                if packet.data().is_some_and(is_still) {
+                    if let Some(p) = packet.pts() {
+                        still_last = Some(still_last.map_or(p, |l: i64| l.max(p)));
+                    }
+                    continue;
                 }
                 if dec.send_packet(&packet).is_err() {
                     // A packet the decoder turns away. Where the pictures are
@@ -1205,7 +1338,29 @@ pub fn check_placed(
         // is not going to be reported, and draining decoded the rest of
         // every range of the source before saying so.
         if report.compared && !stop.load(Ordering::Relaxed) && unread.is_none() {
-            while let Ok(seen) = rx.recv() {
+            // Those a Theora output repeated into its last picture (see
+            // `repeats`) first, as long as they look like it and were
+            // re-encoded, and as long as the last picture is still up where
+            // they come: a repeat stretches the picture before it in
+            // Matroska (its track's end says how far) and is a still in Ogg.
+            // A Theora `.mkv` whose last two re-encoded pictures were taken
+            // off by hand, its length 67 ms short and inside the slack, read
+            // "202 written, 202 expected" OK.
+            let up_to = if stills.is_some() {
+                last_pts.max(still_last).map(|l| l as f64 * v_tb + a_frame)
+            } else {
+                track_end(&ictx, video)
+            };
+            let mut tail = repeats;
+            for seen in ahead.take().into_iter().chain(std::iter::from_fn(|| rx.recv().ok())) {
+                tail &= !seen.copied
+                    && paired.zip(up_to).is_none_or(|((was_src, was_out), end)| {
+                        seen.t - was_src < end - was_out - a_frame / 2.0
+                    })
+                    && last_out.as_ref().and_then(|g| g.psnr(&seen.grid)).is_some_and(|db| db >= LIKE_DB);
+                if tail {
+                    continue;
+                }
                 report.expected += 1;
                 if seen.damaged {
                     report.damaged_in_source += 1;
@@ -1213,6 +1368,10 @@ pub fn check_placed(
             }
         } else {
             drop(rx);
+        }
+        // The stills after the last picture hold it up to the last of them.
+        if let (Some(s), Some(l)) = (still_last, last_pts) {
+            last_pts = Some(l.max(s));
         }
         // How long the last picture is up: a frame of the average, unless
         // the track says it holds it well past that -- a variable-rate cut
@@ -1984,6 +2143,9 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         let mut ends: Vec<Option<f64>> = vec![None; tracks.len()];
         // How far each track's packets have come, for where the read stops.
         let mut heard_to: Vec<f64> = vec![f64::NEG_INFINITY; tracks.len()];
+        // And the time of each track's packet before, which says whether a
+        // packet's own is damage: see where `heard_to` is raised.
+        let mut heard_last: Vec<Option<f64>> = vec![None; tracks.len()];
         // And the byte each track was last heard at, and how far the
         // pictures had come then: see where the read stops.
         let mut heard_at: Vec<(Option<isize>, f64)> = vec![(None, f64::NEG_INFINITY); tracks.len()];
@@ -2131,7 +2293,20 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 shown.push((t, t + if d > 0 { d as f64 * tb } else { fd }));
             } else if let Some(k) = tracks.iter().position(|&i| i == stream.index()) {
                 let Some(t) = packet.pts().map(|q| q as f64 * tb - start).or(ends[k]) else { continue };
-                heard_to[k] = heard_to[k].max(t);
+                // **Not by a packet whose time alone is damage**, stamped more
+                // than [`crate::index::STRAY`] past the packet before it: one
+                // AAC frame of a broadcast whose PES time was hit, 23 s on,
+                // made the track look as if it had come to the range's end,
+                // and where the sound is laid 1.7 s behind the pictures the
+                // read stopped before that end's sound -- allowed for as
+                // sound the recording lacks (0.65 s more), which would let a
+                // cut that lost that much pass. Only the one packet: the next
+                // is held to it, so a track back from a real pause counts from
+                // its second packet on.
+                if heard_last[k].is_none_or(|was| t <= was + crate::index::STRAY) {
+                    heard_to[k] = heard_to[k].max(t);
+                }
+                heard_last[k] = Some(t);
                 heard_at[k] = (Some(packet.position()).filter(|&p| p >= 0), reached);
                 if let Some(o) = open[k].take() {
                     if t > o {

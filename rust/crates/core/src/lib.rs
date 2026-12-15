@@ -1339,7 +1339,7 @@ fn avi_refusal(ictx: &ff::format::context::Input) -> Option<String> {
     if !input::is_avi(ictx) {
         return None;
     }
-    let s = crate::input::main_pictures(&ictx)?;
+    let s = crate::input::main_pictures(ictx)?;
     let params = s.parameters();
     let extradata = unsafe {
         let p = params.as_ptr();
@@ -3322,27 +3322,21 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
     /// A start below this is an encoder's delay, a frame or two, and the
     /// length is as near right either way as it always was.
     const LEAST_START: f64 = 0.5;
-    /// How much of the end of the file is read for its last blocks: seconds
-    /// of the fastest recording, and the cues and tags after them.
-    const TAIL: i64 = 4 << 20;
     if !(start >= LEAST_START && stated > start)
         || !ictx.format().name().split(',').any(|n| n.trim() == "matroska")
     {
         return None;
     }
     let mut tail = input::demux(url).ok()?;
-    let size = unsafe {
-        let pb = (*tail.as_ptr()).pb;
-        if pb.is_null() {
-            return None;
-        }
-        ff::ffi::avio_size(pb)
-    };
-    if size <= 0 {
-        return None;
-    }
+    // **Sought by time, past either end, and not by byte.** The last cue
+    // at or before the later of the two ends is the last GOP whichever it
+    // is, and the demuxer reads on from its cluster. A byte seek leaves the
+    // Matroska demuxer resyncing from the last place it knew, the head:
+    // the "tail" was the whole file, twice per open of a 47 MB recording.
+    let past = ((start + stated) * ff::ffi::AV_TIME_BASE as f64).round() as i64;
+    // SAFETY: the context is open and owned here; a sought read of it.
     unsafe {
-        if ff::ffi::av_seek_frame(tail.as_mut_ptr(), -1, (size - TAIL).max(0), ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
+        if ff::ffi::av_seek_frame(tail.as_mut_ptr(), -1, past, ff::ffi::AVSEEK_FLAG_BACKWARD) < 0 {
             return None;
         }
     }
@@ -3364,14 +3358,19 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
 /// the larger of a recording's video tracks ([`input::main_pictures`]'s
 /// choice by size), which need not run as long as the file. A screen share
 /// that joins a webcam's recording at 8 seconds, or stops at 12 of 20: a
-/// range asked for outside it is written only where it has pictures, the
-/// sound with it, and nothing said so. `None` for every other recording, and
+/// range asked for before it is written from its first picture, the sound
+/// with it; one asked for past it has its sound written on with the last
+/// picture held; and nothing said so. `None` for every other recording, and
 /// where the end cannot be read.
 ///
-/// The end is read: from the last entry point to the end of the file,
-/// packets of that track only, which on a track that runs to the end is the
-/// last GOP.
+/// The end is read: from the last entry point on, packets of that track,
+/// which on a track that runs to the end is the last GOP, and where it
+/// stopped early, until the other streams are ten seconds past it.
 pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
+    // Known from the open: every other recording is spared opening again.
+    if !src.video.chosen_by_size {
+        return None;
+    }
     let key = src.points.first()?.time;
     let last = src.points.last()?.time;
     let mut ictx = input::demux(&src.input.url).ok()?;
@@ -3402,23 +3401,60 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
             }
         }
     }
-    let from = ((last + src.start_time) / tb).floor() as i64;
+    // **A Matroska by the stream its cues are for**, which is the first
+    // video and seldom the larger: sought by a track with no cue of its own
+    // the demuxer read every cluster from the head to build one (9.5 MB of a
+    // 160 MB file a run). A second before the last entry point is before
+    // every packet of its GOP.
+    let (by, from) = if ictx.format().name().split(',').any(|n| n.trim() == "matroska") {
+        (-1, ((last - 1.0 + src.start_time).max(0.0) * ff::ffi::AV_TIME_BASE as f64).floor() as i64)
+    } else {
+        (index as i32, ((last + src.start_time) / tb).floor() as i64)
+    };
     // SAFETY: the context is open and owned here; a sought read of it.
     unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index as i32, from, ff::ffi::AVSEEK_FLAG_BACKWARD) < 0 {
+        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), by, from, ff::ffi::AVSEEK_FLAG_BACKWARD) < 0 {
             return None;
         }
     }
+    /// How far the other streams are read past the track's last packet
+    /// before it is taken to have stopped: far past any muxer's
+    /// interleaving, and short of the rest of a file whose larger track
+    /// stops minutes before its end (read to the end, a 155 MB recording
+    /// whose screen share stopped at 400 of 600 s cost 38 MB a run).
+    const STOPPED: f64 = 10.0;
     let mut end = f64::NEG_INFINITY;
+    let mut stopped = false;
+    // **Come there step by step, not leapt to.** A sound packet whose PES
+    // time alone was hit by the reception reads 23 s on (one bit), and the
+    // frames libav times from it after it with it; taken for the sound
+    // having gone on, it said the pictures had stopped at the last one
+    // read: a note on a recording that runs to its end. So each stream's
+    // run of packets no more than a second apart, and where it began: a
+    // stream counts only where its run began by the track's last packet.
+    const STEP: f64 = 1.0;
+    let mut runs: Vec<Option<(f64, f64)>> = vec![None; ictx.nb_streams() as usize];
     let mut reading = ictx.read_packets();
     for (s, p) in reading.by_ref() {
         if s.index() != index {
+            let Some(at) = p.dts().or(p.pts()) else { continue };
+            let t = at as f64 * f64::from(s.time_base()) - src.start_time;
+            let Some(run) = runs.get_mut(s.index()) else { continue };
+            let from = match *run {
+                Some((from, was)) if (t - was).abs() <= STEP => from,
+                _ => t,
+            };
+            *run = Some((from, t));
+            if end.is_finite() && t > end + STOPPED && from <= end + STEP {
+                stopped = true;
+                break;
+            }
             continue;
         }
         let Some(at) = p.pts().or(p.dts()) else { continue };
         end = end.max((at + p.duration().max(0)) as f64 * tb - src.start_time);
     }
-    if reading.finished().is_err() || !end.is_finite() || end <= first {
+    if (!stopped && reading.finished().is_err()) || !end.is_finite() || end <= first {
         return None;
     }
     Some((first, end))
@@ -3448,7 +3484,23 @@ pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<Stri
                 return None;
             }
             let (from, to) = (start.max(first), end.min(last));
-            let kept = if to > from { format!("keeps {}-{}", hms(from), hms(to)) } else { "keeps nothing".to_string() };
+            // **Only the head is cut to the pictures.** Before them the sound
+            // goes with them; after the last one the cut writes the sound on
+            // to the range's end, the last picture held, as at the end of
+            // any recording whose sound outlasts its pictures. Said as
+            // "keeps 9-12" of a range 9-16 of a screen share that stopped at
+            // 12, a file of seven seconds of sound was called three.
+            let kept = if end > last + SLACK && !src.audios.is_empty() {
+                if to > from {
+                    format!("keeps pictures {}-{} and sound {}-{}", hms(from), hms(to), hms(from), hms(end))
+                } else {
+                    format!("keeps no pictures of its own, only sound {}-{}", hms(from), hms(end))
+                }
+            } else if to > from {
+                format!("keeps {}-{}", hms(from), hms(to))
+            } else {
+                "keeps nothing".to_string()
+            };
             Some(format!(
                 "note: the pictures cut ({}x{}, the larger of the recording's video tracks) run only from {} to {}, so range {}-{} {kept}",
                 src.video.width,

@@ -6516,6 +6516,18 @@ async fn detect_quiet_at(
 /// a TrueHD track with an AC-3 track folded into it, both on the one PID and
 /// both handed over separately by the demuxer -- so switching that track off
 /// has to switch off both halves of it, which is what asking by PID means.
+/// [`smartcut_core::ranges_past_the_pictures`] of `src` as the cut writes
+/// it: where it keeps no sound (`heard` false), as of a recording that has
+/// none, which is what the cut then is.
+fn past_the_pictures(src: &Source, ranges: &[(f64, f64)], heard: bool) -> Vec<String> {
+    if heard || src.audios.is_empty() {
+        return smartcut_core::ranges_past_the_pictures(src, ranges);
+    }
+    let mut unheard = src.clone();
+    unheard.audios.clear();
+    smartcut_core::ranges_past_the_pictures(&unheard, ranges)
+}
+
 fn streams_to_drop(
     src: &Source,
     by_index: Option<Vec<usize>>,
@@ -7025,10 +7037,14 @@ async fn export(
         // And what it can say now: ranges reaching past the pictures that
         // are cut, which the sound alone is not held to. See
         // [`smartcut_core::ranges_past_the_pictures`].
+        // Of the sound the cut keeps: with the row's sound switched off, a
+        // note saying "and sound A-C" was given of a file that has none.
+        let dropped = streams_to_drop(&src, drop_streams, drop_pids.clone());
+        let heard = src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
         let notes = std::sync::Arc::new(Mutex::new(if sound_only {
             Vec::new()
         } else {
-            smartcut_core::ranges_past_the_pictures(&src, &ranges)
+            past_the_pictures(&src, &ranges, heard)
         }));
         locked(&REPLANNED).remove(&output);
         let opts = smartcut_core::CutOptions {
@@ -7072,7 +7088,7 @@ async fn export(
                 Some("sup") => smartcut_core::cut::Subtitles::Sup,
                 _ => smartcut_core::cut::Subtitles::Pgs,
             },
-            drop_streams: streams_to_drop(&src, drop_streams, drop_pids.clone()),
+            drop_streams: dropped,
             // A DVD's subtitles are named by their substream id, which is
             // what the chooser sends: they have no stream index to be named
             // by. See `smartcut_core::SubpictureInfo`.
@@ -7692,7 +7708,24 @@ async fn export_joined(
         // Whether the cut is written by the plans above. See [`REPLANNED`].
         let replanned = std::sync::Arc::new(std::sync::OnceLock::new());
         // What the run can only say once the file is written. See [`Exported`].
-        let notes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        // And, as `export` says it, each recording's ranges reaching past
+        // the pictures that are cut: a join cuts every reel to its own
+        // pictures as a single cut does, and for a join nothing was said: a
+        // range of a recording whose screen share stops early was written
+        // in the joined file as `export` notes it, without the note.
+        // Of the sound the joined file keeps, which is the master's: with
+        // all of it switched off there is none in any recording's stretch.
+        let dropped = streams_to_drop(reels[master].src, by_index, by_pid.clone());
+        let heard = reels[master].src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
+        let notes = std::sync::Arc::new(Mutex::new(if sound_only {
+            Vec::new()
+        } else {
+            sources
+                .iter()
+                .zip(&clips)
+                .flat_map(|(src, clip)| past_the_pictures(src, &clip.ranges, heard))
+                .collect()
+        }));
         locked(&REPLANNED).remove(&output);
         let opts = smartcut_core::CutOptions {
             audio_mode: if audio_reencode.unwrap_or(false) {
@@ -7723,7 +7756,7 @@ async fn export_joined(
             // The master's own, since the master is the reel the output is
             // declared from and the only one whose stream indices mean
             // anything to it.
-            drop_streams: streams_to_drop(reels[master].src, by_index, by_pid.clone()),
+            drop_streams: dropped,
             // A DVD's subtitles by their substream id, as `export` takes
             // them: left out here, the ones the chooser switched off on the
             // master were written into the joined file all the same.
