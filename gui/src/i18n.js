@@ -1007,6 +1007,8 @@ const CATALOG = {
     "fit.audioRate": "サンプリング周波数",
     "fit.audioChannels": "チャンネル数",
     "fit.audioTracks": "音声トラック数",
+    // A join reel whose stream record is not the master's (no values).
+    "fit.record": "スライス数や Theora の量子化テーブルなどのストリームの設定",
     "out.allCutNote": "{clip} — すべてカットされています。書き出すものがありません",
     "out.allCutStage": "すべてカットされています",
     "out.allCut": "すべてカットされています",
@@ -1054,6 +1056,15 @@ const CATALOG = {
     "out.doneKeyframes": " / キーフレーム {n} 個",
     "out.joined": "{n} 本を \"{name}\" にまとめました",
     "out.av1Whole": "\"{name}\" は再エンコードした部分とコピーした部分で AV1 の設定が食い違い、MP4 には設定を 1 つしか書けないため、映像をすべて再エンコードしました",
+    // A Theora file whose setup header (quantisers, Huffman tables) is not
+    // the one the encoder writes -- every picture written afresh -- or a
+    // joined recording's that is not the master's (that recording only).
+    "out.theoraWhole":
+      "\"{name}\" は、Theora の量子化テーブルがエンコーダーのものと違う映像を含むため、コピーした部分と再エンコードした部分を 1 つのファイルに収められず、コピーする予定だった映像も再エンコードしました",
+    // A joined recording whose stream record is not the master's (Ut Video,
+    // FFV1): that recording written afresh.
+    "out.joinedWhole":
+      "\"{name}\" は、結合したクリップのうち映像の設定が基準クリップと違うものをコピーできなかったため、そのクリップの映像を再エンコードしました",
     "out.writingCrossings": "\"{name}\" を出力中: 継ぎ目 {n} か所（計 {secs} 秒）を再エンコードします…",
     "out.summary": "{done} / {all} 本を出力しました{failed}{aborted}　経過 {elapsed}",
     "out.summaryFailed": "　失敗 {n} 本",
@@ -1521,10 +1532,16 @@ const CATALOG = {
       "範囲 {from}〜{to} は{kept}",
     "engine.picturesSpanKept": " {a}〜{b} だけを書き出します",
     "engine.picturesSpanNone": "何も書き出しません",
+    // Wholly past it with no sound kept: that last picture is written once,
+    // a frame long, and not held over the range.
+    "engine.picturesSpanLast": "最後の映像 1 フレームだけを書き出します",
     // A range running past the last picture of a track that stops early:
     // the sound goes on to the range's end over the last picture.
     "engine.picturesSpanSound": "映像 {a}〜{b} と音声 {c}〜{d} を書き出します",
-    "engine.picturesSpanSoundOnly": "音声 {c}〜{d} だけを書き出します（この範囲に映像はありません）",
+    // Wholly past it: what is written is that last picture, held over the
+    // range's sound -- one picture, so not "sound alone".
+    "engine.picturesSpanSoundOnly":
+      "映像の最後のフレームを表示したまま、音声 {c}〜{d} を書き出します（この範囲に映像はありません）",
     "engine.restampLeft":
       "注意: {path} の到着時刻（.m2ts の各パケットの時刻）は書き直せなかったので、書き出したときのままです（{why}）",
     "engine.vc1Matroska":
@@ -2481,6 +2498,7 @@ const CATALOG = {
     "fit.audioRate": "sample rate",
     "fit.audioChannels": "channels",
     "fit.audioTracks": "audio tracks",
+    "fit.record": "stream settings such as slices or Theora quantiser tables",
     "out.allCutNote": "{clip} — everything has been cut, so there is nothing to write",
     "out.allCutStage": "Everything has been cut",
     "out.allCut": "Everything has been cut",
@@ -2523,6 +2541,10 @@ const CATALOG = {
     "out.doneKeyframes": " / {n} keyframe{n?s}",
     "out.joined": "{n} clips written into \"{name}\"",
     "out.av1Whole": "\"{name}\": the re-encoded and the copied parts would carry different AV1 settings and an MP4 holds only one, so all of its video was re-encoded",
+    "out.theoraWhole":
+      "\"{name}\": a recording's Theora quantiser tables are not the encoder's, so its copied and re-encoded pictures could not share one file, and the video that was to be copied was re-encoded too",
+    "out.joinedWhole":
+      "\"{name}\": a joined clip's video settings differ from the master clip's, so it could not be copied and its video was re-encoded",
     "out.writingCrossings": "Writing \"{name}\": {n} crossing{n?s} written afresh, {secs}s of it…",
     "out.summary": "{done} of {all} written{failed}{aborted}   elapsed {elapsed}",
     "out.summaryFailed": "   {n} failed",
@@ -2987,6 +3009,7 @@ const CATALOG = {
       "so range {from}-{to} {kept}",
     "engine.picturesSpanKept": "keeps {a}-{b}",
     "engine.picturesSpanNone": "keeps nothing",
+    "engine.picturesSpanLast": "keeps only the last picture (one frame)",
     "engine.picturesSpanSound": "keeps pictures {a}-{b} and sound {c}-{d}",
     "engine.picturesSpanSoundOnly": "keeps no pictures of its own, only sound {c}-{d}",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
@@ -3185,7 +3208,7 @@ const ENGINE = [
     (m) => ({ path: m[1] }),
   ],
   [
-    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing|pictures (\S+)-(\S+) and sound (\S+)-(\S+)|no pictures of its own, only sound (\S+)-(\S+))$/,
+    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing|pictures (\S+)-(\S+) and sound (\S+)-(\S+)|no pictures of its own, only sound (\S+)-(\S+)|only the last picture \(one frame\))$/,
     "engine.picturesSpan",
     (m) => ({
       size: m[1],
@@ -3193,7 +3216,8 @@ const ENGINE = [
       last: m[3],
       from: m[4],
       to: m[5],
-      // Which of the four the engine said: "keeps A-B", "keeps nothing", and
+      // Which of the five the engine said: "keeps A-B", "keeps nothing",
+      // "keeps only the last picture (one frame)" (wholly past it, no sound), and
       // past the last picture of a track that stops early, "keeps pictures
       // A-B and sound C-D" or "keeps no pictures of its own, only sound C-D".
       kept: m[6]
@@ -3202,7 +3226,9 @@ const ENGINE = [
           ? t("engine.picturesSpanSound", { a: m[8], b: m[9], c: m[10], d: m[11] })
           : m[12]
             ? t("engine.picturesSpanSoundOnly", { c: m[12], d: m[13] })
-            : t("engine.picturesSpanNone"),
+            : /only the last picture \(one frame\)$/.test(m[0])
+              ? t("engine.picturesSpanLast")
+              : t("engine.picturesSpanNone"),
     }),
   ],
   [

@@ -4499,9 +4499,10 @@ struct FitInfo {
 /// that. Without this the screen showed a seam or two, or said the whole clip
 /// was being copied losslessly, over a run that was re-encoding an hour.
 ///
-/// The judgement lives in `smartcut_core::conform` and only there, so that
-/// what the window says and what the engine does cannot differ: this is the
-/// window asking the same function `cut_into` asks.
+/// The judgement lives in `smartcut_core::conform` and
+/// `smartcut_core::record_unlike` and only there, so that what the window
+/// says and what the engine does cannot differ: this is the window asking
+/// the same functions `cut_into` asks.
 #[tauri::command]
 async fn join_fit(
     paths: Vec<String>,
@@ -4534,21 +4535,37 @@ async fn join_fit(
                 } else {
                     conform::fit(shape, src)
                 };
+                // **And a clip written afresh for its record** (Ut Video /
+                // FFV1 slices, a Theora setup header), which `cut_into` also
+                // conforms though it is the master's shape: asked only of
+                // `conform`, an ffmpeg `.ogv` joined with a GStreamer one was
+                // shown as copied losslessly over a run that re-encoded it
+                // whole. Its mismatch carries no values to set side by side:
+                // `record`, the two left empty.
+                let unlike = n != master && smartcut_core::record_unlike(shape, src).is_some();
                 FitInfo {
                     path: paths[n].clone(),
-                    video: fit.video,
+                    video: fit.video || unlike,
                     audio: fit.audio.iter().any(|&a| a),
                     mismatches: if n == master {
                         Vec::new()
                     } else {
-                        conform::compare(shape, src)
+                        let mut said: Vec<MismatchInfo> = conform::compare(shape, src)
                             .iter()
                             .map(|m| MismatchInfo {
                                 what: m.what.slug().to_string(),
                                 master: m.master.clone(),
                                 theirs: m.theirs.clone(),
                             })
-                            .collect()
+                            .collect();
+                        if unlike {
+                            said.push(MismatchInfo {
+                                what: "record".to_string(),
+                                master: String::new(),
+                                theirs: String::new(),
+                            });
+                        }
+                        said
                     },
                 }
             })
@@ -6509,13 +6526,6 @@ async fn detect_quiet_at(
     .await
 }
 
-/// Which of a recording's streams to leave out, from the two ways of naming
-/// one.
-///
-/// A PID can name more than one stream. A Blu-ray's lossless sound arrives as
-/// a TrueHD track with an AC-3 track folded into it, both on the one PID and
-/// both handed over separately by the demuxer -- so switching that track off
-/// has to switch off both halves of it, which is what asking by PID means.
 /// [`smartcut_core::ranges_past_the_pictures`] of `src` as the cut writes
 /// it: where it keeps no sound (`heard` false), as of a recording that has
 /// none, which is what the cut then is.
@@ -6528,6 +6538,13 @@ fn past_the_pictures(src: &Source, ranges: &[(f64, f64)], heard: bool) -> Vec<St
     smartcut_core::ranges_past_the_pictures(&unheard, ranges)
 }
 
+/// Which of a recording's streams to leave out, from the two ways of naming
+/// one.
+///
+/// A PID can name more than one stream. A Blu-ray's lossless sound arrives as
+/// a TrueHD track with an AC-3 track folded into it, both on the one PID and
+/// both handed over separately by the demuxer -- so switching that track off
+/// has to switch off both halves of it, which is what asking by PID means.
 fn streams_to_drop(
     src: &Source,
     by_index: Option<Vec<usize>>,

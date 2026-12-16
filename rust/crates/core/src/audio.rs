@@ -1541,7 +1541,7 @@ impl Reencoder {
         // frames pieced from a false sync, decoded at another rate and
         // running on over the next one, and a frame lost after it -- a hole
         // a few milliseconds off what ran past -- is a hole of its own.
-        // A frame in order is never stamped more than the slack behind
+        // A frame in order is never stamped a quarter of a frame behind
         // `next`, so for every other one nothing changes.
         let gap = lo - self.next;
         let close = (tick.ceil() as i64).max(2);
@@ -1564,7 +1564,25 @@ impl Reencoder {
         if ran_past || gap.abs() > close {
             self.over = 0;
         }
-        let knocked = self.next - lo > slack;
+        // Inside the slack as well, from a quarter of a frame back to under a
+        // whole one, where the sound laid down stands exactly at `next`: an
+        // MP2 frame 11.4 ms back with the PES after it lost left the rest of
+        // the range that much late. Clear of the stamps' own rounding
+        // (`close`) and of the few samples a phone's clock wanders either way.
+        //
+        // **Neither that, nor the end drawn in below, for Vorbis.** Its frames
+        // are as long as the blocks they overlap, and libav stamps them from
+        // the block sizes: at 16-32 kHz a clean `.ogv` has short blocks half
+        // a block behind a `next` the sound stands at, and blocks 448 samples
+        // back past the slack, with the frames after them carrying on from
+        // there -- and the end drawn in by what that left in `over` cut the
+        // range short, by up to 14 ms, and the next range that much early,
+        // where 0.9.13 laid it right. Nothing knocks a Vorbis stamp (no
+        // broadcast carries it), so it is taken as 0.9.13 took it.
+        let blocks = audio.codec == "vorbis";
+        let back = self.next - lo;
+        let knocked =
+            back > slack || (!blocks && back > close && 4 * back > n && back < n && self.reach == self.next);
         self.next = self.next.max(hi);
         // A damaged frame decoded as some other number of channels than the
         // track has, in no order swresample can rematrix -- 53 of them, at a
@@ -1593,7 +1611,16 @@ impl Reencoder {
         // than was asked for cannot index past its buffers.
         let have = src.samples();
         let a = ((lo - first) as usize).min(have);
-        let b = ((hi - first) as usize).min(have);
+        let mut b = ((hi - first) as usize).min(have);
+        // **Not past the window's end where the sound runs past `next`.**
+        // The frame is clamped to the window by its stamp, but a knocked one
+        // (and the frames after it in the same PES) is laid at `reach`: the
+        // MP2 of a .ts knocked 22.8 ms back in the last frames of a range
+        // ran up to that far past its end, and under the 20 ms `align`
+        // takes back, the next range was that much late to its own end.
+        if !blocks && (knocked || self.over > 0) {
+            b = b.min(a + (window.1 - self.reach).max(0) as usize);
+        }
         take_samples(src, self.channels, &mut self.stage, (a, b));
         self.reach += (b - a) as i64;
         if knocked {
@@ -3064,6 +3091,26 @@ pub fn boundary_patches(
                 ""
             },
         );
+        return Ok(out);
+    }
+    // **Nor Vorbis, though its encoder opens.** Its frames are blocks of two
+    // lengths overlapping the frames either side, and the encoder here takes
+    // its sound 64 samples at a time and blocks it as it likes: no frame it
+    // writes stands in for one of the recording's (`patch_run` never finds a
+    // run of the encoder's length), so the boundaries land on whole frames,
+    // as they always did. Said where a fade was asked for: the note below
+    // said so only while the encoder did not open (8-24 kHz in a .mkv or
+    // .webm, 88.2/96 kHz), and once it opened at its own default (see
+    // `plan_audio` in [`crate::cut`]) the fade was left off without a word.
+    if params.id() == ff::codec::Id::VORBIS {
+        if fades.iter().any(|(a, b)| *a > 0.0 || *b > 0.0) {
+            crate::note_once(
+                "note: VORBIS audio is copied, boundaries and all: a frame the encoder here \
+                 writes cannot stand in for one of the recording's. The fade asked for at the \
+                 seams is not on it either."
+                    .to_string(),
+            );
+        }
         return Ok(out);
     }
     // Said with the two notes below as with the two above: a track nothing

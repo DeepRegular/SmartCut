@@ -1347,6 +1347,14 @@ fn run() -> Result<()> {
             bail!("--preview writes a JPEG, not {path}: name it .jpg, or use --still for a .png or .bmp");
         }
     }
+    // `-o -` is no file: the muxers cannot write a cut to standard output
+    // (it is sought back into), and the run went as far as opening and
+    // planning the recording -- minutes on a long broadcast -- to end on a
+    // bare "-: Invalid argument". (`--analyze` writes nothing, and with
+    // `-o -` printed its plan as it always had.)
+    if stopping_at.is_none() && !analyze && output.as_deref() == Some("-") {
+        bail!("-o -: a cut is written into a file and not onto standard output: name a file");
+    }
     // A file that holds sound and nothing else, named for a cut with
     // pictures in it. The muxer turned the pictures down only once the file
     // had been created, with "Invalid argument", and a file already under
@@ -4676,9 +4684,6 @@ fn container_takes(out: &str, codec: &str) -> Result<()> {
     Ok(())
 }
 
-/// A number that names no track that can be dropped would drop nothing,
-/// and the run would go ahead as though it had been obeyed. `shaped_like` is
-/// the recording the output is shaped like, whose numbers these are.
 /// [`smartcut_core::ranges_past_the_pictures`] of `src` as the run writes
 /// it: where it keeps no sound (`heard` false), as of a recording that has
 /// none, which is what the cut then is.
@@ -4691,6 +4696,9 @@ fn past_the_pictures(src: &smartcut_core::Source, ranges: &[(f64, f64)], heard: 
     smartcut_core::ranges_past_the_pictures(&unheard, ranges)
 }
 
+/// A number that names no track that can be dropped would drop nothing,
+/// and the run would go ahead as though it had been obeyed. `shaped_like` is
+/// the recording the output is shaped like, whose numbers these are.
 fn drop_streams_named(shaped_like: &smartcut_core::Source, drop_streams: &[usize]) -> Result<()> {
     let droppable = |n: usize| {
         shaped_like.audios.iter().any(|a| a.stream_index == n)

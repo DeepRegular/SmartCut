@@ -1883,7 +1883,17 @@ fn take_range(
         // clusters to a block libavformat cannot parse -- 826 of 915 frames of
         // sound, the first two seconds gone, where the cut with pictures had them
         // all. See [`sought_at_head`].
-        let landing = (range.0 - 0.5).max(0.0);
+        //
+        // **Two seconds for FLAC in Ogg.** libavformat stamps the packets after
+        // an Ogg seek from where it was asked to land until the next page
+        // tells it the granule (FFmpeg's pages are a second long): FLAC frames
+        // stamped 3852 samples off for eleven frames. A range opening inside
+        // that stretch was laid from those stamps, and every range after the
+        // first of a sound-only file of an `.ogv` with FLAC in it came out
+        // 28-45 ms late, where the cut with pictures had it right. Vorbis
+        // and Opus are stamped from their own packets, and are read as ever.
+        let lead = if track.codec == "flac" && ictx.format().name() == "ogg" { 2.0 } else { 0.5 };
+        let landing = (range.0 - lead).max(0.0);
         if landing > 0.0 && by_track {
             let ts = ((landing + src.start_time) / track.time_base) as i64;
             let index = std::os::raw::c_int::try_from(track.stream_index).unwrap_or(-1);

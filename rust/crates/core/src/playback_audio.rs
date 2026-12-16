@@ -1753,7 +1753,12 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
                     continue;
                 }
                 let t = pts as f64 * audio.time_base - src.start_time;
-                let dur = frame.samples() as f64 / audio.sample_rate.max(1) as f64;
+                // At the frame's own rate, as `feed_from` counts it: a frame
+                // of another rate than the track states lasts its own length,
+                // and counted at the track's it ended early or late -- a frame
+                // reaching into the window taken for one wholly before it.
+                let own = if frame.rate() > 0 { frame.rate() } else { audio.sample_rate.max(1) };
+                let dur = frame.samples() as f64 / f64::from(own);
                 // **Not ended by one frame whose stamp alone is past the
                 // window** (see [`stray_stamp`]): the frame after it, back
                 // inside, says the sound goes on, as `feed_from` asks it at a

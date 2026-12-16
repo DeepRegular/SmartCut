@@ -794,6 +794,16 @@ impl Source {
     }
 }
 
+/// Whether a join writes `reel` afresh for its record -- Ut Video / FFV1
+/// slices, a Theora setup header -- though [`conform::fit`] finds it the
+/// master's shape, and the reason as the engine's note gives it. The same
+/// question `cut_into` asks (see `cut::record_unlike`), for a window that
+/// says beforehand what a join will do. Opens both recordings, and only for
+/// those three codecs.
+pub fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
+    cut::record_unlike(master, reel)
+}
+
 /// How to name one track where a person will read it.
 ///
 /// `pid 0x1100` off a transport stream, `stream 1` out of anything else. The
@@ -1126,6 +1136,7 @@ pub(crate) fn video_context(
 ) -> Result<ff::codec::context::Context> {
     let xvid = cut::xvid_mpeg_quant(&params);
     let fields_and_b = cut::mpeg4_interlaced_with_b(&params);
+    let theora = matches!(params.id(), ff::codec::Id::THEORA | ff::codec::Id::VP3 | ff::codec::Id::VP4);
     let mut ctx = ff::codec::context::Context::from_parameters(params)?;
     // **The crop the stream states, to the pixel.** Without this flag
     // libavcodec rounds a crop on the LEFT down to what keeps the planes
@@ -1151,7 +1162,17 @@ pub(crate) fn video_context(
     // its own wrong pictures, and `--verify` called copies that one thread
     // decodes bit for bit like the recording "re-encoded". A recording of
     // any other shape keeps every core.
-    if fields_and_b {
+    // **Theora (and VP3) on one thread too.** libavcodec 7.1's frame
+    // threads hand a frame's dequantisation over by comparing each of its
+    // quantisers with the previous frame's SECOND (vp3.c
+    // vp3_update_thread_context, `s1->qps[1]`; put right after 7.1), so where
+    // the quantisers change from frame to frame -- libtheora's rate control,
+    // the seams written here -- a thread decoded with the matrices of
+    // another frame: a Theora reel conformed into an H.264 join came out with
+    // 13 pictures under 30 dB, as many as the machine had cores decided.
+    // Theora has no slice threads, so this is one thread; it is cheap. VP4
+    // is decoded by the same code (vp3.c) and handed over the same way.
+    if fields_and_b || theora {
         unsafe {
             (*ctx.as_mut_ptr()).thread_type = ff::ffi::FF_THREAD_SLICE as i32;
         }
@@ -3335,20 +3356,31 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
     // the "tail" was the whole file, twice per open of a 47 MB recording.
     let past = ((start + stated) * ff::ffi::AV_TIME_BASE as f64).round() as i64;
     // SAFETY: the context is open and owned here; a sought read of it.
-    unsafe {
-        if ff::ffi::av_seek_frame(tail.as_mut_ptr(), -1, past, ff::ffi::AVSEEK_FLAG_BACKWARD) < 0 {
-            return None;
+    let sought = unsafe { ff::ffi::av_seek_frame(tail.as_mut_ptr(), -1, past, ff::ffi::AVSEEK_FLAG_BACKWARD) >= 0 };
+    /// Where the blocks read from here on end, on the file's own clock;
+    /// `None` where none is read or the read fails.
+    fn ends(ictx: &mut input::Demux) -> Option<f64> {
+        let mut end = f64::NEG_INFINITY;
+        let mut reading = ictx.read_packets();
+        for (s, p) in reading.by_ref() {
+            let Some(at) = p.pts().or(p.dts()) else { continue };
+            end = end.max((at + p.duration().max(0)) as f64 * f64::from(s.time_base()));
         }
+        (reading.finished().is_ok() && end.is_finite()).then_some(end)
     }
-    let mut end = f64::NEG_INFINITY;
-    let mut reading = tail.read_packets();
-    for (s, p) in reading.by_ref() {
-        let Some(at) = p.pts().or(p.dts()) else { continue };
-        end = end.max((at + p.duration().max(0)) as f64 * f64::from(s.time_base()));
-    }
-    if reading.finished().is_err() || !end.is_finite() {
-        return None;
-    }
+    // **Or from the head, where the last GOP gives nothing.** A last cue
+    // whose cluster cannot be read -- one damaged sector over its start, or
+    // a file with its cues in front cut short before it -- reads no block,
+    // and the stated end was taken for a length again: a 24 s recording
+    // called 7.5 hours, the next one joined that far on. Read whole, as
+    // 0.9.12 did, only there.
+    let end = match sought.then(|| ends(&mut tail)).flatten() {
+        Some(end) => end,
+        None => {
+            drop(tail);
+            ends(&mut input::demux(url).ok()?)?
+        }
+    };
     // Nearer the stated figure than the start plus it: an end.
     ((end - stated).abs() < start / 2.0).then_some(stated - start)
 }
@@ -3386,6 +3418,7 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
     // broadcast opens on the tail of a GOP whose key went out before the
     // recording began, and that is no track starting late. Read from the
     // head up to the first entry point.
+    let matroska = ictx.format().name().split(',').any(|n| n.trim() == "matroska");
     let mut first = key;
     {
         let mut reading = ictx.read_packets();
@@ -3406,10 +3439,42 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
     // the demuxer read every cluster from the head to build one (9.5 MB of a
     // 160 MB file a run). A second before the last entry point is before
     // every packet of its GOP.
-    let (by, from) = if ictx.format().name().split(',').any(|n| n.trim() == "matroska") {
-        (-1, ((last - 1.0 + src.start_time).max(0.0) * ff::ffi::AV_TIME_BASE as f64).floor() as i64)
+    let own = (index as i32, ((last + src.start_time) / tb).floor() as i64);
+    let (by, from) = if matroska {
+        // ...unless the first track's cues stop before that: where it is the
+        // smaller and stops early, its last cue is its stop, and the demuxer
+        // parsed every cluster from there to the end for a later one, then
+        // read them again. There by the track's own cues (ffmpeg and mkvmerge
+        // cue every video track), at its last entry point: what it parses on
+        // is its last GOP. The cues are parsed by a first seek, to the head,
+        // which costs only them.
+        let near = ((last - 1.0 + src.start_time).max(0.0) * ff::ffi::AV_TIME_BASE as f64).floor() as i64;
+        // SAFETY: the context is open and owned here; its streams are read.
+        let own_cued = unsafe {
+            let ctx = ictx.as_mut_ptr();
+            let st = *(*ctx).streams.add(index);
+            // Always: the read up to the first entry point has put that
+            // stretch's keys in the index already, and those are no cues.
+            let head = (src.start_time.max(0.0) * ff::ffi::AV_TIME_BASE as f64).floor() as i64;
+            ff::ffi::av_seek_frame(ctx, -1, head, ff::ffi::AVSEEK_FLAG_BACKWARD);
+            let d = ff::ffi::av_find_default_stream_index(ctx);
+            let first_short = d >= 0 && d as usize != index && {
+                let ds = *(*ctx).streams.add(d as usize);
+                let n = ff::ffi::avformat_index_get_entries_count(ds);
+                let e = if n > 0 { ff::ffi::avformat_index_get_entry(ds, n - 1) } else { std::ptr::null() };
+                let dtb = f64::from((*ds).time_base.num) / f64::from((*ds).time_base.den.max(1));
+                // Its last cue at or before where it is sought: parsed on.
+                !e.is_null() && ((*e).timestamp as f64 * dtb) <= near as f64 / ff::ffi::AV_TIME_BASE as f64
+            };
+            first_short && ff::ffi::avformat_index_get_entries_count(st) > 0
+        };
+        if own_cued {
+            own
+        } else {
+            (-1, near)
+        }
     } else {
-        (index as i32, ((last + src.start_time) / tb).floor() as i64)
+        own
     };
     // SAFETY: the context is open and owned here; a sought read of it.
     unsafe {
@@ -3433,6 +3498,25 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
     // run of packets no more than a second apart, and where it began: a
     // stream counts only where its run began by the track's last packet.
     const STEP: f64 = 1.0;
+    // **Unless the file says the track runs on.** A screen share captured
+    // only where it changes holds one picture as long as nothing moves: a
+    // gap of fifteen seconds after its last key read as a stop, and every
+    // whole cut of a file whose pictures run to its end was said to keep
+    // only sound after 105 s of 130. Where the track's own length
+    // ([`input::lasts`]: a Matroska's DURATION tag, an MP4's track
+    // duration) runs more than a second past what was read, the read goes on
+    // to the end, as 0.9.12's did. The figure is taken as it is, not
+    // rebased: a `-copyts` file's is an end on its own clock, too long here,
+    // and only costs that read. Read to the end, a track that did stop is
+    // found to all the same: the stop only spares the rest of the file.
+    // A transport stream states no length of its own (libav fills one in
+    // from the file's) and is read as before; so is every other container.
+    let stated_run = if matroska || ictx.format().name().split(',').any(|n| n.trim() == "mp4") {
+        input::lasts(&ictx, &ictx.stream(index)?)
+    } else {
+        None
+    };
+    let runs_on = |end: f64| stated_run.is_some_and(|run| run > end + STEP);
     let mut runs: Vec<Option<(f64, f64)>> = vec![None; ictx.nb_streams() as usize];
     let mut reading = ictx.read_packets();
     for (s, p) in reading.by_ref() {
@@ -3445,7 +3529,7 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
                 _ => t,
             };
             *run = Some((from, t));
-            if end.is_finite() && t > end + STOPPED && from <= end + STEP {
+            if end.is_finite() && t > end + STOPPED && from <= end + STEP && !runs_on(end) {
                 stopped = true;
                 break;
             }
@@ -3498,6 +3582,12 @@ pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<Stri
                 }
             } else if to > from {
                 format!("keeps {}-{}", hms(from), hms(to))
+            } else if start >= last {
+                // Wholly past the last picture with no sound kept: the cut
+                // still writes that picture, once, a frame long (a range
+                // 15-18 of a share that stopped at 12, its sound off). Not
+                // nothing, and not held over the range either.
+                "keeps only the last picture (one frame)".to_string()
             } else {
                 "keeps nothing".to_string()
             };

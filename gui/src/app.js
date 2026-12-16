@@ -609,6 +609,12 @@ async function edit(clip) {
   // And its last cut, where the visit left it at the end the row was saved
   // with; see `cutFromBack`.
   if (left && clips.includes(left)) cutFromBack(left, leftVisits.get(left.id).cutFrom);
+  // And what that visit's flat passes found, as `editor-closed` reads it for
+  // the row the window closes on: run in the window over an answer no longer
+  // taken as answered (`staleAnswers`), which a report does not replace, the
+  // row left for another went on offering the pass until a later visit of
+  // it closed the window.
+  if (left && clips.includes(left)) restoreFlat(left);
   // And whether its recording is still the one the row read; see `recheckLength`.
   if (left && clips.includes(left)) recheckLength(left);
   // A lane in flight on this very clip is left alone. It used to be stopped
@@ -958,6 +964,12 @@ if (listen) {
     // A cut to the window's end, where the list has read the recording
     // longer since (`seenOn`): the list's copy runs on, as the run writes it.
     if (!walkOwed) seenOn(clip);
+    // And one to the end the visit holds (`heldOn`): every report before
+    // the window's walk puts the cut back there, the one sent while the
+    // next row's open hangs (`shown`) included, which no visit end follows.
+    // Also while the walk is owed (a cut by hand on a .ts before the walk):
+    // a run already under way writes the row as this report leaves it.
+    heldOn(clip);
     // The last report of a visit the window has left: its last cut, where
     // that visit left it at the end the row was saved with (`cutFromBack`).
     if (visit && !walkOwed) cutFromBack(clip, visit.cutFrom);
@@ -1131,9 +1143,13 @@ if (listen) {
 
   // A row put back as a visit found it: its edit, its commercial answer where
   // a finding had taken it, and the mark that says it has been edited.
-  const putBack = (clip, was, wasEdited, owed, plays = false, seen = clip.seen) => {
+  const putBack = (clip, was, wasEdited, owed, plays, seen) => {
     clip.edit = was;
-    // And the end of the timeline that edit was made on (`seenBefore`).
+    // And the end of the timeline that edit was made on (`seenBefore`) --
+    // none, where the visit began with none: a default here kept the
+    // visit's own (a grown recording's) for a row first visited then, and
+    // the cut to the old end put back met a `seen` past it (`sawMore`) and
+    // was not run on.
     clip.seen = seen;
     // And the playlist's cuts, owed again where they were when the visit
     // began; see `leftVisits`.
@@ -2225,7 +2241,9 @@ async function runIndex(clip) {
     if (Number.isFinite(clip.cutFrom)) {
       const from = clip.cutFrom;
       clip.cutFrom = undefined;
-      lastCutOn(clip, from, clip.info.duration);
+      // Judged by the window's timeline where a visit has given one
+      // (`seen`), as `cutFromBack` judged it when it held the end here.
+      lastCutOn(clip, from, clip.info.duration, clip.seen);
     }
     if (Number.isFinite(had)) lastCutOn(clip, had, clip.info.duration, clip.seen);
     // A row read again because its file changed (grown, replaced in place):
@@ -2248,6 +2266,9 @@ async function runIndex(clip) {
     // And one to the end of the editor's timeline, where this walk read the
     // recording longer than the window did; see `seenOn`.
     seenOn(clip);
+    // And one to the end the visit holds for it (`heldOn`), where the window
+    // is on it before its own walk: no report may come after this lands.
+    heldOn(clip);
     clip.progress = 1;
     clip.phase = indexNote(clip);
     if (clip.info.pictures) {
@@ -2367,12 +2388,13 @@ function recheckLength(clip) {
     }
     const was = clip.outline;
     if (!now || !Number.isFinite(now.duration)) return;
-    // No look to compare with: this one is the row's from now on.
-    if (!was || !Number.isFinite(was.duration)) {
-      clip.outline = now;
-      return;
-    }
-    if (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames) {
+    // No look to compare with: this one is the row's from now on. Still
+    // weighed below, as the same look is: a walk again forgets the look
+    // (`walkAgain`), and a recording replaced in place after that kept
+    // its answers greyed as answered until the visit after this one.
+    const first = !was || !Number.isFinite(was.duration);
+    if (first) clip.outline = now;
+    if (first || (Math.abs(now.duration - was.duration) < 1e-6 && now.frames === was.frames)) {
       // The same look over a file weighed otherwise now (`info.stamp`): a
       // recording replaced in place by another of the same length. Not read
       // again here -- the run reads every row whose weight moved
@@ -2583,8 +2605,16 @@ function cutFromBack(clip, from, gone = false) {
     }
     return;
   }
-  if (at(from)) clip.cutFrom = from;
-  else if (at(clip.seen) && !/\.iso[\\/]|@\d+-\d+$/i.test(clip.path)) clip.cutFrom = clip.seen;
+  // Not a cut to `from` where the window saw the recording longer (`seen`):
+  // its walk ran a cut to that end on as it landed (`ranTo`), so one still
+  // ending there is a cut made there, which the ready branch above keeps
+  // (`sawMore` in `lastCutOn`). Held as `cutFrom`, the list's walk ran it on
+  // to the end, over the grown part the window showed kept (and a project
+  // saved meanwhile wrote it as `cutEnd`).
+  const disc = /\.iso[\\/]|@\d+-\d+$/i.test(clip.path);
+  const sawMore = Number.isFinite(clip.seen) && Number.isFinite(from) && clip.seen > from + halfPictureOf(clip) && !disc;
+  if (at(from) && !sawMore) clip.cutFrom = from;
+  else if (at(clip.seen) && !disc) clip.cutFrom = clip.seen;
 }
 
 /// A row the list has read longer than the editor's timeline ended
@@ -2601,6 +2631,24 @@ function seenOn(clip) {
   if (/\.iso[\\/]|@\d+-\d+$/i.test(clip.path)) return false;
   if (!(i.duration > clip.seen + halfPictureOf(clip))) return false;
   return lastCutOn(clip, clip.seen, i.duration);
+}
+
+/// A row a visit holds an end to run its last cut on from (`cutBefore` for
+/// the row on screen, a left visit's `cutFrom`: a project's `cutEnd` taken
+/// at the open, or the list's old length where its read again landed during
+/// the visit, `walkAgain`), whose last cut still ends there: the window,
+/// before its own walk, reports it there, and only the visit's end
+/// (`cutFromBack`) and a save (`savedCutEnd`) ran it on. A run during the
+/// visit, and a report sent while the next row's open hangs (`shown`, no
+/// visit end, and nothing for a save either), wrote the grown tail under a
+/// cut to the end. Run on to the list's length now, as the visit's end
+/// would; a cut made there in a window that saw more is kept (`sawMore`).
+/// Whether it moved.
+function heldOn(clip) {
+  if (!clip || clip.state !== "ready" || !clip.info) return false;
+  const held = clip === editing ? cutBefore : leftVisits.has(clip.id) ? leftVisits.get(clip.id).cutFrom : undefined;
+  if (!Number.isFinite(held)) return false;
+  return lastCutOn(clip, held, clip.info.duration, clip.seen);
 }
 
 /// The length a row's last cut is written down as running to the end of
@@ -8865,7 +8913,14 @@ function whyOf(fit, video = true) {
   if (!fit) return "";
   return fit.mismatches
     .filter((m) => SOUND_MISMATCH.includes(m.what) !== video)
-    .map((m) => t("fit.line", { what: t(`fit.${m.what}`), master: m.master, theirs: m.theirs }))
+    // A reel conformed for its stream record (`record`: Ut Video / FFV1
+    // slices, a Theora setup header) has no value to put either side of
+    // the arrow: just what differs.
+    .map((m) =>
+      m.master || m.theirs
+        ? t("fit.line", { what: t(`fit.${m.what}`), master: m.master, theirs: m.theirs })
+        : t(`fit.${m.what}`),
+    )
     .join(t("sep"));
 }
 
@@ -10612,6 +10667,23 @@ function engineTold(told) {
   return { whole: !!told, left: [] };
 }
 
+/// Said where the engine wrote `out` by other plans than it was handed
+/// (`engineTold`'s `whole`), by the codec of `master` -- the row whose
+/// stream the file is written as (the only row of a single cut): every
+/// reason the engine has is that stream's. AV1: a cut into MP4 written again
+/// with every picture re-encoded. Theora: a master whose setup header is not
+/// the encoder's (a GStreamer-made .ogv: every picture written afresh), or a
+/// joined recording's that is not the master's (that recording re-encoded).
+/// Else a joined recording whose stream record is not the master's (Ut
+/// Video, FFV1). Said as the AV1 one, a Theora or Ut Video file was told its
+/// AV1 settings differed; asked of every row of a join, an AV1 master
+/// joined with a Theora clip was told about Theora tables.
+function sayReplanned(master, out) {
+  const codec = String((master && master.info && master.info.codec) || "").toLowerCase();
+  const key = codec === "theora" ? "out.theoraWhole" : codec === "av1" ? "out.av1Whole" : "out.joinedWhole";
+  sayNote(key, { name: nameOf(out) });
+}
+
 /// A row's detail with those notes after it, each said in the language in
 /// force where it is one the catalogue knows (`engineSays`).
 function withLeft(detail, left) {
@@ -10748,7 +10820,7 @@ async function writeJoined(list) {
     sayNote("out.joined", { n: list.length, name: nameOf(out) });
     // Said after the line above, which would otherwise take its place: the
     // engine wrote the file by other plans than the plan line showed.
-    if (whole) sayNote("out.av1Whole", { name: nameOf(out) });
+    if (whole) sayReplanned(master, out);
     for (const line of left) sayRaw(line);
     return true;
   } catch (e) {
@@ -11271,7 +11343,7 @@ async function startExport() {
       // whichever one the last progress report happened to fall short of.
       followWrite(1);
       const { whole, left } = engineTold(told);
-      if (whole) sayNote("out.av1Whole", { name: nameOf(out) });
+      if (whole) sayReplanned(clip, out);
       let extra = "";
       // A disc carries its chapter points in its own playlist, which is
       // where a player looks for them; a file beside the stream would be the

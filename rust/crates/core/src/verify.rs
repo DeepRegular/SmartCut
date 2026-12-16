@@ -439,6 +439,9 @@ struct Seen {
     /// Theora `.mkv` repeated at the end of the first were paired with the
     /// second's pictures. See `repeats` below.
     t: f64,
+    /// Whether it decodes to the very picture handed on before it: what a
+    /// Theora still of the recording's own is (see `stills` below).
+    same: bool,
 }
 
 /// Luma on a sparse grid: every fourth sample of every fourth line.
@@ -649,8 +652,24 @@ pub fn check_placed(
     // question is not transitive (a clip silent about its colours fits one
     // that says bt709 and one that says bt470bg, which do not fit each
     // other), and the cut asks it of the master, which need not be first.
+    //
+    // **And clips whose record is not the master's** -- Ut Video / FFV1
+    // slices, a Theora setup header -- which the cut writes afresh on the
+    // master's frames as it does a clip of another shape
+    // ([`crate::cut::record_unlike`]): held to their recordings' pictures, a
+    // GStreamer `.ogv` master joined with an ffmpeg-made reel that has holds
+    // read "690 written, 645 expected" and MISMATCH on a right output. The
+    // two opens that asks are paid only by those three codecs -- and asked
+    // of each clip against the first, not of every pair: where every pair
+    // fits all are one codec, and records alike are byte for byte alike,
+    // which is transitive. Asked of every pair, a join of 20 FFV1 or Theora
+    // recordings opened them 380 times (an `.ogv` read 96 MB more for it),
+    // and a recording joined to itself is its own record.
     let shaped_alike = pieces.iter().enumerate().all(|(i, a)| {
         pieces[i + 1..].iter().all(|b| !crate::conform::fit(a.src, b.src).video)
+    }) && pieces.split_first().is_none_or(|(a, rest)| {
+        rest.iter()
+            .all(|b| a.src.path == b.src.path || crate::cut::record_unlike(a.src, b.src).is_none())
     });
     report.compared = compare != Compare::Nothing && video.is_some() && !pieces.is_empty() && shaped_alike;
     // Held to the plans only where the pictures are compared as pictures:
@@ -908,6 +927,8 @@ pub fn check_placed(
             // Where each range opens in the output, near enough: the ranges
             // before it, end to end. See `Seen::t`.
             let mut line = 0.0;
+            // The last picture handed on, for `Seen::same`.
+            let mut was: Option<u64> = None;
             for (src, ranges) in &owned {
                 // What the last range's look-back found in force, and where.
                 let mut known = None;
@@ -950,10 +971,14 @@ pub fn check_placed(
                     let end = if *to_the_end { f64::INFINITY } else { *b - eps };
                     let mut stops = Stops::new(*a - eps, end, fd, least);
                     let to = if asked { f64::INFINITY } else { *b };
-                    let hand = |t: f64, frame: &ff::frame::Video| {
+                    let mut hand = |t: f64, frame: &ff::frame::Video| {
                         let stretch = copies.iter().find(|&&(s, e)| t >= s - 1e-4 && t < e - 1e-4);
+                        let hash = picture_hash(frame);
+                        let same = was == Some(hash);
+                        was = Some(hash);
                         let seen = Seen {
-                            hash: picture_hash(frame),
+                            hash,
+                            same,
                             grid: if grids { Grid::of(frame) } else { Grid::empty() },
                             damaged: damaged(frame),
                             t: line + (t - *a).max(0.0),
@@ -1048,9 +1073,10 @@ pub fn check_placed(
         // repeat, the hold at the end -- as a [`crate::cut::theora_still`],
         // which a decoder shows as the picture before again. Counted as
         // pictures, an ordinary `--keep 0-7` of a Theora `.ogv` read "210
-        // written, 87 expected" MISMATCH. So they are not decoded or counted,
-        // and only say how long the picture before is up: the superblocks a
-        // still of this output codes, where it is one.
+        // written, 87 expected" MISMATCH. So they are not counted -- bar the
+        // recording's own, copied (see `on_picture`) -- and only say how long
+        // the picture before is up: the superblocks a still of this output
+        // codes, where it is one.
         let ogg = ictx.format().name().split(',').any(|n| matches!(n.trim(), "ogg" | "ogv"));
         let stills = video.filter(|_| theora && ogg).and_then(|i| {
             let stream = ictx.stream(i)?;
@@ -1076,7 +1102,46 @@ pub fn check_placed(
         let mut paired: Option<(f64, f64)> = None;
         let mut last_out: Option<Grid> = None;
         let mut ahead: Option<Seen> = None;
-        let mut on_picture = |frame: &ff::frame::Video, report: &mut Report| {
+        // **And in Ogg only where a still holds that picture over them.**
+        // The cut writes one for every frame a picture is held over there
+        // (see `stills` above), and a picture the output has lost leaves a
+        // gap in the granules and no still: taken in as a repeat wherever it
+        // looked like the one before, an `.ogv` cut of a slow fade with one
+        // re-encoded picture taken out by hand read "203 written, 203
+        // expected" OK. Matroska has no such sign -- a repeat that comes
+        // after the picture before has been written is left out, a gap like
+        // any other -- and is read as before. Where the last picture is up
+        // to, on the output's clock: a frame past it or its last still.
+        let mut up_until: Option<f64> = None;
+        let mut on_picture = |frame: &ff::frame::Video, report: &mut Report, still: bool| {
+            // **A still is passed over -- unless the recording has it too.**
+            // A copy of an `.ogv` this cut wrote holds that file's own stills,
+            // each its own picture to the source side's decoder (the picture
+            // before again, bit for bit), and copied as they are: passed over
+            // here, a correct `--keep 0-7` of such a file, every packet the
+            // recording's, read "87 written, 210 expected" MISMATCH. So a
+            // still is the source's next picture where that one is copied,
+            // repeats the picture before it bit for bit, and comes at the
+            // still's own time; any other is a hold or a repeat of this
+            // output's, passed over as before.
+            if still {
+                let peek = ahead.take().or_else(|| if report.compared { rx.recv().ok() } else { None });
+                let out_at = frame.pts().map(|p| p as f64 * v_tb);
+                let own = peek.as_ref().is_some_and(|s| {
+                    s.copied
+                        && s.same
+                        && paired.zip(out_at).is_none_or(|((was_src, was_out), o)| {
+                            ((o - was_out) - (s.t - was_src)).abs() < a_frame / 2.0
+                        })
+                });
+                ahead = peek;
+                if !own {
+                    if let Some(o) = out_at {
+                        up_until = Some(up_until.map_or(o + a_frame, |u: f64| u.max(o + a_frame)));
+                    }
+                    return;
+                }
+            }
             // The best guess where there is no presentation time: Matroska
             // holds VC-1 by its decode times alone, and every picture of one
             // comes out of the decoder without a pts.
@@ -1120,9 +1185,22 @@ pub fn check_placed(
                         let Ok(after) = rx.recv() else { break };
                         let two = after.t - was_src;
                         let repeated = !this.copied
+                            && (stills.is_none() || up_until.is_some_and(|u| was_out + one < u - a_frame / 2.0))
                             && two > one
                             && (step_out - two).abs() < (step_out - one).abs()
-                            && last_out.as_ref().and_then(|g| g.psnr(&this.grid)).is_some_and(|db| db >= LIKE_DB);
+                            && last_out.as_ref().and_then(|g| g.psnr(&this.grid)).is_some_and(|db| db >= LIKE_DB)
+                            // **Nor into a copied picture this one is not.** A
+                            // copy comes out bit for bit, so where the picture
+                            // after is copied the output's picture is it or
+                            // it is not: an `.ogv` screen recording cut in four
+                            // ranges, whose last range opens on one re-encoded
+                            // picture after the range before was held a still
+                            // longer, had that picture taken for a repeat and
+                            // the copied key after it paired with the
+                            // re-encoded one -- "144 written, 143 expected ...
+                            // 21 of 21 copied frames differ" MISMATCH on a
+                            // right cut (0.9.12 read it OK).
+                            && (!after.copied || picture_hash(frame) == after.hash);
                         if repeated {
                             this = after;
                             taken += 1;
@@ -1151,6 +1229,7 @@ pub fn check_placed(
                     if repeats {
                         paired = out_at.map(|o| (seen.t, o));
                         last_out = Some(Grid::of(frame));
+                        up_until = out_at.map(|o| o + a_frame);
                     }
                     if let Some(d) = doubt.take() {
                         judged(d, Some(&seen.grid), report);
@@ -1229,11 +1308,14 @@ pub fn check_placed(
                 if let Some(u) = untimed.as_mut() {
                     u.place(&mut packet, doubted);
                 }
-                if packet.data().is_some_and(is_still) {
+                // Decoded all the same, which shows the picture before again
+                // and changes nothing a decoder keeps, so that `on_picture`
+                // can pair it with a still of the recording's own.
+                let still = packet.data().is_some_and(is_still);
+                if still {
                     if let Some(p) = packet.pts() {
                         still_last = Some(still_last.map_or(p, |l: i64| l.max(p)));
                     }
-                    continue;
                 }
                 if dec.send_packet(&packet).is_err() {
                     // A packet the decoder turns away. Where the pictures are
@@ -1242,13 +1324,14 @@ pub fn check_placed(
                     // packet of a recording damaged there, which is not
                     // counted as damage on that side either. Counted here only
                     // where nothing else would notice.
-                    if !report.compared {
+                    if !report.compared && !still {
                         report.damaged += 1;
                     }
                     continue;
                 }
                 while dec.receive_frame(&mut frame).is_ok() {
-                    on_picture(&frame, &mut report);
+                    let from_still = still && frame.pts() == packet.pts();
+                    on_picture(&frame, &mut report, from_still);
                 }
             } else if let Some(k) = sounds.iter().position(|s| s.0 == i) {
                 let s = &mut sounds[k];
@@ -1316,7 +1399,7 @@ pub fn check_placed(
         if let Some(dec) = decoder.as_mut() {
             let _ = dec.send_eof();
             while dec.receive_frame(&mut frame).is_ok() {
-                on_picture(&frame, &mut report);
+                on_picture(&frame, &mut report, false);
             }
         }
         for s in sounds.iter_mut() {
@@ -2095,14 +2178,28 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
     };
     // Where the first entry point is: see [`Held::ahead`].
     let entered = src.points.first().map_or(0.0, |q| q.time);
+    // **Nor a range the cut planned no picture for**: one thinner than a
+    // picture, which the planner drops ([`crate::plan`]) and the cut writes
+    // nothing of. Counted as the picture up where it opens, a slide show cut
+    // `--keep 0.561-16.817 --keep 21.075-21.09` into `.ogv` -- the second
+    // range 15 ms inside a hold -- was held to that picture as its last, not
+    // to the first range's hold, and read "14.667s of pictures, 16.284s in
+    // the source" MISMATCH on the same pictures `--keep 0.561-16.817` reads
+    // OK with. Only where the caller handed the plans: a range that no plan
+    // with a segment overlaps.
+    let planned = |a: f64, b: f64| {
+        p.plans.is_empty() || p.plans.iter().any(|q| !q.segments.is_empty() && q.t_in < b && q.t_out > a)
+    };
     // The last range that asks for anything, which is where the output ends
     // when `p` is its last piece.
-    let final_range = p.ranges.iter().rposition(|&(a, b)| b.partial_cmp(&a.max(0.0)) == Some(std::cmp::Ordering::Greater));
+    let final_range = p.ranges.iter().rposition(|&(a, b)| {
+        b.partial_cmp(&a.max(0.0)) == Some(std::cmp::Ordering::Greater) && planned(a.max(0.0), b)
+    });
     let mut sought: Option<crate::input::Demux> = None;
     for (r, &(a, b)) in p.ranges.iter().enumerate() {
         let a = a.max(0.0);
         // Also a range whose end is not a number.
-        if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
+        if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) || !planned(a, b) {
             continue;
         }
         // From the head as it was opened, which loses nothing ahead of the

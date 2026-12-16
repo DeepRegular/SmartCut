@@ -2427,7 +2427,25 @@ impl Writer {
     /// is then made one frame long. See [`OggTheora`].
     fn ogg_fill(&mut self, packet: &mut ff::Packet) -> Result<()> {
         let Some(ogg) = self.ogg_theora.as_ref() else { return Ok(()) };
-        let (Some(tick), Some(pts)) = (ogg.tick, packet.pts()) else { return Ok(()) };
+        let (Some(tick), Some(mut pts)) = (ogg.tick, packet.pts()) else { return Ok(()) };
+        // **Never on a frame already filed.** A granule counts frames, one
+        // a packet, and a demuxer reads each packet's time back from the
+        // page's granule by counting packets: two on one frame put every
+        // packet before them on the page a frame early. A range of a
+        // variable recording can open half a frame off the output's grid
+        // (its place is the range before's end, in the source's own
+        // spacing), and rounded to Ogg's frames its first two pictures came
+        // to one: `--keep 3.671-10.906 --keep 13.482-17.820 --keep
+        // 19.803-20.804` of a variable .mkv read the third range back 70 to
+        // 117 ms early, its frame counts going back. The picture takes the
+        // next frame instead, less than a frame on from where it was.
+        //
+        // See `on_frames` in [`cut_into`] for where such ranges open.
+        if let Some(next) = ogg.next.filter(|&next| pts < next) {
+            pts = next;
+            packet.set_pts(Some(pts));
+            packet.set_dts(Some(pts));
+        }
         if let Some(at) = ogg.next {
             self.ogg_stills(packet.stream(), at, pts)?;
         }
@@ -2442,6 +2460,31 @@ impl Writer {
             ogg.qis = qis;
         }
         Ok(())
+    }
+
+    /// An output frame of Ogg Theora in the units pictures are placed in,
+    /// where it is a whole number of them. See `cut_into`.
+    fn ogg_frame_units(&self) -> Option<i64> {
+        let tick = self.ogg_theora.as_ref()?.tick?;
+        let (our, out) = (self.our_tb, self.out_tb);
+        if our.numerator() <= 0 || out.denominator() <= 0 || self.field_ticks <= 0 {
+            return None;
+        }
+        // `tick` output ticks, in units of `field_ticks` of ours.
+        let num = i128::from(tick) * i128::from(out.numerator()) * i128::from(our.denominator());
+        let den = i128::from(out.denominator()) * i128::from(our.numerator()) * i128::from(self.field_ticks);
+        (den > 0 && num % den == 0).then(|| i64::try_from(num / den).ok()).flatten().filter(|&f| f > 0)
+    }
+
+    /// Whether a recording stamped in `time_base` (seconds) stamps its
+    /// pictures in whole frames of the Ogg Theora being written: an `.ogv`,
+    /// which counts in them. A Matroska recording counts in milliseconds,
+    /// which a frame of 30 a second is not a whole number of.
+    fn ogg_stamps_in_frames(&self, time_base: f64) -> bool {
+        let Some(tick) = self.ogg_theora.as_ref().and_then(|o| o.tick) else { return false };
+        let frame = tick as f64 * f64::from(self.out_tb);
+        let n = frame / time_base;
+        time_base > 0.0 && n.is_finite() && n >= 1.0 - 1e-9 && (n - n.round()).abs() < 1e-6
     }
 
     /// Stills up until the last picture's end. See [`OggTheora`].
@@ -5256,9 +5299,9 @@ fn take_graphics(
 /// afresh in the master's shape they are what they were: both codecs are
 /// lossless. What is said in the note, or `None` where the reel's record
 /// decodes its pictures as the master's does.
-fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
+pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
     let codec = master.video.codec.as_str();
-    if reel.video.codec != codec || !matches!(codec, "utvideo" | "ffv1") {
+    if reel.video.codec != codec || !matches!(codec, "utvideo" | "ffv1" | "theora") {
         return None;
     }
     let record = |s: &Source| -> Option<Vec<u8>> {
@@ -5283,12 +5326,90 @@ fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
             Some("the Ut Video record (slices, compression or interlacing) differs")
         }
         "ffv1" if ours != theirs => Some("the FFV1 record (slices, coder or tables) differs"),
+        // The setup header: the loop filter's limits, the quantisers and the
+        // Huffman tables, the last of the three headers in either form the
+        // record comes in. Every libtheora since 1.1 writes the same one, so
+        // ordinary joins are untouched; a reel whose encoder wrote others
+        // (older libtheora, tables set by hand) and decoded by the master's
+        // comes out wrong -- a made reel with only its loop-filter limits
+        // changed came out 50 dB off its own pictures.
+        "theora" if theora_setup(&ours) != theora_setup(&theirs) => {
+            Some("the Theora setup header (quantisers or Huffman tables) differs")
+        }
         _ => None,
     }
 }
 
+/// A Theora record's setup header, from its marker to the record's end
+/// (the setup header comes last); `None` where there is none to read. See
+/// [`record_unlike`].
+fn theora_setup(extradata: &[u8]) -> Option<&[u8]> {
+    let at = extradata.windows(7).position(|w| w == b"\x82theora")?;
+    extradata.get(at..)
+}
+
+/// **The tables a Theora seam is written with, where they are not the
+/// recording's.** A Theora picture is decoded by the quantisers and Huffman
+/// tables of the stream's setup header, and the output has one: the
+/// recording's, kept with its copied pictures. libavcodec's encoder always
+/// writes libtheora's own, and GStreamer's `theoraenc` writes VP3's (it
+/// asks libtheora for VP3 compatibility), as encoders of the libtheora 1.0
+/// days did -- so every re-encoded picture of a cut of such an `.ogv` was
+/// decoded by tables it was not coded with: a `--keep 2.3-7.7` of one came
+/// out 22 dB off at its re-encoded head, and `--verify` said MISMATCH. The
+/// encoder cannot be handed the recording's tables, so where anything is
+/// re-encoded the whole cut is, under the encoder's header. The encoder's
+/// setup header, or `None` where the master is not Theora, nothing is
+/// re-encoded, or the two agree (every ffmpeg- and libtheora-1.1-made
+/// recording: its cuts are as they were).
+fn theora_seam_setup(src: &Source, plans: &[Vec<RangePlan>], opts: &CutOptions) -> Option<Vec<u8>> {
+    if src.video.codec != "theora"
+        || !plans.iter().flatten().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode)
+    {
+        return None;
+    }
+    let (ictx, index) = open_input(&src.input.url).ok()?;
+    let params = ictx.stream(index)?.parameters();
+    // SAFETY: the stream's own record, read while its demuxer is open.
+    let ours = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return None;
+        }
+        theora_setup(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))?.to_vec()
+    };
+    let encoder = open_encoder(&src.video, default_bit_rate(src), &params, opts, &Signalling::default()).ok()?;
+    // SAFETY: the encoder's own record, read while it is open.
+    let theirs = unsafe {
+        let e = encoder.as_ptr();
+        if (*e).extradata.is_null() || (*e).extradata_size <= 0 {
+            return None;
+        }
+        theora_setup(std::slice::from_raw_parts((*e).extradata, (*e).extradata_size as usize))?.to_vec()
+    };
+    (ours != theirs).then_some(theirs)
+}
+
+/// A Theora record with `setup` for its setup header, in the record's own
+/// form -- each header after a two-byte length (as libavformat reads an Ogg
+/// file), or Xiph lacing (Matroska), where the last header's length is the
+/// rest; `None` where it is in neither.
+fn with_theora_setup(record: &[u8], setup: &[u8]) -> Option<Vec<u8>> {
+    let at = record.windows(7).position(|w| w == b"\x82theora")?;
+    let old = record.len() - at;
+    let mut out = record[..at].to_vec();
+    if record.starts_with(&[0, 42]) && at >= 2 && usize::from(u16::from_be_bytes([record[at - 2], record[at - 1]])) == old {
+        let len = u16::try_from(setup.len()).ok()?;
+        out[at - 2..at].copy_from_slice(&len.to_be_bytes());
+    } else if record.first() != Some(&2) {
+        return None;
+    }
+    out.extend_from_slice(setup);
+    Some(out)
+}
+
 fn open_input(path: &str) -> Result<(crate::input::Demux, usize)> {
-    let ictx = crate::input::demux(&path)?;
+    let ictx = crate::input::demux(path)?;
     let index = crate::input::main_pictures(&ictx)
         .ok_or_else(|| anyhow!("no video stream"))?
         .index();
@@ -10429,24 +10550,41 @@ fn set_theora_key_shift(extradata: &mut [u8], shift: u32) {
 /// that recording as a key, and a GStreamer seek anywhere into its first 20
 /// seconds showed the picture at 20 seconds. `fits` says which reels are
 /// written whole; see [`cut_into`].
+///
+/// **And as wide as the longest run of pictures the plan puts after a key**
+/// -- a single recording's too. A stretch this program re-encodes has a key
+/// at its head and none for up to 600 pictures, and a copied stretch is
+/// as far apart on the output's timeline as libav read its keys, which
+/// after a hold it misread (see [`OggTheora`]) is further than the
+/// recording's own count allows: an `.ogv` made with keys 64 apart cut to
+/// a range with no key in it, re-encoded whole as 75 pictures, filed its
+/// 65th as a key, and a GStreamer seek into the range's last 0.4 s showed
+/// no picture; a screen recording's copied pictures after a long still
+/// did the same. See [`key_run_bits`]. A cut whose runs fit the record's
+/// count keeps it, byte for byte.
 fn ogg_key_shift(
     params: &ff::codec::Parameters,
     reels: &[Reel],
+    plans: &[Vec<RangePlan>],
     master: usize,
     fits: &[crate::conform::Fit],
 ) -> Option<u32> {
-    if params.id() != ff::codec::Id::THEORA || reels.len() < 2 {
+    if params.id() != ff::codec::Id::THEORA {
         return None;
     }
     // SAFETY: the master's record, read while its parameters are held.
-    let ours = unsafe {
+    let record = unsafe {
         let p = params.as_ptr();
         if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
             return None;
         }
-        theora_key_shift(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))?
+        std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
     };
-    let mut wanted = ours;
+    let ours = theora_key_shift(record)?;
+    let mut wanted = ours.max(key_run_bits(record, reels, plans, master, fits));
+    if reels.len() < 2 {
+        return (wanted > ours && wanted < 31).then_some(wanted);
+    }
     for reel in reels.iter().filter(|r| r.src.video.codec == "theora") {
         let Ok((ictx, index)) = open_input(&reel.src.input.url) else { continue };
         let Some(stream) = ictx.stream(index) else { continue };
@@ -10471,6 +10609,86 @@ fn ogg_key_shift(
         wanted = wanted.max(u32::BITS - (gop as u32 - 1).leading_zeros());
     }
     (wanted > ours && wanted < 31).then_some(wanted)
+}
+
+/// The bits a Theora granule's count of frames since a key needs for the
+/// output `plans` make (one list per reel, as [`cut_into`] writes them),
+/// counted in frames of the master's `record`, which is what the Ogg muxer
+/// counts in; 0 where the record says no rate.
+///
+/// A key opens every run of re-encoded stretches (the encoder keys no
+/// further apart than 600 pictures, see [`open_encoder_as`]) and every
+/// copied stretch, and each of the reel's own keys starts a run in a
+/// copied one; a reel written whole (`fits`) is keyed as far apart as the
+/// master's own keys are. A run `n` frames long counts up to `n - 1`.
+fn key_run_bits(
+    record: &[u8],
+    reels: &[Reel],
+    plans: &[Vec<RangePlan>],
+    master: usize,
+    fits: &[crate::conform::Fit],
+) -> u32 {
+    let Some(at) = record.windows(7).position(|w| w == b"\x80theora") else { return 0 };
+    let Some(h) = record.get(at..at + 42) else { return 0 };
+    let frn = f64::from(u32::from_be_bytes([h[22], h[23], h[24], h[25]]));
+    let frd = f64::from(u32::from_be_bytes([h[26], h[27], h[28], h[29]]));
+    if !(frn > 0.0 && frd > 0.0) {
+        return 0;
+    }
+    let rate = frn / frd;
+    // A copied run goes from one key to the next, both on the grid, so it
+    // is a whole number of frames.
+    let frames = |seconds: f64| if seconds.is_finite() { (seconds * rate).round().max(1.0) as u64 } else { 1 };
+    // **A re-encoded stretch holds every picture that begins inside it**,
+    // and its end is the range's, anywhere in a frame: 2.575 s of a 25p
+    // recording is 64.4 frames and 65 pictures, and counted to the nearest
+    // (64) it kept a 64-wide record, and the 65th picture was filed as a
+    // key. The planner counted them ([`Segment::frames`], on the grid the
+    // pictures sit on), which is the count where the reel's pictures are the
+    // master's frames; elsewhere -- a reel written afresh at the master's
+    // rate, a recording whose pictures do not come at a rate, and so are
+    // written frame by frame with stills between -- counted up from the
+    // length (a bound within a hundredth of a frame is on it).
+    let pictures = |seg: &Segment, reel: &Reel, afresh: bool| -> u64 {
+        let v = &reel.src.video;
+        let on_ours = !afresh && !v.variable_rate && (v.frame_rate / rate - 1.0).abs() < 1e-3;
+        let seconds = seg.end - seg.start;
+        if on_ours && seg.frames > 0 {
+            seg.frames as u64
+        } else if seconds.is_finite() {
+            (seconds * rate - 0.01).ceil().max(1.0) as u64
+        } else {
+            1
+        }
+    };
+    let bits = |n: u64| u64::BITS - (n - 1).leading_zeros();
+    let half = 0.5 / rate;
+    let keyed = reels.get(master).and_then(|r| master_gop(r.src)).unwrap_or(600).clamp(1, 600) as u64;
+    let mut most = 0;
+    for (n, (reel, plans)) in reels.iter().zip(plans).enumerate() {
+        let afresh = n != master && fits.get(n).is_some_and(|f| f.video);
+        let gop = if afresh { keyed } else { 600 };
+        for plan in plans {
+            let mut encoded = 0;
+            for seg in &plan.segments {
+                match seg.kind {
+                    SegmentKind::Reencode => encoded += pictures(seg, reel, afresh || seg.retouch.is_some()),
+                    SegmentKind::Copy => {
+                        most = most.max(bits(encoded.clamp(1, gop)));
+                        encoded = 0;
+                        let mut key = seg.start;
+                        for p in reel.src.points.iter().filter(|p| p.time > seg.start + half && p.time < seg.end - half) {
+                            most = most.max(bits(frames(p.time - key)));
+                            key = p.time;
+                        }
+                        most = most.max(bits(frames(seg.end - key)));
+                    }
+                }
+            }
+            most = most.max(bits(encoded.clamp(1, gop)));
+        }
+    }
+    most
 }
 
 /// Superblocks in a Theora picture, from the identification header in
@@ -10845,6 +11063,12 @@ fn open_encoder_as(
     // scene-change detection is live; a partial GOP is short enough that
     // losing it costs nothing. (Left out, every cut with a seam of one of
     // them stopped at "cannot open encoder: Not yet implemented in FFmpeg".)
+    //
+    // **And the intra-only ones built on the same encoder** -- Motion JPEG,
+    // AMV, SpeedHQ, RealVideo 1/2 -- which never write a seam (every picture
+    // is a key) but are written afresh through a transition or for a reel
+    // conformed into such a master: a camera's MJPEG `.mov` or `.avi` joined
+    // with a dissolve stopped at the same "Not yet implemented", every time.
     if matches!(
         v.codec.as_str(),
         "mpeg1video"
@@ -10857,6 +11081,11 @@ fn open_encoder_as(
             | "msmpeg4v3"
             | "wmv1"
             | "wmv2"
+            | "mjpeg"
+            | "amv"
+            | "speedhq"
+            | "rv10"
+            | "rv20"
     ) {
         eopts.set("sc_threshold", "1000000000");
     }
@@ -13129,7 +13358,11 @@ fn sound_writes(tracks: &[SoundAsIs], opts: &CutOptions) -> bool {
         let bit_rate = opts
             .audio_bit_rate
             .unwrap_or_else(|| derived_bit_rate(target, channels));
+        // With no figure asked for, the cut writes what the encoder will
+        // not take at its ordinary figure at the encoder's own default (see
+        // `plan_audio`'s `refused`): 8-24 kHz or 96 kHz Vorbis.
         crate::audio::opens_at(target, rate, channels, bit_rate)
+            || (opts.audio_bit_rate.is_none() && crate::audio::opens_at(target, rate, channels, 0))
     })
 }
 
@@ -13791,6 +14024,39 @@ pub(crate) fn plan_audio(
              {ordinary} bit/s, which is what it is ordinarily carried at."
         );
         ordinary
+    } else if refused && crate::audio::opens_at(target, sample_rate, channels, 0) {
+        // **And where the encoder takes neither, at its own default.**
+        // libvorbis has no managed rate at all for some rates and channel
+        // counts -- 8 to 24 kHz Vorbis in a .mkv or .webm, which states no
+        // bit rate, so the stereo stand-in is asked for; any Vorbis at 88.2
+        // or 96 kHz -- and refused both figures: every re-encode of the
+        // track (`--audio-mode reencode`, a downmix) stopped at "cannot open
+        // audio encoder: Invalid argument". Asked for nothing, it encodes at
+        // its own quality, as [`crate::sound`]'s silent frame already does.
+        //
+        // Said with the figures somebody asked for. Nobody asked for the
+        // one that stands in where a recording states none, and an Ogg
+        // Vorbis track that leaves its nominal rate unset states 4294967295.
+        // And not said of Vorbis the smart cut copies whole (see
+        // `crate::audio`, which writes no frame of it): every ordinary cut
+        // of an 8 kHz Vorbis .mkv was told its track was written afresh.
+        let copied_whole = mode != AudioMode::Reencode && target == ff::codec::Id::VORBIS;
+        if copied_whole {
+            // Nothing of it is encoded, so there is nothing to say.
+        } else if opts.audio_bit_rate.is_some() && bit_rate != ordinary {
+            crate::say!(
+                "note: {bit_rate} bit/s was asked for{named} and {target:?} is not written at \
+                 that rate, nor at {ordinary} bit/s, with {channels} channels at {sample_rate} \
+                 Hz, so the track is written at the encoder's own default."
+            );
+        } else {
+            crate::say!(
+                "note: {target:?}{named} is not written at {ordinary} bit/s, the rate it is \
+                 ordinarily carried at, with {channels} channels at {sample_rate} Hz, so the \
+                 track is written at the encoder's own default."
+            );
+        }
+        0
     } else {
         bit_rate
     };
@@ -16229,7 +16495,58 @@ fn cut_into(
     // does not match the master -- there is no picture in such a reel a copy
     // could carry -- and with the transitions cut into them. A run with
     // neither comes back out of this the plan it went in as.
-    let reel_plans: Vec<Vec<RangePlan>> = ranges_with_transitions(reels, master, &fits, opts);
+    let mut reel_plans: Vec<Vec<RangePlan>> = ranges_with_transitions(reels, master, &fits, opts);
+    // A Theora master whose tables are not the encoder's: every picture
+    // re-encoded, under the encoder's tables. See [`theora_seam_setup`].
+    let seam_setup = theora_seam_setup(src, &reel_plans, opts);
+    if seam_setup.is_some() {
+        for (n, plans) in reel_plans.iter_mut().enumerate() {
+            for seg in plans.iter_mut().flat_map(|p| p.segments.iter_mut()) {
+                if seg.kind == SegmentKind::Copy {
+                    seg.kind = SegmentKind::Reencode;
+                    seg.seek_from = seek_back(&reels[n].src.points, seg.start);
+                    seg.copy_until = None;
+                }
+            }
+        }
+        crate::note_once(format!(
+            "note: the Theora setup header of {} (its quantisers and Huffman tables) is not the \
+             one the encoder writes -- GStreamer's theoraenc and older encoders write VP3's -- \
+             and the pictures re-encoded at the ends of a range cannot stand among copied ones \
+             under one header, so every picture of the cut is written afresh under the \
+             encoder's. That is a decode and an encode of the whole of it, and the pictures are \
+             only as good as one pass can make them.",
+            src.path
+        ));
+    }
+    // **And a check that reads the file back is told which reels copy
+    // nothing**: the caller's plans, with every copy of a reel written
+    // afresh for its record (see [`record_unlike`]) -- or of every reel,
+    // under the encoder's Theora tables -- a re-encode. Held to the copies it
+    // was handed, the check called each of those pictures a copy that came
+    // back different. See [`CutOptions::replanned`].
+    if seam_setup.is_some() || unlike_records.iter().any(Option::is_some) {
+        if let Some(told) = &opts.replanned {
+            let written: Vec<Vec<RangePlan>> = reels
+                .iter()
+                .enumerate()
+                .map(|(n, r)| {
+                    let mut plans = r.plans.to_vec();
+                    if seam_setup.is_some() || unlike_records[n].is_some() {
+                        for seg in plans.iter_mut().flat_map(|p| p.segments.iter_mut()) {
+                            if seg.kind == SegmentKind::Copy {
+                                seg.kind = SegmentKind::Reencode;
+                                seg.seek_from = seek_back(&r.src.points, seg.start);
+                                seg.copy_until = None;
+                            }
+                        }
+                    }
+                    plans
+                })
+                .collect();
+            let _ = told.set(written);
+        }
+    }
     // Where each range's sound starts and ends, which is where its pictures
     // do; see [`sound_span`]. The frames prepared for the boundaries, the
     // windows a track re-encoded whole is cut to and where every range's
@@ -17106,12 +17423,35 @@ fn cut_into(
     let into_avi = octx.format().name() == "avi";
     // See [`ogg_key_shift`].
     let key_shift = matches!(octx.format().name(), "ogg" | "ogv" | "oga")
-        .then(|| ogg_key_shift(&params, reels, master, &fits))
+        .then(|| ogg_key_shift(&params, reels, &reel_plans, master, &fits))
         .flatten();
     {
         let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None))?;
         ost.set_parameters(params.clone());
         ost.set_time_base(grid.time_base());
+        // SAFETY: the output stream's own record, copied from the master's
+        // just above and not yet handed to the muxer; replaced whole, with
+        // the padding libav reads past a record's end.
+        if let Some(setup) = &seam_setup {
+            unsafe {
+                let p = ost.parameters().as_mut_ptr();
+                let record = if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                    None
+                } else {
+                    with_theora_setup(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize), setup)
+                };
+                let record = record.ok_or_else(|| anyhow!("the Theora record could not be rewritten"))?;
+                let pad = ff::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+                let data = ff::ffi::av_mallocz(record.len() + pad) as *mut u8;
+                if data.is_null() {
+                    bail!("out of memory for the Theora record");
+                }
+                std::ptr::copy_nonoverlapping(record.as_ptr(), data, record.len());
+                ff::ffi::av_freep(std::ptr::addr_of_mut!((*p).extradata).cast());
+                (*p).extradata = data;
+                (*p).extradata_size = record.len() as i32;
+            }
+        }
         if let Some(shift) = key_shift {
             // SAFETY: the output stream's own record, copied from the
             // master's just above and not yet handed to the muxer.
@@ -18207,6 +18547,10 @@ fn cut_into(
         bit_rate: default_bit_rate(src),
     };
     let mut display_base: i64 = 0;
+    // How far the last range that wrote a picture moved its pictures onto
+    // Ogg's frames, which is where its end is moved with them. See
+    // `on_frames` below.
+    let mut last_on_frames: i64 = 0;
     let mut pictures: i64 = 0;
     // Where each of the master's kept ranges began in the output, which is
     // what the tables grafted on afterwards are placed against. The master's
@@ -18757,6 +19101,38 @@ fn cut_into(
             && (last_held_to_the_end(&rsrc.video) || comes_as_stills(&rsrc.video))
             && Grid::of(rsrc).unit() == grid.unit();
         writer.hold_latest = writer.keep_last && Grid::of(rsrc).divisor.is_some();
+        // **Into Ogg, a range of a recording stamped in milliseconds opens
+        // on one of the output's frames.** A granule counts whole frames,
+        // and such a range can end half a frame off them -- its length is
+        // the source's own spacing -- which left every picture of the range
+        // after it at x.49 or x.51 of a frame, rounded either way by a
+        // millisecond: a picture a frame early and a still where it
+        // belonged, two of `--keep 3.671-10.906 --keep 13.482-17.820 --keep
+        // 19.803-20.804` of a variable .mkv shown against the wrong source
+        // picture, which `--verify` called a MISMATCH. Moved to the nearest
+        // frame: up to the next, a range ending a hair past a frame lost
+        // most of one, and four ranges ran 80 ms behind their sound. Moved
+        // back, its first picture can come to the frame the range before's
+        // last is on, and is filed a frame on (see [`Writer::ogg_fill`]).
+        // The pictures only, and for this range only: the sound and the
+        // captions are anchored where they always were, half a frame at
+        // most from the pictures as they always were.
+        //
+        // **Not a recording stamped in frames**, an `.ogv`: its pictures
+        // sit at the phase of the picture a range opens on, which is
+        // anywhere in a frame where it opens in a held picture, each is
+        // rounded to its own nearest frame the same way, and moved by the
+        // range's start they were moved off it -- slide shows and screen
+        // recordings cut into several ranges came out up to a frame late
+        // (34 ms where each picture's own frame is 17).
+        let on_frames = writer
+            .ogg_frame_units()
+            .filter(|_| !writer.ogg_stamps_in_frames(rsrc.video.time_base))
+            .map_or(0, |frame| (display_base + frame / 2).div_euclid(frame) * frame - display_base);
+        display_base += on_frames;
+        if !plan.segments.is_empty() {
+            last_on_frames = on_frames;
+        }
         for (n, seg) in plan.segments.iter().enumerate() {
             let first_segment = n == 0;
             // A stretch written in the master's shape -- a reel that does not
@@ -18886,6 +19262,7 @@ fn cut_into(
             display_base += span.fields;
             pictures += span.pictures;
         }
+        display_base -= on_frames;
         // And what it has on screen as the range ends is taken down, since
         // the display set that would have done it belongs to the material
         // after the cut. Left undone, a subtitle stands into the next range
@@ -18938,8 +19315,12 @@ fn cut_into(
             writer.push_audio_encoded(track, p, pts)?;
         }
     }
+    // On the frames the last range's pictures were moved to, as they are:
+    // left where the range ended in the source's own spacing, the last
+    // picture lost the part of a frame they had moved on by, and the output
+    // could end a frame short.
     if writer.keep_last {
-        writer.ends = Some(display_base);
+        writer.ends = Some(display_base + last_on_frames);
     }
     writer.flush()?;
     writer.octx.write_trailer()?;
@@ -19703,7 +20084,7 @@ mod tests {
         record.extend_from_slice(b"\x80theora");
         record.resize(3 + 42, 0xAA);
         record[3 + 40] = 0b1010_1000; // shift 0 high bits, rest kept
-        record[3 + 41] = 0b0001_1010; // shift 0 low bits, 4:2:2 + reserved
+        record[3 + 41] = 0b0001_1010; // shift 0 low bits, 4:4:4 + reserved
         assert_eq!(theora_key_shift(&record), Some(0));
         for shift in [6, 9, 10, 30, 31] {
             let mut r = record.clone();
@@ -19714,6 +20095,29 @@ mod tests {
             assert_eq!(theora_superblocks(&r), theora_superblocks(&record));
         }
         assert_eq!(theora_key_shift(b"\x80theora short"), None);
+    }
+
+    #[test]
+    fn a_theora_record_takes_another_setup_header_in_either_form() {
+        let ident = [b"\x80theora".as_slice(), &[0; 35]].concat();
+        let comment = b"\x81theora\0\0\0\0".to_vec();
+        let ours = [b"\x82theora".as_slice(), &[7; 300]].concat();
+        let theirs = [b"\x82theora".as_slice(), &[9; 2000]].concat();
+        // As the Ogg demuxer hands it on: each header after its length.
+        let sized = |h: &[u8]| [u16::try_from(h.len()).unwrap().to_be_bytes().as_slice(), h].concat();
+        let ogg = [sized(&ident), sized(&comment), sized(&ours)].concat();
+        assert_eq!(
+            with_theora_setup(&ogg, &theirs),
+            Some([sized(&ident), sized(&comment), sized(&theirs)].concat())
+        );
+        // As Matroska keeps it: Xiph lacing, the last header's size implied.
+        let laced = |last: &[u8]| {
+            [[2, 42, u8::try_from(comment.len()).unwrap()].as_slice(), &ident, &comment, last].concat()
+        };
+        assert_eq!(with_theora_setup(&laced(&ours), &theirs), Some(laced(&theirs)));
+        // Neither: left alone.
+        assert_eq!(with_theora_setup(&[[1].as_slice(), &ours].concat(), &theirs), None);
+        assert_eq!(with_theora_setup(&ident, &theirs), None);
     }
 
     #[test]

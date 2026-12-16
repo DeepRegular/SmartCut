@@ -1955,7 +1955,7 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
 /// mkvmerge write; libavformat may fill a track's own duration in from the
 /// whole file's, so that is not taken there), elsewhere the track's own
 /// duration (an MP4's or a QuickTime file's from its sample table).
-fn lasts(ictx: &ff::format::context::Input, s: &ff::format::stream::Stream) -> Option<f64> {
+pub(crate) fn lasts(ictx: &ff::format::context::Input, s: &ff::format::stream::Stream) -> Option<f64> {
     let matroska = ictx.format().name().split(',').any(|n| n.trim() == "matroska");
     if matroska {
         // HH:MM:SS.fraction

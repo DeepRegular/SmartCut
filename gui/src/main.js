@@ -352,6 +352,13 @@ let held = false;
 let stepOwner = null;
 /// Whether the scrub being asked for is the step's own.
 let stepAsking = false;
+/// Moves of the playhead other than a step's own asks (`showFrame`,
+/// `scrubTo`), counted: a ✂ that waits on the stage (`exactEnd`) tells by it
+/// whether a hand moved the playhead meanwhile. End pressed 0.3 s after Del
+/// on a phone recording, while the stage was still asked where OUT's
+/// picture ends, was undone when the cut landed: the playhead went back to
+/// the join, and the O pressed next stood there.
+let playheadMoves = 0;
 let proxied = false; // whether the pictures now come from a proxy
 let interval = 0.5;
 let previewToken = 0;
@@ -2170,7 +2177,10 @@ async function showFrame(t, keepStep = false) {
   // A move by hand stops a step still looking for the next picture
   // (`stepPicture`); a scrub's own ask, and the asks again for the playhead
   // where it stands (the walk or the pass landing, a language change), do not.
-  if (!keepStep) stepOwner = null;
+  if (!keepStep) {
+    stepOwner = null;
+    playheadMoves++;
+  }
   if (playing && t !== playhead) stopPlay();
   // A frame short of the end until the last picture is known, which is then
   // the end: a picture that repeats a field can stand in the last frame of
@@ -4868,7 +4878,10 @@ function scrubTo(o) {
   // A hand on anything that moves the playhead puts a running 早送り down:
   // two things moving it at once is neither of them.
   if (seekRate) endScroll();
-  if (!stepAsking) stepOwner = null;
+  if (!stepAsking) {
+    stepOwner = null;
+    playheadMoves++;
+  }
   // The same end `showFrame` stops at. `lastOut` is the length of the
   // timeline wherever a cut has taken the recording's last picture away, and
   // a step there slid the strip a frame on before the picture pulled it back.
@@ -8606,6 +8619,8 @@ async function cutSelection(inner) {
   // material; what IN and OUT were collapsed onto is the join, and taking
   // that would take the frames after it, which nobody chose.
   if (!src || selB < selA || selGone) return;
+  const moves = playheadMoves;
+  const from = playhead;
   const a = inner ? selA + onePicture(selA) : atFirstPicture(selA) ? 0 : selA;
   const b = inner
     ? Math.min(selB, Math.max(0, Math.min(outDur - frame(), lastOut())))
@@ -8624,6 +8639,7 @@ async function cutSelection(inner) {
     el("status").textContent = tr("editor.cutAll");
     return;
   }
+  const put = movedTo(moves, from);
   applyCuts(cuts.concat(outRangeToSrc(a, b)), hand);
   // The material that was selected is gone and the timeline has closed over
   // it. Collapse the selection onto the join.
@@ -8633,7 +8649,22 @@ async function cutSelection(inner) {
   selA = at;
   selB = clamp(at + frame(), 0, outDur);
   selGone = true;
-  seekOut(at);
+  seekOut(keptAt(put, at));
+}
+
+/// Where a hand put the playhead while a ✂ waited on the stage
+/// (`exactEnd`), in the recording's seconds, or null where none moved it:
+/// that is where the playhead stays once the cut lands, not on the join
+/// (or the head) the cut leaves it on. See `playheadMoves`.
+function movedTo(moves, from) {
+  return playheadMoves !== moves && Math.abs(playhead - from) > 1e-6 ? playhead : null;
+}
+
+/// `put` (see `movedTo`) on the edited timeline, or `fallback` where there
+/// is none or the cut took it.
+function keptAt(put, fallback) {
+  const o = put === null ? null : srcToOut(put);
+  return o === null ? fallback : o;
 }
 
 /// The ✂ or 範囲外を削除 that is waiting on `exactEnd`, as the promise of its
@@ -8662,8 +8693,11 @@ async function cutOutside() {
   // As `cutSelection`: before the await.
   const hand = !!(window.event && window.event.isTrusted);
   if (!src || selB < selA || selGone) return;
+  const moves = playheadMoves;
+  const from = playhead;
   const end = src.variable ? await exactEnd() : selEnd();
   if (end === undefined) return;
+  const put = movedTo(moves, from);
   const keep = outRangeToSrc(selA, selB);
   const next = cuts.concat(outRangeToSrc(0, selA)).concat(outRangeToSrc(end, outDur));
   // The whole recording selected: nothing lies outside it. Taken as a cut,
@@ -8676,7 +8710,7 @@ async function cutOutside() {
   selA = 0;
   selB = outDur;
   selGone = true;
-  seekOut(0);
+  seekOut(keptAt(put, 0));
   jlog(`cut outside, kept ${JSON.stringify(keep)}`);
 }
 el("undo-cut").addEventListener("click", () => stepHistory(past, undone));
