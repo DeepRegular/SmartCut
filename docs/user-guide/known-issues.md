@@ -78,6 +78,11 @@ where there is one. The release notes link here rather than listing these.
   removed, then falls back into step. A dropout stored as a gap in the
   timestamps (an OBS-style `.mkv`) makes everything from that range on run
   early by the length of the dropout. `.m4a`, `.mka` or `.wav` output lines up.
+- Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
+  show partly broken in players that decode with FFmpeg 7.1 on several threads,
+  such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is
+  written right, and players built on GStreamer, or ffmpeg with `-threads 1`,
+  show it correctly.
 
 ## The GUI and previews
 
