@@ -44,6 +44,21 @@ use crate::Source;
 /// between the two is wide, and this sits in the middle of it.
 pub const LIKE_DB: f64 = 25.0;
 
+/// How near a copy decoded under a Theora setup header that differs from
+/// its recording's in the loop filter's limits alone must come to its own
+/// decode: as near as a re-encoded picture must ([`LIKE_DB`]).
+///
+/// **Not the 46.6 dB a reel at a middling quality comes to.** The limits
+/// differ most at the coarse quantisers, and the filter's difference is
+/// carried from picture to picture to the next key: an `.ogv` of
+/// libtheora 1.2 at `-q:v 0` joined to one of 1.1 came to 32.3 dB on the
+/// grid at worst (38 dB over the whole picture), two plain `ffmpeg -c:v
+/// libtheora` 720p files of the two versions (its 200 kbit/s) to 37.2 dB.
+/// Held to 40, such joins -- copied as 0.9.13 copied them, the pictures
+/// the cut means to write -- read "35 of 293 copied frames differ"
+/// MISMATCH. A lost copy is still a copy for the count (`Seen::loose`).
+const LOOSE_DB: f64 = LIKE_DB;
+
 /// **A re-encoded picture under [`LIKE_DB`] is still the right one where it
 /// is far closer to its own picture than to the pictures either side**, by
 /// this many dB, and no further under than [`LIKE_FLOOR`]. A low-bitrate
@@ -177,6 +192,12 @@ pub struct Report {
     pub identical: usize,
     /// Pictures compared that were not identical: the re-encoded ones.
     pub reencoded: usize,
+    /// Copies that came back near rather than bit for bit, as a join's
+    /// Theora clip decoded under a setup header whose loop filter's limits
+    /// alone are not its recording's brings them (see `LOOSE_DB`): neither
+    /// identical nor re-encoded. With the lowest luma PSNR among them.
+    pub loose: usize,
+    pub loose_db: Option<f64>,
     /// How many of the source's pictures fall in a stretch the plans copy,
     /// how many of those did not come back bit for bit, and how many such
     /// stretches there are. Only where every piece came with its plan.
@@ -313,9 +334,18 @@ impl Report {
                     if self.produced == self.expected { "OK" } else { "MISMATCH" }
                 ));
                 out.push(format!(
-                    "identical: {} bit-identical to the source, {} re-encoded{}{}{}  {}",
+                    "identical: {} bit-identical to the source, {} re-encoded{}{}{}{}  {}",
                     self.identical,
                     self.reencoded,
+                    if self.loose > 0 {
+                        format!(
+                            ", {} copied near (under another Theora loop filter{})",
+                            self.loose,
+                            self.loose_db.map(|db| format!(", lowest {db:.1} dB")).unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    },
                     self.planned_copy
                         .map(|p| format!(" ({} of {p} copied frames differ)", self.copy_misses))
                         .unwrap_or_default(),
@@ -424,6 +454,10 @@ impl Report {
 struct Seen {
     /// Whether the plan copied this picture rather than re-encoding it.
     copied: bool,
+    /// Whether it is a copy decoded in the output under a Theora setup
+    /// header not its recording's, which brings it back near, not bit for
+    /// bit (see `loose` in [`check_placed`]).
+    loose: bool,
     /// Whether it is close enough to an edge of its copied stretch to be
     /// the one picture there that may have been placed a frame out.
     edge: bool,
@@ -442,6 +476,26 @@ struct Seen {
     /// Whether it decodes to the very picture handed on before it: what a
     /// Theora still of the recording's own is (see `stills` below).
     same: bool,
+    /// Whether it is the picture already up where its range opens, handed
+    /// on at the opening, of a recording stamped in whole frames: where the
+    /// output has it says nothing of the frame the range's own pictures
+    /// come on (see `repeats` below).
+    opens_held: bool,
+}
+
+/// A Theora stream's setup header, from its marker to the end of its record
+/// (the setup header comes last), as [`crate::cut::record_unlike`] reads it.
+fn theora_setup_of(params: &ff::codec::Parameters) -> Option<Vec<u8>> {
+    // SAFETY: the stream's own record, read while its demuxer is open.
+    let extradata = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return None;
+        }
+        std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+    };
+    let at = extradata.windows(7).position(|w| w == b"\x82theora")?;
+    Some(extradata[at..].to_vec())
 }
 
 /// Luma on a sparse grid: every fourth sample of every fourth line.
@@ -661,10 +715,10 @@ pub fn check_placed(
     // read "690 written, 645 expected" and MISMATCH on a right output. The
     // two opens that asks are paid only by those three codecs -- and asked
     // of each clip against the first, not of every pair: where every pair
-    // fits all are one codec, and records alike are byte for byte alike,
-    // which is transitive. Asked of every pair, a join of 20 FFV1 or Theora
-    // recordings opened them 380 times (an `.ogv` read 96 MB more for it),
-    // and a recording joined to itself is its own record.
+    // fits all are one codec, and records alike are alike in the values
+    // that compares, which is transitive. Asked of every pair, a join of 20
+    // FFV1 or Theora recordings opened them 380 times (an `.ogv` read 96 MB
+    // more for it), and a recording joined to itself is its own record.
     let shaped_alike = pieces.iter().enumerate().all(|(i, a)| {
         pieces[i + 1..].iter().all(|b| !crate::conform::fit(a.src, b.src).video)
     }) && pieces.split_first().is_none_or(|(a, rest)| {
@@ -863,10 +917,47 @@ pub fn check_placed(
     // And whether the range's copy runs to the end of the recording, which
     // writes every picture there is (`copy_until` in [`crate::plan`]).
     type Range = (f64, f64, Option<f64>, Vec<(f64, f64)>, bool);
-    let owned: Vec<(Source, Vec<Range>)> = if report.compared {
+    // **A join's Theora clip whose setup header is not the output's**, which
+    // its copies are decoded under. The cut copies a clip whose header
+    // differs from the master's in the loop filter's limits alone
+    // ([`crate::cut::record_unlike`]): libtheora 1.1 and 1.2 write those
+    // differently and nothing else, and the pictures come out a little off
+    // their own decode, not bit for bit. Held to coming back exact, a 1.2
+    // `.ogv` joined with a 1.1 one read "750 of 1000 copied frames differ"
+    // MISMATCH on a right output (47.4 dB at worst). Its copies are held to
+    // the source by how near they come instead (see `LOOSE_DB`), and are
+    // still copies for the rest: a picture lost among them is not taken for
+    // an encoder's repeat.
+    let output_setup = video.filter(|_| report.compared && pieces.len() > 1).and_then(|i| {
+        let params = ictx.stream(i)?.parameters();
+        (params.id() == ff::codec::Id::THEORA).then(|| theora_setup_of(&params))?
+    });
+    let loose: Vec<bool> = pieces
+        .iter()
+        .map(|p| {
+            output_setup.as_ref().is_some_and(|ours| {
+                p.src.video.codec == "theora"
+                    && crate::input::demux(&p.src.input.url)
+                        .ok()
+                        .and_then(|c| {
+                            let i = crate::input::main_pictures(&c)?.index();
+                            theora_setup_of(&c.stream(i)?.parameters())
+                        })
+                        // Only where nothing but those limits differs: a
+                        // clip of other tables is conformed, never copied,
+                        // and one copied all the same is wrong.
+                        .is_some_and(|theirs| {
+                            &theirs != ours
+                                && crate::cut::theora_tables(&theirs) == crate::cut::theora_tables(ours)
+                        })
+            })
+        })
+        .collect();
+    let owned: Vec<(Source, Vec<Range>, bool)> = if report.compared {
         pieces
             .iter()
-            .map(|p| {
+            .zip(&loose)
+            .map(|(p, &loose)| {
                 // A plan need not have a range for each one asked for: one
                 // that crosses a seam of a recorder's clip is planned as two,
                 // and the pictures between the seam and the next entry
@@ -909,7 +1000,7 @@ pub fn check_placed(
                 } else {
                     p.ranges.iter().map(|&(a, b)| (a, b, None, Vec::new(), false)).collect()
                 };
-                (p.src.clone(), ranges)
+                (p.src.clone(), ranges, loose)
             })
             .collect()
     } else {
@@ -929,7 +1020,7 @@ pub fn check_placed(
             let mut line = 0.0;
             // The last picture handed on, for `Seen::same`.
             let mut was: Option<u64> = None;
-            for (src, ranges) in &owned {
+            for (src, ranges, loose) in &owned {
                 // What the last range's look-back found in force, and where.
                 let mut known = None;
                 // **H.264 in lengths (MP4, Matroska) and MPEG-4 Part 2 are
@@ -971,6 +1062,14 @@ pub fn check_placed(
                     let end = if *to_the_end { f64::INFINITY } else { *b - eps };
                     let mut stops = Stops::new(*a - eps, end, fd, least);
                     let to = if asked { f64::INFINITY } else { *b };
+                    // Whether the recording is stamped in whole frames: an
+                    // `.ogv`, whose pictures the cut keeps on their own frames
+                    // ([`crate::cut`], `on_frames`). See `Seen::opens_held`.
+                    let framed = {
+                        let tb = src.video.time_base;
+                        let n = if tb > 0.0 { fd / tb } else { 0.0 };
+                        n.is_finite() && n >= 1.0 - 1e-9 && (n - n.round()).abs() < 1e-6
+                    };
                     let mut hand = |t: f64, frame: &ff::frame::Video| {
                         let stretch = copies.iter().find(|&&(s, e)| t >= s - 1e-4 && t < e - 1e-4);
                         let hash = picture_hash(frame);
@@ -979,10 +1078,12 @@ pub fn check_placed(
                         let seen = Seen {
                             hash,
                             same,
+                            opens_held: framed && t < *a - eps,
                             grid: if grids { Grid::of(frame) } else { Grid::empty() },
                             damaged: damaged(frame),
                             t: line + (t - *a).max(0.0),
                             copied: stretch.is_some(),
+                            loose: *loose && stretch.is_some(),
                             edge: stretch.is_some_and(|&(s, e)| t - s < near || e - t < near),
                         };
                         tx.send(seen).is_ok()
@@ -1100,6 +1201,9 @@ pub fn check_placed(
         let repeats = theora
             && (stills.is_some() || ictx.format().name().split(',').any(|n| n.trim() == "matroska"));
         let mut paired: Option<(f64, f64)> = None;
+        // Whether that pair is a range's opening picture held from before it
+        // (see `Seen::opens_held`).
+        let mut paired_held = false;
         let mut last_out: Option<Grid> = None;
         let mut ahead: Option<Seen> = None;
         // **And in Ogg only where a still holds that picture over them.**
@@ -1200,7 +1304,40 @@ pub fn check_placed(
                             // re-encoded one -- "144 written, 143 expected ...
                             // 21 of 21 copied frames differ" MISMATCH on a
                             // right cut (0.9.12 read it OK).
-                            && (!after.copied || picture_hash(frame) == after.hash);
+                            && (!after.copied || picture_hash(frame) == after.hash)
+                            // **Nor the first picture after a range's opening
+                            // hold, of a recording stamped in frames.** The cut
+                            // keeps such a range's pictures on their own frames
+                            // and lays the held one at the range's start, so the
+                            // step from it is out by up to a frame, not half of
+                            // one: `scr.ogv`, a screen recording, cut `--keep
+                            // 2.885-9.786 --keep 14.309-26.274 --keep
+                            // 28.955-32.502 --keep 33.274-37.131` into `.ogv`,
+                            // had the first picture after the third range's 3.4 s
+                            // hold come 0.65 of a frame past where that step put
+                            // it -- inside the hold's last still -- taken for a
+                            // repeat, and read "144 written, 143 expected ... 21
+                            // of 21 copied frames differ" MISMATCH on a right cut.
+                            // Only where the output's picture comes less than a
+                            // frame past this one's step: the picture after, if
+                            // re-encoded, comes on its own frame or later, a
+                            // whole frame or more past it. A repeat the encoder
+                            // made of a re-encoded picture there (a sparse
+                            // screen recording's tiny changes, held over by
+                            // stills: "7 written, 7 expected") comes further on,
+                            // and one that is the held picture bit for bit is
+                            // taken anyway; so is one whose picture after is
+                            // copied, which the line above has settled bit for
+                            // bit (a near-still `.ogv` cut `--keep 3-7`, whose
+                            // re-encoded head the encoder held over the next
+                            // picture, read "59 written, 60 expected" without
+                            // that).
+                            && !(stills.is_some()
+                                && paired_held
+                                && taken == 0
+                                && !this.same
+                                && !after.copied
+                                && step_out - one < 0.95 * a_frame);
                         if repeated {
                             this = after;
                             taken += 1;
@@ -1228,6 +1365,7 @@ pub fn check_placed(
                 if let Some(seen) = next {
                     if repeats {
                         paired = out_at.map(|o| (seen.t, o));
+                        paired_held = seen.opens_held;
                         last_out = Some(Grid::of(frame));
                         up_until = out_at.map(|o| o + a_frame);
                     }
@@ -1252,10 +1390,15 @@ pub fn check_placed(
                     if !same && tainted {
                         report.after_damage += 1;
                     }
+                    // A copy decoded under another setup header, as near as
+                    // that header brings it.
+                    let near = seen.loose
+                        && !same
+                        && seen.grid.psnr(&Grid::of(frame)).is_some_and(|db| db >= LOOSE_DB);
                     if seen.copied {
                         if let Some(n) = report.planned_copy.as_mut() {
                             *n += 1;
-                            if !same && !tainted {
+                            if !same && !tainted && !near {
                                 report.copy_misses += 1;
                                 report.first_copy_miss.get_or_insert(at);
                                 if !seen.edge {
@@ -1266,6 +1409,11 @@ pub fn check_placed(
                     }
                     if same {
                         report.identical += 1;
+                    } else if near {
+                        report.loose += 1;
+                        if let Some(db) = seen.grid.psnr(&Grid::of(frame)) {
+                            report.loose_db = Some(report.loose_db.map_or(db, |w| w.min(db)));
+                        }
                     } else if compare == Compare::Count {
                         report.reencoded += 1;
                     } else {
@@ -2456,12 +2604,24 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // that is more than a frame (`past_the_pictures` in
         // [`crate::cut`]): a screen capture whose screen stood still to the
         // end, its last sample a frame long.
+        //
+        // **And past the last picture of Theora stamped in its own frames**
+        // (an `.ogv`), which the cut holds to the range's end as well
+        // (`last_held_to_the_end` in [`crate::cut`]): its last packet is a
+        // frame long whatever it is held for. Held to a frame, `--keep 2-20`
+        // of an `.ogv` whose 12 s of pictures have 27.7 s of sound beside
+        // them, written with its last picture up to 20 s, read "18.000s of
+        // pictures, 10.000s in the source" MISMATCH.
+        let held_past = src.video.variable_rate
+            || (src.video.codec == "theora"
+                && src.video.frame_rate > 0.0
+                && (src.video.time_base * src.video.frame_rate - 1.0).abs() < 1e-6);
         let reach = if src.duration > 0.0 { b.min(src.duration) } else { b };
         let until = |i: usize| match shown.get(i + 1) {
             Some(n) => n.0,
             None if to_the_end => {
                 let stated = shown[i].1;
-                if src.video.variable_rate && reach > stated + fd + fd * 1e-3 {
+                if held_past && reach > stated + fd + fd * 1e-3 {
                     reach
                 } else {
                     stated

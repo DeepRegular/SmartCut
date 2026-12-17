@@ -77,7 +77,10 @@ where there is one. The release notes link here rather than listing these.
   as one long packet in an `.mp4` plays up to about 0.5 s of sound the cut
   removed, then falls back into step. A dropout stored as a gap in the
   timestamps (an OBS-style `.mkv`) makes everything from that range on run
-  early by the length of the dropout. `.m4a`, `.mka` or `.wav` output lines up.
+  early by the length of the dropout. Copied Opus or Vorbis in `.ogg` or `.opus`
+  has the same trouble with a dropout anywhere inside a range: it is closed up,
+  the sound after it runs that much early, and the run says how much in a note.
+  `.m4a`, `.mka` or `.wav` output lines up.
 - Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
   show partly broken in players that decode with FFmpeg 7.1 on several threads,
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is

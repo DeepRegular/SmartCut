@@ -792,8 +792,14 @@ if (listen) {
     // nor `seen`, and the tail written after it went into the output.
     // Only by hand (the row's own cuts are on the timeline `seen` already
     // holds), and only where the outline is not shorter than the list's
-    // read (`seenOn` would run the cut on over pictures the list found
-    // past an outline that fell short -- a cat read on another clock).
+    // read on a recording the list read with seams in it (`seenOn` would
+    // run the cut on over pictures the list found past an outline that fell
+    // short -- a cat read on another clock). One read as one clock and
+    // longer than the outline was read after the window took its look: a
+    // recording still being written (the window's own walk runs a cut to
+    // the outline's end on as it lands, `atOldEnd` in main.js). Refused
+    // there too, the cut stayed at the outline's end, and このまま渡す, a
+    // walk that failed or a run under way wrote the grown tail under it.
     const outlineSeen = (row) => {
       if (seenEnd !== undefined || !state.touched || !Number.isFinite(outlineEnd) || !(outlineEnd > 0)) return undefined;
       if (!Array.isArray(state.cuts) || !state.cuts.length || /\.iso[\\/]|@\d+-\d+$/i.test(row.path)) return undefined;
@@ -801,7 +807,8 @@ if (listen) {
       const half = halfPictureOf(row);
       if (!(Math.abs(last - outlineEnd) <= half)) return undefined;
       const len = row.info ? row.info.duration : NaN;
-      if (Number.isFinite(len) && outlineEnd < len - half) return undefined;
+      const seams = !!row.info && Array.isArray(row.info.seams) && row.info.seams.length > 0;
+      if (Number.isFinite(len) && outlineEnd < len - half && seams) return undefined;
       return outlineEnd;
     };
     const clip = byId(state.id);
@@ -963,7 +970,11 @@ if (listen) {
     clip.walkOwed = !!walkOwed;
     // A cut to the window's end, where the list has read the recording
     // longer since (`seenOn`): the list's copy runs on, as the run writes it.
-    if (!walkOwed) seenOn(clip);
+    // Also while the walk is owed where that end is the outline's
+    // (`outlineSeen`, a recording read as one clock): the cuts are on the
+    // clock the list read, and a run already under way writes the row as
+    // this report leaves it (as `heldOn` below).
+    if (!walkOwed || (seenEnd === undefined && ended !== undefined)) seenOn(clip);
     // And one to the end the visit holds (`heldOn`): every report before
     // the window's walk puts the cut back there, the one sent while the
     // next row's open hangs (`shown`) included, which no visit end follows.
@@ -2562,6 +2573,12 @@ function lastCutOn(clip, was, now, seen) {
   const sawMore = Number.isFinite(seen) && seen > was + half;
   if (!(last < now) || !((at(was) && !sawMore) || at(seen))) return false;
   e.cuts = e.cuts.map((r) => (r.b >= last - 1e-9 ? { ...r, b: now } : r));
+  // The row on screen: a window opened on it again (a failed or stalled
+  // open pressed again) is sent this edit with `ranTo`, and runs the last
+  // cut on from there as its walk lands. Left at the visit's first end, the
+  // cut now at `now` ran on by neither `ranTo` nor the outline's end, and
+  // the grown tail was written under it.
+  if (clip === editing) clip.ranTo = now;
   return true;
 }
 

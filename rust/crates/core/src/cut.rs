@@ -1071,8 +1071,17 @@ fn restates_the_average(v: &crate::VideoInfo) -> bool {
 /// screen capture into WebM states the rate it captures at as both rates:
 /// one with no sound cut to end on a slide came out with the slide up for a
 /// frame.
+///
+/// **And on Theora stamped in its own frames** (an `.ogv`), whose every
+/// packet is a frame long whatever it is held for: the hold is only where
+/// the next picture starts, and past the range's end that is nowhere. A
+/// screen share's `--keep 1-6`, its last picture up from 2.03 s to 8.03 s,
+/// came out with 1.07 s of pictures, `.ogv` and `.mkv` alike -- beside 5 s
+/// of sound, or a file 4 s short where there was none.
 fn last_held_to_the_end(v: &crate::VideoInfo) -> bool {
-    coded_length_unbounded(v) || (v.variable_rate && restates_the_average(v))
+    coded_length_unbounded(v)
+        || (v.variable_rate && restates_the_average(v))
+        || (v.codec == "theora" && v.frame_rate > 0.0 && (v.time_base * v.frame_rate - 1.0).abs() < 1e-6)
 }
 
 /// Where a segment sits in the output and how its packets must be shaped.
@@ -5326,15 +5335,21 @@ pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static s
             Some("the Ut Video record (slices, compression or interlacing) differs")
         }
         "ffv1" if ours != theirs => Some("the FFV1 record (slices, coder or tables) differs"),
-        // The setup header: the loop filter's limits, the quantisers and the
-        // Huffman tables, the last of the three headers in either form the
-        // record comes in. Every libtheora since 1.1 writes the same one, so
-        // ordinary joins are untouched; a reel whose encoder wrote others
-        // (older libtheora, tables set by hand) and decoded by the master's
-        // comes out wrong -- a made reel with only its loop-filter limits
-        // changed came out 50 dB off its own pictures.
-        "theora" if theora_setup(&ours) != theora_setup(&theirs) => {
+        // The setup header's quantisers and Huffman tables, the last of the
+        // three headers in either form the record comes in; not its loop
+        // filter's limits (see [`theora_tables`]). A reel whose encoder wrote
+        // other tables (GStreamer's VP3 ones, tables set by hand) and decoded
+        // by the master's comes out wrong.
+        "theora" if theora_tables(&ours) != theora_tables(&theirs) => {
             Some("the Theora setup header (quantisers or Huffman tables) differs")
+        }
+        // And the frame the picture is coded in and where in it the picture
+        // sits (see [`theora_frame`]): a reel of the master's picture size
+        // centred in its frame by libtheora's own encoders, copied under a
+        // header that puts it at the top left, came out moved by the
+        // difference. Every reel of one encoder and picture size agrees.
+        "theora" if theora_frame(&ours) != theora_frame(&theirs) => {
+            Some("the Theora frame (the picture's place in its coded frame) differs")
         }
         _ => None,
     }
@@ -5346,6 +5361,91 @@ pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static s
 fn theora_setup(extradata: &[u8]) -> Option<&[u8]> {
     let at = extradata.windows(7).position(|w| w == b"\x82theora")?;
     extradata.get(at..)
+}
+
+/// **What of a Theora record's setup header decides how a picture decodes
+/// far enough to matter**: everything after its loop filter's limits -- the
+/// quantisers and the Huffman tables -- with the bits re-aligned, so two
+/// headers that differ only in those limits compare alike. Where the header
+/// cannot be read that far, the whole of it (see [`theora_setup`]).
+///
+/// libtheora 1.1 (Ubuntu's and Fedora's, the Windows FFmpeg builds', every
+/// `.ogv` of the last fifteen years) and 1.2 (Debian 13's, Arch's) write the
+/// same quantisers and Huffman tables and differ only in the loop filter's
+/// limits, which matter at low qualities only and by little: an `.ogv` of
+/// either decoded under the other's header came out 46.7 dB off its own
+/// pictures at worst (q 0..7), at q 7 identical. Compared whole, every cut
+/// of an ordinary ffmpeg-made `.ogv` with a seam, by a SmartCut whose
+/// libtheora was the other one, was re-encoded whole -- every copied
+/// picture 35-48 dB off the source instead of exact, the cut four times as
+/// slow -- and a join of the two conformed its reel the same way, both
+/// under a note blaming GStreamer.
+pub(crate) fn theora_tables(extradata: &[u8]) -> Option<Vec<u8>> {
+    let setup = theora_setup(extradata)?;
+    let bits = setup.get(7..)?;
+    let bit = |n: usize| bits.get(n / 8).map(|b| b >> (7 - n % 8) & 1);
+    let field = |from: usize, width: usize| -> Option<usize> {
+        (from..from + width).try_fold(0usize, |v, n| Some(v << 1 | usize::from(bit(n)?)))
+    };
+    let Some(skip) = field(0, 3).map(|nbits| 3 + 64 * nbits) else { return Some(setup.to_vec()) };
+    if skip > bits.len() * 8 {
+        return Some(setup.to_vec());
+    }
+    let mut rest = vec![0u8; (bits.len() * 8 - skip).div_ceil(8)];
+    for n in skip..bits.len() * 8 {
+        if bit(n) == Some(1) {
+            let at = n - skip;
+            rest[at / 8] |= 0x80 >> (at % 8);
+        }
+    }
+    // The padding after the last field, a few bits more or less with the
+    // limits' width, is zeros.
+    while rest.last() == Some(&0) {
+        rest.pop();
+    }
+    Some(rest)
+}
+
+#[cfg(test)]
+mod theora_tables_tests {
+    use super::theora_tables;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// The heads of three real setup headers, cut where they line up: an
+    /// ffmpeg encode through libtheora 1.2 (Debian 13), the same through
+    /// libtheora 1.1 (Ubuntu 22.04) -- the loop filter's limits 4 and 5 bits
+    /// wide, everything after them the same -- and GStreamer's theoraenc,
+    /// with 1.1's limits and VP3's quantisers.
+    #[test]
+    fn theora_tables_skip_only_the_loop_filter_limits() {
+        let v12 = hex(
+            "827468656f72619f930ccaaaaaaaaaa88888866666666664444444444444440000000000000000116dae536792c8fc\
+             5612fc78395b6ce62af568ab54281329245a10fe79399b8d66530978b255299389",
+        );
+        let v11 = hex(
+            "827468656f7261becd28f7b9cd6b18b5a9494a10739ce6318c5294a42108318c621084210840000000000000000000\
+             116dae536792c8fc5612fc78395b6ce62af568ab54281329245a10fe79399b8d66530978b255299389",
+        );
+        let gst = hex(
+            "827468656f7261becd28f7b9cd6b18b5a9494a10739ce6318c5294a42108318c621084210840000000000000000000\
+             11f4e1642e5549b47612f570b4986b95a2a9409648a1d047d399b8d66430174b25",
+        );
+        assert_ne!(v12, v11);
+        assert_eq!(theora_tables(&v12), theora_tables(&v11));
+        assert_ne!(theora_tables(&v11), theora_tables(&gst));
+        assert_ne!(theora_tables(&v12), theora_tables(&gst));
+        // One bit of a quantiser changed is not alike.
+        let mut q = v12.clone();
+        q[60] ^= 0x10;
+        assert_ne!(theora_tables(&v12), theora_tables(&q));
+        // Found inside a whole record (the Ogg form, lengths before each).
+        let record = [[0u8, 42].as_slice(), &[0x80; 42], &[0, 7], b"\x81theora", &[0, 80], &v12].concat();
+        assert_eq!(theora_tables(&record), theora_tables(&v11));
+        assert_eq!(theora_tables(b"no header"), None);
+    }
 }
 
 /// **The tables a Theora seam is written with, where they are not the
@@ -5360,14 +5460,24 @@ fn theora_setup(extradata: &[u8]) -> Option<&[u8]> {
 /// encoder cannot be handed the recording's tables, so where anything is
 /// re-encoded the whole cut is, under the encoder's header. The encoder's
 /// setup header, or `None` where the master is not Theora, nothing is
-/// re-encoded, or the two agree (every ffmpeg- and libtheora-1.1-made
-/// recording: its cuts are as they were).
+/// re-encoded, or the two agree in their tables (every ffmpeg-made
+/// recording, libtheora 1.1 or 1.2: its cuts are as they were; see
+/// [`theora_tables`]).
 fn theora_seam_setup(src: &Source, plans: &[Vec<RangePlan>], opts: &CutOptions) -> Option<Vec<u8>> {
     if src.video.codec != "theora"
         || !plans.iter().flatten().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode)
     {
         return None;
     }
+    let (ours, theirs) = theora_setups(src, opts)?;
+    // Alike but for the loop filter's limits, the seams stand under the
+    // recording's header as they always did. See [`theora_tables`].
+    (theora_tables(&ours) != theora_tables(&theirs)).then_some(theirs)
+}
+
+/// The recording's setup header and the one the encoder here writes, in
+/// that order; `None` where either cannot be read.
+fn theora_setups(src: &Source, opts: &CutOptions) -> Option<(Vec<u8>, Vec<u8>)> {
     let (ictx, index) = open_input(&src.input.url).ok()?;
     let params = ictx.stream(index)?.parameters();
     // SAFETY: the stream's own record, read while its demuxer is open.
@@ -5387,7 +5497,7 @@ fn theora_seam_setup(src: &Source, plans: &[Vec<RangePlan>], opts: &CutOptions) 
         }
         theora_setup(std::slice::from_raw_parts((*e).extradata, (*e).extradata_size as usize))?.to_vec()
     };
-    (ours != theirs).then_some(theirs)
+    Some((ours, theirs))
 }
 
 /// A Theora record with `setup` for its setup header, in the record's own
@@ -10522,6 +10632,66 @@ fn set_theora_key_shift(extradata: &mut [u8], shift: u32) {
         let shift = shift.min(31) as u8;
         h[40] = (h[40] & !3) | shift >> 3;
         h[41] = (h[41] & 0x1f) | (shift & 7) << 5;
+    }
+}
+
+/// A Theora record's frame: the coded frame's size in macroblocks, the
+/// picture's size and where in the frame it sits (the identification
+/// header's FMBW to PICY); `None` where there is none to read.
+fn theora_frame(extradata: &[u8]) -> Option<[u8; 12]> {
+    let at = extradata.windows(7).position(|w| w == b"\x80theora")?;
+    extradata.get(at + 10..at + 22)?.try_into().ok()
+}
+
+/// **The frame a Theora seam is coded in, where it is not the
+/// recording's.** The identification header says how large the coded frame
+/// is and where in it the picture sits, and the output has one header: the
+/// recording's, kept with its copied pictures. libavcodec's encoder puts the
+/// picture at the top left of a frame rounded up to whole macroblocks, as
+/// ffmpeg and GStreamer do; libtheora's own example encoders centre it. A
+/// picture the encoder wrote, read through a header that places the picture
+/// elsewhere, came out moved by the difference: a 640x360 `.ogv` whose
+/// picture sits four rows down had every re-encoded picture of a cut 24 dB
+/// off (47 where the two agree), and where the cut was written whole for a
+/// foreign setup header ([`theora_seam_setup`]) every picture was. Where they
+/// differ the cut is written whole as it is for a setup header, and under
+/// the encoder's frame. The encoder's frame, or `None` where the master is
+/// not Theora, nothing is re-encoded, or the two agree (every ffmpeg- and
+/// GStreamer-made recording: its cuts are as they were).
+fn theora_seam_frame(src: &Source, plans: &[Vec<RangePlan>], opts: &CutOptions) -> Option<[u8; 12]> {
+    if src.video.codec != "theora"
+        || !plans.iter().flatten().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode)
+    {
+        return None;
+    }
+    let (ictx, index) = open_input(&src.input.url).ok()?;
+    let params = ictx.stream(index)?.parameters();
+    // SAFETY: the stream's own record, read while its demuxer is open.
+    let ours = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return None;
+        }
+        theora_frame(std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize))?
+    };
+    let encoder = open_encoder(&src.video, default_bit_rate(src), &params, opts, &Signalling::default()).ok()?;
+    // SAFETY: the encoder's own record, read while it is open.
+    let theirs = unsafe {
+        let e = encoder.as_ptr();
+        if (*e).extradata.is_null() || (*e).extradata_size <= 0 {
+            return None;
+        }
+        theora_frame(std::slice::from_raw_parts((*e).extradata, (*e).extradata_size as usize))?
+    };
+    (ours != theirs).then_some(theirs)
+}
+
+/// Write `frame` into a Theora record's identification header (see
+/// [`theora_frame`]), leaving every other byte as it was.
+fn set_theora_frame(extradata: &mut [u8], frame: &[u8; 12]) {
+    let Some(at) = extradata.windows(7).position(|w| w == b"\x80theora") else { return };
+    if let Some(h) = extradata.get_mut(at + 10..at + 22) {
+        h.copy_from_slice(frame);
     }
 }
 
@@ -16498,8 +16668,21 @@ fn cut_into(
     let mut reel_plans: Vec<Vec<RangePlan>> = ranges_with_transitions(reels, master, &fits, opts);
     // A Theora master whose tables are not the encoder's: every picture
     // re-encoded, under the encoder's tables. See [`theora_seam_setup`].
+    // And one whose picture sits elsewhere in its frame: the same, under the
+    // encoder's frame. See [`theora_seam_frame`].
     let seam_setup = theora_seam_setup(src, &reel_plans, opts);
-    if seam_setup.is_some() {
+    let seam_frame = theora_seam_frame(src, &reel_plans, opts);
+    let theora_whole = seam_setup.is_some() || seam_frame.is_some();
+    // Every picture is the encoder's then, so the whole of its setup header
+    // goes with them: re-encoded whole for the picture's place alone, from
+    // a recording whose header differs only in the loop filter's limits
+    // (libtheora 1.1 against 1.2), the encoder's pictures were decoded under
+    // the recording's limits -- 39.6 dB at worst where its own gave 40.4.
+    let written_setup = seam_setup.clone().or_else(|| {
+        seam_frame?;
+        theora_setups(src, opts).and_then(|(ours, theirs)| (ours != theirs).then_some(theirs))
+    });
+    if theora_whole {
         for (n, plans) in reel_plans.iter_mut().enumerate() {
             for seg in plans.iter_mut().flat_map(|p| p.segments.iter_mut()) {
                 if seg.kind == SegmentKind::Copy {
@@ -16509,13 +16692,18 @@ fn cut_into(
                 }
             }
         }
+        // Said of what differs: the tables, or where the picture sits.
+        let what = if seam_setup.is_some() {
+            "its setup header's quantisers or Huffman tables are not the ones the encoder here \
+             writes -- GStreamer's theoraenc and encoders of the libtheora 1.0 days write VP3's --"
+        } else {
+            "its picture sits elsewhere in the coded frame than the encoder here puts it --"
+        };
         crate::note_once(format!(
-            "note: the Theora setup header of {} (its quantisers and Huffman tables) is not the \
-             one the encoder writes -- GStreamer's theoraenc and older encoders write VP3's -- \
-             and the pictures re-encoded at the ends of a range cannot stand among copied ones \
-             under one header, so every picture of the cut is written afresh under the \
-             encoder's. That is a decode and an encode of the whole of it, and the pictures are \
-             only as good as one pass can make them.",
+            "note: the Theora of {}: {what} and the pictures re-encoded at the ends of a range \
+             cannot stand among copied ones under one header, so every picture of the cut is \
+             written afresh under the encoder's. That is a decode and an encode of the whole of \
+             it, and the pictures are only as good as one pass can make them.",
             src.path
         ));
     }
@@ -16525,14 +16713,14 @@ fn cut_into(
     // under the encoder's Theora tables -- a re-encode. Held to the copies it
     // was handed, the check called each of those pictures a copy that came
     // back different. See [`CutOptions::replanned`].
-    if seam_setup.is_some() || unlike_records.iter().any(Option::is_some) {
+    if theora_whole || unlike_records.iter().any(Option::is_some) {
         if let Some(told) = &opts.replanned {
             let written: Vec<Vec<RangePlan>> = reels
                 .iter()
                 .enumerate()
                 .map(|(n, r)| {
                     let mut plans = r.plans.to_vec();
-                    if seam_setup.is_some() || unlike_records[n].is_some() {
+                    if theora_whole || unlike_records[n].is_some() {
                         for seg in plans.iter_mut().flat_map(|p| p.segments.iter_mut()) {
                             if seg.kind == SegmentKind::Copy {
                                 seg.kind = SegmentKind::Reencode;
@@ -17432,7 +17620,7 @@ fn cut_into(
         // SAFETY: the output stream's own record, copied from the master's
         // just above and not yet handed to the muxer; replaced whole, with
         // the padding libav reads past a record's end.
-        if let Some(setup) = &seam_setup {
+        if let Some(setup) = &written_setup {
             unsafe {
                 let p = ost.parameters().as_mut_ptr();
                 let record = if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
@@ -17450,6 +17638,17 @@ fn cut_into(
                 ff::ffi::av_freep(std::ptr::addr_of_mut!((*p).extradata).cast());
                 (*p).extradata = data;
                 (*p).extradata_size = record.len() as i32;
+            }
+        }
+        // SAFETY: as below. Every picture is the encoder's here, written in
+        // its frame. See [`theora_seam_frame`].
+        if let Some(frame) = &seam_frame {
+            unsafe {
+                let p = ost.parameters().as_mut_ptr();
+                if !(*p).extradata.is_null() && (*p).extradata_size > 0 {
+                    let record = std::slice::from_raw_parts_mut((*p).extradata, (*p).extradata_size as usize);
+                    set_theora_frame(record, frame);
+                }
             }
         }
         if let Some(shift) = key_shift {
@@ -20095,6 +20294,23 @@ mod tests {
             assert_eq!(theora_superblocks(&r), theora_superblocks(&record));
         }
         assert_eq!(theora_key_shift(b"\x80theora short"), None);
+    }
+
+    #[test]
+    fn a_theora_frame_is_read_and_written_in_the_identification_header() {
+        let mut record = vec![0, 42];
+        record.extend_from_slice(b"\x80theora");
+        record.extend_from_slice(&[3, 2, 1]);
+        record.extend_from_slice(&[0, 40, 0, 23, 0, 2, 128, 0, 1, 104, 0, 8]);
+        record.resize(2 + 42, 0xAA);
+        assert_eq!(theora_frame(&record), Some([0, 40, 0, 23, 0, 2, 128, 0, 1, 104, 0, 8]));
+        let theirs = [0, 40, 0, 23, 0, 2, 128, 0, 1, 104, 0, 4];
+        let mut r = record.clone();
+        set_theora_frame(&mut r, &theirs);
+        assert_eq!(theora_frame(&r), Some(theirs));
+        assert_eq!(r[..12], record[..12]);
+        assert_eq!(r[24..], record[24..]);
+        assert_eq!(theora_frame(b"\x80theora short"), None);
     }
 
     #[test]

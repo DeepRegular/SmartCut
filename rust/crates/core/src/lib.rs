@@ -3348,6 +3348,38 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
     {
         return None;
     }
+    // **Asked once a file, not once an open.** One open of a recording asks
+    // this more than once (the outline, the scan), and where the last
+    // cluster cannot be read the answer is a read of the whole file: a
+    // 12.7 MB `-copyts` file with a damaged tail was read three times over
+    // by one `--analyze`. The answer is the file's, so it is kept for as
+    // long as the file is the same size and age -- and only where the read
+    // came to an answer: one cut short (a share that went away, a stop) is
+    // asked again next time.
+    type Key = (String, u64, std::time::SystemTime, u64, u64);
+    static ASKED: std::sync::Mutex<Vec<(Key, Option<f64>)>> = std::sync::Mutex::new(Vec::new());
+    let key = std::fs::metadata(url)
+        .ok()
+        .and_then(|m| Some((url.to_string(), m.len(), m.modified().ok()?, stated.to_bits(), start.to_bits())));
+    if let Some(key) = &key {
+        if let Some(said) = ASKED.lock().ok().and_then(|a| a.iter().find(|(k, _)| k == key).map(|(_, s)| *s)) {
+            return said;
+        }
+    }
+    let said = stated_end_read(url, stated, start)?;
+    if let (Some(key), Ok(mut asked)) = (key, ASKED.lock()) {
+        // A few dozen files a session at most; the oldest go first.
+        if asked.len() >= 64 {
+            asked.remove(0);
+        }
+        asked.push((key, said));
+    }
+    said
+}
+
+/// [`stated_end_length`]'s read: `Some(answer)` where the file was read to
+/// one, `None` where it could not be (not opened, the reads cut short).
+fn stated_end_read(url: &str, stated: f64, start: f64) -> Option<Option<f64>> {
     let mut tail = input::demux(url).ok()?;
     // **Sought by time, past either end, and not by byte.** The last cue
     // at or before the later of the two ends is the last GOP whichever it
@@ -3382,7 +3414,7 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
         }
     };
     // Nearer the stated figure than the start plus it: an end.
-    ((end - stated).abs() < start / 2.0).then_some(stated - start)
+    Some(((end - stated).abs() < start / 2.0).then_some(stated - start))
 }
 
 /// Where the pictures that are cut run, from the first to the end of the
@@ -3584,10 +3616,11 @@ pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<Stri
                 format!("keeps {}-{}", hms(from), hms(to))
             } else if start >= last {
                 // Wholly past the last picture with no sound kept: the cut
-                // still writes that picture, once, a frame long (a range
-                // 15-18 of a share that stopped at 12, its sound off). Not
-                // nothing, and not held over the range either.
-                "keeps only the last picture (one frame)".to_string()
+                // still writes that picture, once (a range 15-18 of a share
+                // that stopped at 12, its sound off). Not nothing. How long
+                // it stays up is not said: a frame in a cut of its own, until
+                // the next recording where one is joined after it.
+                "keeps only the last picture".to_string()
             } else {
                 "keeps nothing".to_string()
             };

@@ -161,7 +161,9 @@ function tellHold() {
     const state = captureEdit();
     if (state && emit) emit("editor-state", state);
   }
-  const want = owesWalk() || walkWait !== null;
+  // And a ✂ still asking the stage where OUT's picture ends (`cutting`):
+  // the cross closed the page in that wait, and the cut never landed.
+  const want = owesWalk() || walkWait !== null || cutting !== null;
   if (want !== heldClose && invoke) {
     heldClose = want;
     invoke("hold_editor_close", { hold: want }).catch((e) => jlog(`hold_editor_close: ${e}`));
@@ -4796,6 +4798,10 @@ async function stepPicture(dir) {
   const first = Math.min(frame(), PICTURE_ASK, src.least_gap > 0 ? src.least_gap / 2 : PICTURE_ASK);
   const me = {};
   stepOwner = me;
+  // A move by hand like any other, once: its asks below are not counted
+  // (`stepAsking`), and a step pressed while a ✂ waited on the stage was
+  // undone when the cut landed -- on the one kind of recording that waits.
+  playheadMoves++;
   for (let s = first, i = 0; i < 16; s *= 2, i++) {
     const want = clamp(from + dir * s, 0, lastStop());
     stepAsking = true;
@@ -8682,9 +8688,23 @@ function whileCutting(p) {
   cutting = all;
   const done = () => {
     if (cutting === all) cutting = null;
+    if (heldClose) tellHold();
   };
   all.then(done, done);
+  // The window's cross waits for it too (`tellHold`); only a variable-rate
+  // recording's ✂ waits at all (`exactEnd`), and the others' land before
+  // anything could be pressed.
+  if (src && src.variable) tellHold();
   return p;
+}
+
+/// Until the ✂ in `cutting` has landed, for the cross and a row switch --
+/// within reason: a stage that never answers (a share that stopped
+/// answering) leaves them to go on without the cut, as they did before,
+/// rather than a cross that does nothing and a row that never comes.
+function cutLanded() {
+  if (!cutting) return Promise.resolve();
+  return Promise.race([cutting.catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
 }
 
 el("cut-range").addEventListener("click", () => whileCutting(cutSelection(false)));
@@ -10313,7 +10333,22 @@ function applyCmBlocks(blocks, marks = true) {
 
 el("editor-ok").addEventListener("click", async () => {
   // The cut made just before it is part of what OK hands over; see `cutting`.
-  if (cutting) await cutting.catch(() => {});
+  if (cutting) {
+    const asked = opensAsked;
+    const was = editId;
+    await cutting.catch(() => {});
+    // Another row double-clicked in that wait, come up once the open gave up
+    // on the stage (`cutLanded`, 10 s): the row somebody now wants, as below
+    // (`editId !== about`). Taken for the row OK was about, it was handed
+    // over and the window shut on it.
+    if (opensAsked !== asked && editId !== was) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+      const left = captureEdit();
+      if (left && emit) emit("editor-state", left);
+      return;
+    }
+  }
   // A row whose timeline is up while the files beside it are still being
   // read (`openPath`: `src` replaced, `swapping` not yet over). What was done
   // on it then is this row's, and `captureEdit` sends nothing until that read
@@ -10471,6 +10506,9 @@ if (listen) {
   // window goes once the walk has landed and what it moved is handed over,
   // and stays where the wait is stopped. See `owesWalk`.
   hear("editor-close-asked", async () => {
+    // The ✂ the cross was held for (`tellHold`), landed before what the
+    // window holds is handed over.
+    await cutLanded();
     if (owesWalk() && !(await waitForWalk())) return;
     if (leaving || okClosing !== null) return;
     clearTimeout(syncTimer);
@@ -10527,6 +10565,22 @@ if (listen) {
     // Whether this open is what put the recording up, which decides whether
     // the blocks below are part of it arriving or something done to it.
     const arriving = editId !== id || failedId === id || stalledId === id;
+    // A ✂ on the row being left still asking the stage where OUT's
+    // picture ends (`cutting`): this open replaced the recording under it,
+    // and the cut was dropped -- a Del on a phone recording, then another
+    // row double-clicked, left without it. Waited for as OK waits (within
+    // reason: `cutLanded`); a row asked for after this one in that wait is
+    // the one wanted.
+    if (arriving && cutting) {
+      await cutLanded();
+      if (asked !== opensAsked) return;
+      if (okClosing !== null) {
+        if (!ev.payload.pressed) return;
+        clearTimeout(okTimer);
+        okTimer = null;
+        okClosing = null;
+      }
+    }
     // Reloaded when the *row* changes, not merely the recording: two rows can
     // be the same file cut two different ways, and coming from one to the
     // other has to bring the other one's cuts with it.

@@ -7182,7 +7182,7 @@ async fn export(
         // output", "replacing x.ts") left out why.
         .map_err(|e| format!("{e:#}"))?;
         // Answered to the window, which says so: see `CutOptions::replanned`.
-        let replanned = note_replanned(&output, &replanned);
+        let replanned = note_replanned(&output, &replanned, &[plans.as_slice()]);
 
         // Read back out of the file just written, so what sits beside the
         // video is by construction the audio that is in it.
@@ -7314,14 +7314,31 @@ impl Exported {
 
 /// Write down what `replanned` says the export at `output` was written by,
 /// and whether that was not what it was given.
+///
+/// Answered `true` -- the window says the video it was to copy was
+/// re-encoded -- only where a reel `given` copies really lost one: the
+/// engine hands its plans back whenever a Theora cut is written under the
+/// encoder's tables or a reel is conformed for its record, and a run of
+/// short ranges that copied nothing to begin with, or a conformed reel with
+/// no copy in it, was told its copies had been re-encoded. The check after
+/// it is held to the plans either way.
 fn note_replanned(
     output: &str,
     replanned: &std::sync::OnceLock<Vec<Vec<smartcut_core::RangePlan>>>,
+    given: &[&[smartcut_core::RangePlan]],
 ) -> bool {
     match replanned.get() {
         Some(plans) => {
             locked(&REPLANNED).insert(output.to_string(), plans.clone());
-            true
+            let copies = |plans: &[smartcut_core::RangePlan]| {
+                plans
+                    .iter()
+                    .flat_map(|p| &p.segments)
+                    .filter(|s| s.kind == smartcut_core::plan::SegmentKind::Copy)
+                    .count()
+            };
+            plans.len() != given.len()
+                || given.iter().zip(plans).any(|(was, now)| copies(was) > copies(now))
         }
         None => {
             locked(&REPLANNED).remove(output);
@@ -7845,7 +7862,8 @@ async fn export_joined(
         )
         // With its causes, as `export` gives them.
         .map_err(|e| format!("{e:#}"))?;
-        let replanned = note_replanned(&output, &replanned);
+        let given: Vec<&[smartcut_core::RangePlan]> = plans.iter().map(Vec::as_slice).collect();
+        let replanned = note_replanned(&output, &replanned, &given);
 
         if audio_es.unwrap_or(false) {
             let beside = std::path::Path::new(&output).with_extension("aac");

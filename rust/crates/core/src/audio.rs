@@ -169,7 +169,7 @@ fn encoder_layout(
         return Some(keep.cloned().unwrap_or(want));
     }
     if let Some(keep) = keep.filter(|l| listed.contains(l)) {
-        return Some(keep.clone());
+        return Some(*keep);
     }
     if listed.contains(&want) {
         return Some(want);
@@ -923,6 +923,9 @@ pub struct Reencoder {
     /// is measured from. See `take_frame`.
     over: i64,
     reach: i64,
+    /// Where the last frame taken really ends, in the recording's samples:
+    /// `next`, but not held to the window's end. See `take_frame`.
+    ran_to: i64,
 }
 
 /// A packet [`Reencoder::take`] has not decoded yet, with what it was
@@ -1084,6 +1087,7 @@ impl Reencoder {
             place_at: None,
             over: 0,
             reach: 0,
+            ran_to: 0,
         })
     }
 
@@ -1227,6 +1231,7 @@ impl Reencoder {
             self.window = Some(window);
             self.next = window.0;
             self.reach = window.0;
+            self.ran_to = window.0;
             self.over = 0;
             self.opens = window.0;
             self.stage_tail = fades.tail;
@@ -1579,11 +1584,22 @@ impl Reencoder {
         // range short, by up to 14 ms, and the next range that much early,
         // where 0.9.13 laid it right. Nothing knocks a Vorbis stamp (no
         // broadcast carries it), so it is taken as 0.9.13 took it.
+        //
+        // **Measured from where the frame before really ended**, past the
+        // window's end as well: `next` is held to it. A frame knocked back
+        // across a range's end -- an MP2 frame of a .ts 11.4 ms back, from
+        // just after the end to 6 ms before it -- stood 11.4 ms behind the
+        // sound, but only 6 ms (under a quarter of its 26 ms) behind a `next`
+        // held at the end, so it was laid there: the range 6 ms long, and the
+        // next one that much late to its own end (44.1 kHz). Everywhere else
+        // the two are the same.
         let blocks = audio.codec == "vorbis";
         let back = self.next - lo;
-        let knocked =
-            back > slack || (!blocks && back > close && 4 * back > n && back < n && self.reach == self.next);
+        let back_run = self.ran_to.max(self.next) - lo;
+        let knocked = back > slack
+            || (!blocks && back_run > close && 4 * back_run > n && back_run < n && self.reach == self.next);
         self.next = self.next.max(hi);
+        self.ran_to = self.ran_to.max(first + n).max(self.next);
         // A damaged frame decoded as some other number of channels than the
         // track has, in no order swresample can rematrix -- 53 of them, at a
         // broadcast's join into a commercial -- is silence for its length,
@@ -1760,6 +1776,7 @@ impl Reencoder {
                 self.opens = from.saturating_add(skip).min(to);
                 self.next = self.opens;
                 self.reach = self.opens;
+                self.ran_to = self.opens;
                 self.over = 0;
             }
         }

@@ -616,6 +616,9 @@ fn run(
     // nothing is owed: see `head_owed`.
     let mut opened = false;
     let mut ranges_done = 0usize;
+    // The holes inside ranges the file could not keep and closed up (see
+    // [`Gap`]), in seconds over the whole file. See the note at the end.
+    let mut closed = 0.0f64;
     // Whether the boundaries of a track carried whole have been asked about
     // yet. See `patches` below.
     let mut asked_whole = false;
@@ -927,7 +930,7 @@ fn run(
             // an overlapping crossing, whose stretch sound-only lays its own
             // way.
             let at_out = (k == 0 && n > 0 && !pieces[n - 1].after.kind.overlaps()).then_some(placed);
-            let (reached, first, holes, kept) = take_range(
+            let (reached, first, holes, kept, lost) = take_range(
                 piece.src,
                 &track,
                 range,
@@ -946,6 +949,7 @@ fn run(
                 &mut gap,
                 owed,
             )?;
+            closed += lost;
             written = reached;
             // The silence kept is where the ranges before put this one.
             if kept {
@@ -1047,6 +1051,28 @@ fn run(
     // that removes the file.
     if crate::m2ts::standalone(output, opts.disc_clip) {
         crate::m2ts::restamp_or_say(output, opts.notes.as_deref());
+    }
+    // **Holes closed up, said.** Copied Opus or Vorbis into an `.ogg` /
+    // `.opus` (whose granules count samples and cannot carry a gap), or a
+    // codec with no silence of its own into a file with no clock: a track
+    // with lost packets came out with the sound after every hole early by
+    // the holes before it (0.7 s over 22 s of a web recording missing one
+    // packet in 31), and the run said nothing, where a .mka or a re-encode
+    // of the same ranges kept the length. The file is as it was; the run
+    // says so. Not a hole at a range's head (see `owed` above), nor holes
+    // that come to less than 15 ms over the file: a frame of the pictures is
+    // longer, and a clean track's stamps can wander that much (see
+    // `behind_by` in [`take_range`]).
+    if closed >= 0.015 {
+        let line = format!(
+            "note: {output} cannot keep the gaps in the sound where packets of it are missing, so \
+             {closed:.3}s of gaps inside the ranges were closed up and the sound after each runs \
+             that much early. Written as .mka, or with the sound re-encoded, the file keeps them."
+        );
+        crate::say!("{line}");
+        if let Some(Ok(mut notes)) = opts.notes.as_deref().map(|n| n.lock()) {
+            notes.push(line);
+        }
     }
     // **Nothing of the track in any range** -- a recording whose sound
     // begins after the ranges kept: the file was written with no frame in it
@@ -1843,7 +1869,7 @@ fn take_range(
     // Silence the range before ran out of sound for, laid (as `gap` lays a
     // hole) in front of this range's first frame; see `owed` in `run`.
     owed: f64,
-) -> Result<(f64, Option<Opening>, f64, bool)> {
+) -> Result<(f64, Option<Opening>, f64, bool, f64)> {
     // **And once more by the sound's own clock, where the first read began
     // inside the range.** A seek is made by the pictures, and lands where
     // their decode times say: in a recording whose sound is not stored
@@ -1937,6 +1963,34 @@ fn take_range(
         // end (`reached` and `before` are the copy's). See `gapped` below.
         let mut fed_to: Option<f64> = None;
         let mut holes = 0.0f64;
+        // **How far the sound laid has fallen behind the frames' stamps, for
+        // the run's note** (see `closed` in [`run`]): where a file that cannot
+        // keep a hole closes it up, the frames after it play early by it.
+        // Measured, not summed from the holes: each frame's stamp against
+        // the second frame's plus the lengths laid since -- each frame's own
+        // (libavcodec's parser for Vorbis, `Lengths::own`), as the file plays
+        // them -- and the range's answer is the middle of the last
+        // `TRAIL` of those. A sum of the holes said 0.46 s on an Opus .webm
+        // with nothing missing whose stamps wander 11-15 ms either way, and
+        // 20-41 ms on clean Ogg Vorbis, which libavformat stamps from block
+        // sizes it guesses: a frame after a long block and a short one 448
+        // samples late and as that much shorter, or a page's first frame
+        // late by two of those and frames after it early -- the frames' own
+        // lengths make up for every one. A lost packet leaves the rest of the
+        // range late by it; one with fewer than half of `TRAIL` frames after
+        // it in the range is not counted (nor one whose stamps are put back
+        // later in the range: the middle of the last `TRAIL` is from after
+        // that). And never more than the holes closed up, less those of
+        // just the slip (`closed_holes`): an .ogv whose Vorbis ffmpeg made
+        // again at 48 kHz from another .ogv carries that one's slips in its
+        // own stamps, 488 samples each, under a hole's size.
+        let mut lay_from: Option<f64> = None;
+        let mut laid_len = 0.0f64;
+        let mut laid_any = false;
+        let mut behind_by: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+        // The holes closed up in the range, but for those of just a slip.
+        let mut closed_holes = 0.0f64;
+        let slip = vorbis_slip(ictx.stream(track.stream_index).map(|s| s.parameters()).as_ref());
         // Whether `owed` was laid.
         let mut kept_owed = false;
         // How much longer than itself the container says the frame laid last
@@ -1999,6 +2053,14 @@ fn take_range(
                 (_, Some(frame)) if frame > 0.0 => lengths.of(&packet, in_tb, frame),
                 _ => lengths.own(&packet).unwrap_or(0.0),
             };
+            // See `behind_by`. Where a Vorbis packet's own length was not
+            // asked for above (a clock in samples, an Ogg file's: the stamps
+            // are taken as they are), it is asked for now, once, so the parser
+            // has every packet in order; what is laid is as it was.
+            if track.codec == "vorbis" && lengths.vorbis_last.is_none() {
+                lengths.own(&packet);
+            }
+            let vorbis_own = lengths.vorbis_last.take().filter(|&own| own > 0.0);
             if t >= range.1 {
                 // **Not on a frame whose stamp alone is past the range**: one
                 // frame of a recording knocked seconds ahead by a damaged
@@ -2276,6 +2338,21 @@ fn take_range(
                 }
                 continue;
             }
+            // See `behind_by`: from the second frame laid, whose length the
+            // Vorbis parser has from the frame before it.
+            if laid_any {
+                match lay_from {
+                    Some(from) => {
+                        if behind_by.len() == TRAIL {
+                            behind_by.pop_front();
+                        }
+                        behind_by.push_back(t - from - laid_len);
+                    }
+                    None => lay_from = Some(t),
+                }
+                laid_len += vorbis_own.or_else(|| lengths.again(&packet)).filter(|&own| own > 0.0).unwrap_or(dur);
+            }
+            laid_any = true;
             let mut hole = hole_before(reached, t, dur);
             // **A hole that is only this frame's stamp.** One frame of a
             // damaged recording stamped ahead of where it belongs, by more than
@@ -2334,7 +2411,12 @@ fn take_range(
                 let rewritten = mender.as_deref().is_some_and(|m| m.off_shape(next));
                 match gap.lay(octx, hole + owed, next, rewritten, track, written - owed, clock)? {
                     Some(kept) => written += kept - owed,
-                    None => holes += hole,
+                    None => {
+                        holes += hole;
+                        if !slip.is_some_and(|s| (hole - s).abs() < 5e-4) {
+                            closed_holes += hole;
+                        }
+                    }
                 }
             }
             if gap.bare() {
@@ -2425,9 +2507,45 @@ fn take_range(
                 written += kept - longer;
             }
         }
-        return Ok((written, first, holes, kept_owed));
+        // The middle of what was measured last, up to the holes closed up.
+        let mut trail: Vec<f64> = behind_by.into_iter().collect();
+        trail.sort_by(f64::total_cmp);
+        let lost = trail.get(trail.len() / 2).copied().unwrap_or(0.0).clamp(0.0, closed_holes);
+        return Ok((written, first, holes, kept_owed, lost));
     }
 }
+
+/// How far libavformat stamps a frame of Ogg Vorbis past where it begins at a
+/// long block followed by a short one: (long - short) / 4 samples, 448 of
+/// them (10 ms at 44.1 kHz) with libvorbis's 256 and 2048. Read as a hole
+/// and closed up, rightly -- nothing is missing -- but not a hole to tell the
+/// run about: a clean 44.1 kHz .ogv has one every few frames (0.76 s of them
+/// in 18 s). A lost packet leaves short/2, (short + long)/4 or long/2
+/// samples, never this. `None` for any other track. See `behind_by` in
+/// [`take_range`].
+fn vorbis_slip(par: Option<&ff::codec::Parameters>) -> Option<f64> {
+    let par = par.filter(|p| p.id() == ff::codec::Id::VORBIS)?;
+    // SAFETY: the extradata is read within its stated size.
+    let (extra, rate) = unsafe {
+        let p = par.as_ptr();
+        let size = usize::try_from((*p).extradata_size).ok()?;
+        if (*p).extradata.is_null() || size == 0 {
+            return None;
+        }
+        (std::slice::from_raw_parts((*p).extradata, size), (*p).sample_rate)
+    };
+    // The identification header, wherever the headers' lacing puts it: its
+    // block sizes are the byte 28 bytes in, as two powers of two.
+    let at = extra.windows(7).position(|w| w == b"\x01vorbis")?;
+    let sizes = *extra.get(at + 28)?;
+    let (short, long) = (1u32 << (sizes & 0x0F), 1u32 << (sizes >> 4));
+    (rate > 0 && long > short).then(|| f64::from((long - short) / 4) / f64::from(rate))
+}
+
+/// How many of a range's last frames [`take_range`] reads how far the sound
+/// has fallen behind from (`behind_by`): about a second of AAC, Opus or
+/// Vorbis.
+const TRAIL: usize = 64;
 
 /// One step of [`take_range`]'s read: the next packet read, a frame of the
 /// track handed to `due` (through `late`), the read over where the pictures
@@ -2809,6 +2927,10 @@ pub(crate) struct Lengths {
     /// libavcodec's Vorbis parser, which keeps the size of the block before:
     /// fed every packet in order from wherever the read began.
     vorbis: *mut ff::ffi::AVVorbisParseContext,
+    /// What that parser answered for the last packet it was fed, in seconds
+    /// (nought where it could not say), until taken; `None` for any other
+    /// track. See `behind_by` in [`take_range`].
+    pub(crate) vorbis_last: Option<f64>,
 }
 
 impl Lengths {
@@ -2824,7 +2946,7 @@ impl Lengths {
                     ff::ffi::av_vorbis_parse_init((*p).extradata, (*p).extradata_size)
                 }
             });
-        Lengths { par, vorbis }
+        Lengths { par, vorbis, vorbis_last: None }
     }
 
     pub(crate) fn of(&mut self, packet: &ff::Packet, tb: f64, said: f64) -> f64 {
@@ -2883,6 +3005,7 @@ impl Lengths {
                         &mut flags,
                     )
                 };
+                self.vorbis_last = Some(f64::from(n.max(0)) / f64::from(rate));
                 (i64::from(n), rate)
             }
             _ => (0, rate),
