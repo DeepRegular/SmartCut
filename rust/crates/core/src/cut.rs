@@ -1117,6 +1117,10 @@ struct SegmentCtx<'a> {
     /// What the recording says about its own colour, read once for the
     /// whole cut. See [`signalling_of`].
     signalling: &'a Signalling,
+    /// Theora whose picture sits elsewhere in its coded frame than the
+    /// encoder here would put it: its seams are decoded and written as the
+    /// whole coded frame. See [`theora_seam_frame`].
+    theora_frame: bool,
 }
 
 /// Everything the writer needs that is shared across segments.
@@ -10643,6 +10647,24 @@ fn theora_frame(extradata: &[u8]) -> Option<[u8; 12]> {
     extradata.get(at + 10..at + 22)?.try_into().ok()
 }
 
+/// Whether a Theora cut's seams are written as the whole coded frame (see
+/// [`theora_seam_frame`]): where the picture's place differs from the
+/// encoder's (`frame`), the tables do not (`setup`), and no re-encoded
+/// picture is made at the picture's size (`made`: a transition or a reel
+/// conformed to the master).
+fn theora_full_frame(setup: bool, frame: bool, made: bool) -> bool {
+    frame && !setup && !made
+}
+
+/// Have a decoder hand pictures over as the whole coded frame, the border
+/// round the picture included, rather than cut to the picture. libavcodec's
+/// Theora decoder states the picture's place as the frame's cropping and
+/// leaves the cut to the caller.
+fn keep_the_coded_frame(context: &mut ff::codec::context::Context) {
+    // SAFETY: a field of a context not yet opened.
+    unsafe { (*context.as_mut_ptr()).apply_cropping = 0 };
+}
+
 /// **The frame a Theora seam is coded in, where it is not the
 /// recording's.** The identification header says how large the coded frame
 /// is and where in it the picture sits, and the output has one header: the
@@ -10654,10 +10676,17 @@ fn theora_frame(extradata: &[u8]) -> Option<[u8; 12]> {
 /// picture sits four rows down had every re-encoded picture of a cut 24 dB
 /// off (47 where the two agree), and where the cut was written whole for a
 /// foreign setup header ([`theora_seam_setup`]) every picture was. Where they
-/// differ the cut is written whole as it is for a setup header, and under
-/// the encoder's frame. The encoder's frame, or `None` where the master is
-/// not Theora, nothing is re-encoded, or the two agree (every ffmpeg- and
-/// GStreamer-made recording: its cuts are as they were).
+/// differ, the seams are decoded and encoded as the whole coded frame (the
+/// encoder then writes the recording's frame, its picture at the top left of
+/// a frame that is all picture), and the recording's header, which says
+/// where in that frame the picture is, stands over them and the copies
+/// alike: a centred 640x360 `.ogv` cut as losslessly as any other. Only
+/// where a picture of the cut is made at the picture's size (a transition, a
+/// reel conformed) or the tables differ as well is the cut written whole, as
+/// for a setup header, under the encoder's frame (see [`theora_full_frame`]).
+/// The encoder's frame, or `None` where the master is not Theora, nothing is
+/// re-encoded, or the two agree (every ffmpeg- and GStreamer-made recording:
+/// its cuts are as they were).
 fn theora_seam_frame(src: &Source, plans: &[Vec<RangePlan>], opts: &CutOptions) -> Option<[u8; 12]> {
     if src.video.codec != "theora"
         || !plans.iter().flatten().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode)
@@ -12167,7 +12196,30 @@ fn reencode_segment(
     // whether that picture is in or out.
     let tol = fd * 1e-3;
 
-    let mut decoder = crate::video_context(params.clone())?.decoder().video()?;
+    let mut decoder = {
+        let mut context = crate::video_context(params.clone())?;
+        if ctx.theora_frame {
+            keep_the_coded_frame(&mut context);
+        }
+        context.decoder().video()?
+    };
+    // The size of the whole coded frame, which every picture decoded for a
+    // seam must come back at. See [`theora_seam_frame`].
+    let coded_frame = if ctx.theora_frame {
+        // SAFETY: the stream's own record, read while its demuxer is open.
+        let record = unsafe {
+            let p = params.as_ptr();
+            if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+            }
+        };
+        let f = theora_frame(record).ok_or_else(|| anyhow!("the Theora record states no frame"))?;
+        Some((u32::from(u16::from_be_bytes([f[0], f[1]])) * 16, u32::from(u16::from_be_bytes([f[2], f[3]])) * 16))
+    } else {
+        None
+    };
     // See [`Mpeg4LeadingB`].
     let mut leading_b = Mpeg4LeadingB::new(&params);
     // MPEG-2 is told how its pictures are shown after it has written them;
@@ -12398,6 +12450,17 @@ fn reencode_segment(
                     let own = with_mpeg4_config(&params, config);
                     encoder = open_pictures(&own, &src.video, signalling)?;
                     vol_params = Some(own);
+                }
+            }
+            if let Some((w, h)) = coded_frame {
+                if ($f.width(), $f.height()) != (w, h) {
+                    bail!(
+                        "a Theora picture decoded at {}x{} where its coded frame is {w}x{h}: the \
+                         picture sits elsewhere in that frame than the encoder here puts it, and \
+                         this FFmpeg's decoder does not hand the frame over whole",
+                        $f.width(),
+                        $f.height()
+                    );
                 }
             }
             if !std::mem::replace(&mut reshaped, true) {
@@ -16672,6 +16735,21 @@ fn cut_into(
     // encoder's frame. See [`theora_seam_frame`].
     let seam_setup = theora_seam_setup(src, &reel_plans, opts);
     let seam_frame = theora_seam_frame(src, &reel_plans, opts);
+    // **Where only the picture's place differs, the seams are written as
+    // the whole coded frame**, the border the recording's decoder fills
+    // included, and the copies around them stay copies under the
+    // recording's own header. Not where a re-encoded picture is made
+    // rather than decoded -- a transition, a reel conformed to the master --
+    // which is drawn at the picture's size: that cut is written whole as
+    // before. Nor where the tables differ as well (written whole anyway).
+    let made = reel_plans.iter().enumerate().any(|(n, plans)| {
+        plans
+            .iter()
+            .flat_map(|p| &p.segments)
+            .any(|s| s.kind == SegmentKind::Reencode && (s.retouch.is_some() || fits[n].video))
+    });
+    let theora_frame = theora_full_frame(seam_setup.is_some(), seam_frame.is_some(), made);
+    let seam_frame = seam_frame.filter(|_| !theora_frame);
     let theora_whole = seam_setup.is_some() || seam_frame.is_some();
     // Every picture is the encoder's then, so the whole of its setup header
     // goes with them: re-encoded whole for the picture's place alone, from
@@ -16692,12 +16770,14 @@ fn cut_into(
                 }
             }
         }
-        // Said of what differs: the tables, or where the picture sits.
+        // Said of what differs: the tables, or where the picture sits (only
+        // where a picture is made afresh: see `theora_frame` above).
         let what = if seam_setup.is_some() {
             "its setup header's quantisers or Huffman tables are not the ones the encoder here \
              writes -- GStreamer's theoraenc and encoders of the libtheora 1.0 days write VP3's --"
         } else {
-            "its picture sits elsewhere in the coded frame than the encoder here puts it --"
+            "its picture sits elsewhere in the coded frame than the encoder here puts it, and \
+             a transition or a joined recording fitted to it is drawn at the picture's size --"
         };
         crate::note_once(format!(
             "note: the Theora of {}: {what} and the pictures re-encoded at the ends of a range \
@@ -19359,6 +19439,7 @@ fn cut_into(
                 first: first_segment,
                 last: n + 1 == plan.segments.len(),
                 signalling: &signalling,
+                theora_frame,
             };
             // Each segment reports the span it actually occupied, so the
             // next one starts exactly where it ended -- no reliance on the
@@ -20311,6 +20392,87 @@ mod tests {
         assert_eq!(r[..12], record[..12]);
         assert_eq!(r[24..], record[24..]);
         assert_eq!(theora_frame(b"\x80theora short"), None);
+    }
+
+    /// A seam of Theora whose picture sits inside its coded frame is decoded
+    /// as the whole frame and written as one: the decoder hands the frame
+    /// over whole, border and all, and cut to the picture it is exactly the
+    /// picture a player shows -- so an encoder fed the whole frame, under the
+    /// recording's header, writes what the recording's own pictures are.
+    #[test]
+    fn a_theora_picture_inside_its_frame_is_decoded_as_the_whole_frame() {
+        ff::init().unwrap();
+        assert!(theora_full_frame(false, true, false));
+        assert!(!theora_full_frame(true, true, false));
+        assert!(!theora_full_frame(false, true, true));
+        assert!(!theora_full_frame(false, false, false));
+        let Some(codec) = ff::encoder::find_by_name("libtheora") else { return };
+        let (w, h) = (64u32, 48u32);
+        let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().video().unwrap();
+        enc.set_width(w);
+        enc.set_height(h);
+        enc.set_format(ff::format::Pixel::YUV420P);
+        enc.set_time_base((1, 25));
+        enc.set_bit_rate(400_000);
+        let mut enc = enc.open().unwrap();
+        let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, w, h);
+        for plane in 0..3 {
+            let stride = frame.stride(plane);
+            for (i, b) in frame.data_mut(plane).iter_mut().enumerate() {
+                *b = ((i % stride) * 5 + (i / stride) * 11 + plane * 40) as u8;
+            }
+        }
+        frame.set_pts(Some(0));
+        enc.send_frame(&frame).unwrap();
+        enc.send_eof().unwrap();
+        let mut key = ff::Packet::empty();
+        enc.receive_packet(&mut key).unwrap();
+        let whole = unsafe {
+            let e = enc.as_ptr();
+            std::slice::from_raw_parts((*e).extradata, (*e).extradata_size as usize).to_vec()
+        };
+        assert_eq!(theora_frame(&whole), Some([0, 4, 0, 3, 0, 0, 64, 0, 0, 48, 0, 0]));
+        // A 50x30 picture ten rows down (PICY counts from the bottom: 48 - 30
+        // - 10), at the left; and one six columns in, which libavcodec cuts
+        // only to an aligned column when it cuts (so that one is only read
+        // whole here).
+        let mut inside = whole.clone();
+        set_theora_frame(&mut inside, &[0, 4, 0, 3, 0, 0, 50, 0, 0, 30, 0, 8]);
+        let mut across = whole.clone();
+        set_theora_frame(&mut across, &[0, 4, 0, 3, 0, 0, 50, 0, 0, 30, 6, 8]);
+        let decode = |extradata: &[u8], whole_frame: bool| {
+            let mut dec = ff::codec::context::Context::new_with_codec(ff::decoder::find(ff::codec::Id::THEORA).unwrap());
+            unsafe {
+                let d = dec.as_mut_ptr();
+                (*d).extradata = ff::ffi::av_mallocz(extradata.len() + 64) as *mut u8;
+                std::ptr::copy_nonoverlapping(extradata.as_ptr(), (*d).extradata, extradata.len());
+                (*d).extradata_size = extradata.len() as i32;
+            }
+            if whole_frame {
+                keep_the_coded_frame(&mut dec);
+            }
+            let mut dec = dec.decoder().video().unwrap();
+            dec.send_packet(&key).unwrap();
+            let mut out = ff::frame::Video::empty();
+            dec.receive_frame(&mut out).unwrap();
+            out
+        };
+        let rows = |f: &ff::frame::Video, plane: usize, x: usize, y: usize, w: usize, h: usize| {
+            (y..y + h).map(|r| f.data(plane)[r * f.stride(plane) + x..][..w].to_vec()).collect::<Vec<_>>()
+        };
+        let all = decode(&whole, false);
+        let kept = decode(&inside, true);
+        assert_eq!((kept.width(), kept.height()), (w, h));
+        let kept_across = decode(&across, true);
+        assert_eq!((kept_across.width(), kept_across.height()), (w, h));
+        let shown = decode(&inside, false);
+        assert_eq!((shown.width(), shown.height()), (50, 30));
+        for plane in 0..3 {
+            let s = if plane == 0 { 1 } else { 2 };
+            assert_eq!(rows(&kept, plane, 0, 0, 64 / s, 48 / s), rows(&all, plane, 0, 0, 64 / s, 48 / s));
+            assert_eq!(rows(&kept_across, plane, 0, 0, 64 / s, 48 / s), rows(&all, plane, 0, 0, 64 / s, 48 / s));
+            assert_eq!(rows(&shown, plane, 0, 0, 50 / s, 30 / s), rows(&all, plane, 0, 10 / s, 50 / s, 30 / s));
+        }
     }
 
     #[test]

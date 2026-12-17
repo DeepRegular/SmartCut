@@ -71,6 +71,9 @@ where there is one. The release notes link here rather than listing these.
   seam: the first frame after a cut keeps part of its data in the frame before.
 - In a join, "the clip after, fading in" (`--join-fade-in`) does not apply at
   the head of a clip whose sound is AC-3, E-AC-3, MP3 or Opus.
+- A `.mkv` whose copy was cut short (an interrupted copy or download of a
+  finished file) still states its full length. Joined, it leaves a gap of up to
+  a few seconds after its last picture. Cutting the file alone is right.
 - Sound-only output to `.opus`, `.ogg` or `.caf`, or FLAC copied to `.flac`, of a
   range that opens inside a dropout in the sound: these formats cannot hold
   silence, so the range's head does not line up with the cut. A dropout stored
@@ -137,6 +140,13 @@ where there is one. The release notes link here rather than listing these.
 - H.264 or HEVC in `.avi`.
 - Bare streams with no container (`.h264` and the like).
 - Xvid or DivX `.avi` with packed B pictures.
+
+## Linux
+
+- The Linux builds (tar.gz, deb, AppImage and Flatpak) cannot encode Theora.
+  A Theora cut that needs a seam or a transition re-encoded fails with "no
+  encoder for THEORA"; one that only copies works. The Windows build is not
+  affected.
 
 ## Windows
 
