@@ -8687,16 +8687,50 @@ function whileCutting(p) {
   const all = cutting ? Promise.allSettled([cutting, p]) : p;
   cutting = all;
   const done = () => {
-    if (cutting === all) cutting = null;
+    if (cutting === all) {
+      cutting = null;
+      cutSaid();
+    }
     if (heldClose) tellHold();
   };
   all.then(done, done);
   // The window's cross waits for it too (`tellHold`); only a variable-rate
   // recording's ✂ waits at all (`exactEnd`), and the others' land before
   // anything could be pressed.
-  if (src && src.variable) tellHold();
+  if (src && src.variable) {
+    tellHold();
+    // And the list, whose run, batch and saved project would otherwise take
+    // the row without the cut (`editor-cutting`, `cutLandedNow` in app.js).
+    if (!cutTold && emit && !leaving) {
+      cutTold = true;
+      emit("editor-cutting", { id: editId, pending: true });
+    }
+  }
   return p;
 }
+
+/// Whether the list has been told a ✂ is waiting (`whileCutting`).
+let cutTold = false;
+/// The ✂ waits are over (landed, dropped or given up on): the list told,
+/// after the report that carries the cut -- sent now rather than after
+/// `sync`'s debounce, which a run started in that moment would not wait for.
+function cutSaid() {
+  if (!cutTold) return;
+  cutTold = false;
+  if (!emit) return;
+  if (syncTimer && !leaving) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    const state = captureEdit();
+    if (state) emit("editor-state", state);
+  }
+  emit("editor-cutting", { id: editId, pending: false });
+}
+
+/// The row a double-click in the list asked for while a row switch waits
+/// on a ✂ (`cutLanded` in the `editor-open` handler): the list is on that
+/// row already, as in the walk's wait (`switchAsked`). See `cancelEdit`.
+let cutSwitch = null;
 
 /// Until the ✂ in `cutting` has landed, for the cross and a row switch --
 /// within reason: a stage that never answers (a share that stopped
@@ -8733,8 +8767,30 @@ async function cutOutside() {
   seekOut(keptAt(put, 0));
   jlog(`cut outside, kept ${JSON.stringify(keep)}`);
 }
-el("undo-cut").addEventListener("click", () => stepHistory(past, undone));
-el("redo-cut").addEventListener("click", () => stepHistory(undone, past));
+/// 取消 (`back`) or やり直し, pressed while a ✂ waits on the stage
+/// (`cutting`): taken once the cut has landed, so that it steps over the
+/// cut. Taken at once, it changed the cuts under the ✂, which then dropped
+/// itself (`exactEnd`), and the step went to the edit before -- Del then
+/// Ctrl+Z on a phone recording left the cut unmade and OUT taken back.
+/// Not where the recording changed in the wait. The piles are named when
+/// it is taken: the cut landing replaces `undone`. Waited for in its turn
+/// by OK, the cross and a row switch (`whileCutting`), which would
+/// otherwise hand over the cut it is about to take back.
+function historyStep(back) {
+  const go = () => (back ? stepHistory(past, undone) : stepHistory(undone, past));
+  if (!cutting) {
+    go();
+    return;
+  }
+  const was = src;
+  whileCutting(
+    cutLanded().then(() => {
+      if (src === was && !leaving) go();
+    }),
+  );
+}
+el("undo-cut").addEventListener("click", () => historyStep(true));
+el("redo-cut").addEventListener("click", () => historyStep(false));
 el("clear-all").addEventListener("click", () => {
   if (!src) return;
   // Nothing to clear is not a step: taken as one, it emptied the redo list
@@ -8942,13 +8998,12 @@ window.addEventListener("keydown", (ev) => {
   // by, Ctrl+Shift+Z the one editors are.
   if ((ev.ctrlKey || ev.metaKey) && (ev.key === "z" || ev.key === "Z")) {
     ev.preventDefault();
-    if (ev.shiftKey) stepHistory(undone, past);
-    else stepHistory(past, undone);
+    historyStep(!ev.shiftKey);
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && (ev.key === "y" || ev.key === "Y")) {
     ev.preventDefault();
-    stepHistory(undone, past);
+    historyStep(false);
     return;
   }
   // Ctrl with the left and right keys walks the marks; see `toKeyframe`.
@@ -10336,12 +10391,16 @@ el("editor-ok").addEventListener("click", async () => {
   if (cutting) {
     const asked = opensAsked;
     const was = editId;
+    const gen = openGen;
     await cutting.catch(() => {});
     // Another row double-clicked in that wait, come up once the open gave up
     // on the stage (`cutLanded`, 10 s): the row somebody now wants, as below
     // (`editId !== about`). Taken for the row OK was about, it was handed
-    // over and the window shut on it.
-    if (opensAsked !== asked && editId !== was) {
+    // over and the window shut on it. And any open begun in that wait, the
+    // same row asked for again after another among them: an open that no
+    // longer waits on this ✂ (the switch that gave up on it let it go) came
+    // up on the row OK was pressed on, and the window shut on it.
+    if (opensAsked !== asked && (editId !== was || openGen !== gen)) {
       clearTimeout(syncTimer);
       syncTimer = null;
       const left = captureEdit();
@@ -10442,8 +10501,10 @@ function cancelEdit(shown = showingLeft() ? shownId : null) {
   // list is on that row already: told first that the window is back on this
   // one, as for an open that failed, or the cancel named a row the list was
   // not editing and nothing was put back -- the cut dropped here was written.
-  if (emit && walkWait && switchAsked !== null && editId !== null && editId !== switchAsked) {
-    emit("editor-back", { id: editId, failed: switchAsked });
+  // The same in a ✂'s wait (`cutSwitch`).
+  const pend = walkWait && switchAsked !== null ? switchAsked : cutSwitch;
+  if (emit && pend !== null && editId !== null && editId !== pend) {
+    emit("editor-back", { id: editId, failed: pend });
   }
   if (emit) emit("editor-cancel", { id: editId, shown });
   setTimeout(() => invoke("close_editor"), 80);
@@ -10465,6 +10526,20 @@ let asking = false;
 /// away.
 async function askCancelEdit() {
   if (okClosing !== null) return;
+  // A ✂ still asking the stage (`cutting`) is part of what is being left,
+  // and whether there is anything to lose is asked once it has landed: Del
+  // then Escape on an untouched phone recording closed without the question
+  // the same keys put up on any other recording. One wait, as one question.
+  if (cutting) {
+    if (asking) return;
+    asking = true;
+    try {
+      await cutLanded();
+    } finally {
+      asking = false;
+    }
+    if (okClosing !== null || leaving) return;
+  }
   if (!touched() || !dialog) {
     cancelEdit();
     return;
@@ -10481,16 +10556,28 @@ async function askCancelEdit() {
   // away, whether the open on its way has come up meanwhile or failed and
   // left the window on it.
   const shown = showingLeft() ? shownId : null;
+  // And a row the list was already on when the question went up, the
+  // switch to it waiting for the walk or a ✂ (`switchAsked`, `cutSwitch`):
+  // what is answered is this visit all the same. Come up behind the
+  // question, that row made a yes drop nothing -- the window stayed on it
+  // and the cut thrown away was written. Cancelled then as an open that
+  // hangs is (`showingLeft`): that row, with this one's visit.
+  const pending = walkWait && switchAsked !== null ? switchAsked : cutSwitch;
+  let over = shown;
   try {
     const go = await dialog.ask(tr("editor.dropBody"), {
       title: tr("editor.dropTitle"),
       kind: "warning",
     });
-    if (!go || (editId !== about && (shown === null || editId !== shown))) return;
+    if (!go) return;
+    if (editId !== about) {
+      if (pending !== null && pending !== about && editId === pending) over = about;
+      else if (shown === null || editId !== shown) return;
+    }
   } finally {
     asking = false;
   }
-  cancelEdit(shown);
+  cancelEdit(over);
 }
 
 if (listen) {
@@ -10560,11 +10647,27 @@ if (listen) {
         switchAsked = null;
         if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
       }
+      // The same in a ✂'s wait (`cutSwitch`, below), where the ✂ was made
+      // while this row's own files were still being read after its walk.
+      if (cutSwitch !== null && cutSwitch !== id && editId === id) {
+        cutSwitch = null;
+        if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+      }
       return;
     }
     // Whether this open is what put the recording up, which decides whether
     // the blocks below are part of it arriving or something done to it.
     const arriving = editId !== id || failedId === id || stalledId === id;
+    // The row a ✂'s wait holds the window on, pressed again while the switch
+    // to another row waits (`cutSwitch`): that switch is dropped
+    // (`opensAsked`) and the window never left this row, but the list took
+    // the press as a new visit, begun from its last report -- with the cuts
+    // made before it, which キャンセル then kept. Told it is the same visit,
+    // as in the walk's wait above (`editor-stay`).
+    if (!arriving && cutSwitch !== null && cutSwitch !== id && editId === id) {
+      cutSwitch = null;
+      if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+    }
     // A ✂ on the row being left still asking the stage where OUT's
     // picture ends (`cutting`): this open replaced the recording under it,
     // and the cut was dropped -- a Del on a phone recording, then another
@@ -10572,8 +10675,20 @@ if (listen) {
     // reason: `cutLanded`); a row asked for after this one in that wait is
     // the one wanted.
     if (arriving && cutting) {
+      cutSwitch = id;
       await cutLanded();
+      if (cutSwitch === id) cutSwitch = null;
       if (asked !== opensAsked) return;
+      // キャンセル taken in that wait has thrown the visit away and said so
+      // to the list (`cancelEdit`); the window is going.
+      if (leaving) return;
+      // Given up on (a stage that has not answered in 10 s): the row it was
+      // asked on is being left, and the answer, when it comes, cuts nothing
+      // on the row coming up (`exactEnd`). Still waited on, OK on that row
+      // did nothing until it came and the cross waited its 10 s again.
+      // OK pressed on the row being left holds on to it by itself.
+      cutting = null;
+      cutSaid();
       if (okClosing !== null) {
         if (!ev.payload.pressed) return;
         clearTimeout(okTimer);

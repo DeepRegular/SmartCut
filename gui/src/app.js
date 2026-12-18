@@ -848,6 +848,14 @@ if (listen) {
         const ended = seenEnd !== undefined ? seenEnd : outlineSeen(gone);
         if (ended !== undefined) gone.seen = ended;
         gone.walkOwed = false;
+        // And its last cut run on to the list's read, as a report for a row
+        // in the list runs it (`seenOn`, `heldOn` below): one to the
+        // outline's end of a recording the list read longer since, or to
+        // the end the visit held. Left there, 削除を元に戻す put the row back
+        // with the cut short of the list's end, nothing read it again, and
+        // the run wrote the pictures past it.
+        seenOn(gone);
+        heldOn(gone);
         // With the commercial answer that edit took, where the removal put
         // the one from before the visit back (`cmTaken`, see `remove`): the
         // finding's marks are in this report, and the row came back still
@@ -1184,6 +1192,14 @@ if (listen) {
     clip.edited = wasEdited;
   };
 
+  // A ✂ on a variable-rate row still asking the stage where OUT's picture
+  // ends (`cutting` in main.js): the cut is not in the row's edit until it
+  // lands, and the editor reports it just before it says it has.
+  listen("editor-cutting", (ev) => {
+    const { id, pending } = ev.payload || {};
+    cutPendingId = pending && Number.isFinite(id) ? id : null;
+  });
+
   // OK pressed: what it handed over (the `editor-state` sent just before
   // this) is what a キャンセル in the close delay that follows -- the same
   // row opened again at once -- goes back to. Left on the visit's start, the
@@ -1320,6 +1336,7 @@ if (listen) {
     const from = cutBefore;
     cutBefore = undefined;
     leftVisits.clear();
+    cutPendingId = null;
     // Nothing is owed by a window that is not there: every row, not only
     // the last one it was on -- a row it waited on while the list had moved
     // on (`walkOwedRow`) may have had no word since.
@@ -2577,8 +2594,11 @@ function lastCutOn(clip, was, now, seen) {
   // open pressed again) is sent this edit with `ranTo`, and runs the last
   // cut on from there as its walk lands. Left at the visit's first end, the
   // cut now at `now` ran on by neither `ranTo` nor the outline's end, and
-  // the grown tail was written under it.
-  if (clip === editing) clip.ranTo = now;
+  // the grown tail was written under it. And a row the window has left
+  // (`leftVisits`): `editor-back` makes it the row on screen again without a
+  // fresh press, and the window's open of it pressed again (a stalled walk)
+  // is sent the same `ranTo`.
+  if (clip === editing || (clip && Number.isFinite(clip.id) && leftVisits.has(clip.id))) clip.ranTo = now;
   return true;
 }
 
@@ -10931,6 +10951,8 @@ async function startExport() {
   abort = false;
   // Nothing to collect from the editor first: it reports every change as it
   // makes it, so what the list holds is already what is on screen in there.
+  // Except a ✂ still waiting on its stage (`cutLandedNow`).
+  await cutLandedNow();
   // Except a row's length, where its recording changed under it: read again
   // after a visit (`recheckLength`), which the run waits for.
   rereading = true;
@@ -12498,6 +12520,18 @@ async function walkOwedNow(among = clips) {
   return walkOwedRow(among);
 }
 
+/// The row whose ✂ is still waiting on the editor's stage (`editor-cutting`),
+/// or null. A run started or a list put down in that wait took the row
+/// without the cut, which then landed in the editor and the list: the output
+/// kept the pictures the window showed cut.
+let cutPendingId = null;
+
+/// Until that ✂ has landed, within the bound the editor itself gives it
+/// (`cutLanded` in main.js: 10 s, after which it drops the cut).
+async function cutLandedNow() {
+  for (let i = 0; i < 220 && cutPendingId !== null; i++) await new Promise((r) => setTimeout(r, 50));
+}
+
 /// Put the list down as a file, and say nothing about it.
 ///
 /// The writing half of 保存, without the part that says this is now the
@@ -12505,6 +12539,8 @@ async function walkOwedNow(among = clips) {
 /// given; see `projectForQueue`. That copy is also the one caller that asks
 /// for the output settings whether or not they have been settled.
 async function putProject(path, settled = outputSettled, forRun = false, took = null) {
+  // Nor with a ✂ in the editor still waiting on its stage: see `cutLandedNow`.
+  await cutLandedNow();
   // Nor with the row the editor is on cut by hand before its walk landed:
   // see `walkOwedRow`.
   const owed = await walkOwedNow();

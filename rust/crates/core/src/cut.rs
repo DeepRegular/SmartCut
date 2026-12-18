@@ -1239,6 +1239,10 @@ struct Writer {
     ends: Option<i64>,
     /// The latest display position written, so the last picture is known.
     top_written: Option<i64>,
+    /// The latest any picture written is up until on the output's clock,
+    /// its start and its length each rounded onto it as the muxer has them.
+    /// See the Matroska hold in `emit_one`.
+    until_written: Option<i64>,
     /// The H.264 parameter sets in force in a recording, and those the
     /// output last stated. See [`H264Sets`].
     h264_sets: Option<H264Sets>,
@@ -2275,8 +2279,35 @@ impl Writer {
                 "matroska" | "webm" | "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "ismv" | "f4v"
             )
         {
+            // In Matroska not on a picture shown before the last where the
+            // pictures written already reach the end: the last in decode
+            // order can be a B picture shown before the last one, and a
+            // Theora reel conformed into an H.264 master with B pictures,
+            // the last of a join, had that block made two frames long for
+            // nothing. Where they fall short it is still held, as it is the
+            // only block left to give the file its length. An MP4 takes its
+            // length off the decode times (see `flush`) and is as it was.
+            //
+            // Measured on the output's clock, where the muxer rounds a
+            // block's start and length apart: a picture held to the end
+            // exactly, its start 0.33 ms past a millisecond, reached 1 ms
+            // short of the end rounded, and an .mp4 of 6.1837 s cut to .mkv
+            // said 6.183 s where the B picture held had said 6.184.
+            let matroska = matches!(self.octx.format().name(), "matroska" | "webm");
+            let end_out = self.ends.map(|end| {
+                use ff::Rescale;
+                (end * self.field_ticks).rescale(self.our_tb, self.out_tb)
+            });
             match self.ends {
-                Some(end) if self.pending.is_empty() && end > e.display => fields = end - e.display,
+                Some(end)
+                    if self.pending.is_empty()
+                        && end > e.display
+                        && !(matroska
+                            && self.top_written.is_some_and(|t| t > e.display)
+                            && self.until_written.zip(end_out).is_some_and(|(u, end)| u >= end)) =>
+                {
+                    fields = end - e.display
+                }
                 _ => {
                     let waiting =
                         self.pending.iter().map(|p| p.display).filter(|&d| d > e.display).min();
@@ -2290,6 +2321,22 @@ impl Writer {
         }
         e.packet.set_duration(fields * self.field_ticks);
         e.packet.set_position(-1);
+        let reaches = {
+            use ff::Rescale;
+            (e.display * self.field_ticks).rescale(self.our_tb, self.out_tb)
+                + (fields * self.field_ticks).rescale(self.our_tb, self.out_tb)
+        };
+        self.until_written = Some(self.until_written.map_or(reaches, |u| u.max(reaches)));
+        // Where the picture is up until, rounded once onto the output's
+        // clock rather than as its start and its length apart: a picture of
+        // an `.ogv` cut at mid-frame bounds sits half a frame off Ogg's
+        // frames, and held to the end of the range (37.5 + 12.5 frames)
+        // each half rounded up wrote a still past the range's end. See
+        // [`Writer::ogg_fill`].
+        let up_until = e.packet.pts().map(|p| {
+            use ff::Rescale;
+            (p + fields * self.field_ticks).rescale(self.our_tb, self.out_tb)
+        });
         e.packet.rescale_ts(self.our_tb, self.out_tb);
         // The muxer refuses a picture whose timestamps it cannot place and
         // says only "Invalid argument" about it, the same way it does for
@@ -2319,7 +2366,7 @@ impl Writer {
                 e.packet = still;
             }
             if e.packet.size() > 0 {
-                self.ogg_fill(&mut e.packet)?;
+                self.ogg_fill(&mut e.packet, up_until)?;
             }
         }
         if e.packet.size() == 0 && self.written > 0 {
@@ -2438,7 +2485,9 @@ impl Writer {
 
     /// Stills over the frames between the last picture and `packet`, which
     /// is then made one frame long. See [`OggTheora`].
-    fn ogg_fill(&mut self, packet: &mut ff::Packet) -> Result<()> {
+    /// `up_until` is where the picture is up until on the output's clock,
+    /// where it is known.
+    fn ogg_fill(&mut self, packet: &mut ff::Packet, up_until: Option<i64>) -> Result<()> {
         let Some(ogg) = self.ogg_theora.as_ref() else { return Ok(()) };
         let (Some(tick), Some(mut pts)) = (ogg.tick, packet.pts()) else { return Ok(()) };
         // **Never on a frame already filed.** A granule counts frames, one
@@ -2462,7 +2511,7 @@ impl Writer {
         if let Some(at) = ogg.next {
             self.ogg_stills(packet.stream(), at, pts)?;
         }
-        let until = pts + packet.duration().max(tick);
+        let until = pts + up_until.map_or(packet.duration(), |end| end - pts).max(tick);
         packet.set_duration(tick);
         let ogg = self.ogg_theora.as_mut().expect("ogg");
         ogg.filed(pts, tick, packet.is_key());
@@ -8213,6 +8262,10 @@ struct Signalling {
     /// is the master's own GOP rather than "never": a whole reel written in
     /// the master's shape. Never set for a seam. See [`master_gop`].
     gop: Option<i32>,
+    /// The quantiser index a Theora encoder writes at, read off the
+    /// recording's own pictures: the master's for the cut, those being
+    /// replaced for each seam. See [`theora_quality`].
+    theora_qi: Option<u8>,
 }
 
 /// How many pictures apart a master's own key pictures come, as the median
@@ -11215,6 +11268,23 @@ fn open_encoder_as(
     };
     let bit_rate = opts.bit_rate.unwrap_or((plain_bit_rate as f64 * share) as usize);
     enc.set_bit_rate(bit_rate);
+    // **Theora at a quality, never at a rate.** libtheora held to a rate
+    // drops pictures it cannot pay for (its rate control's
+    // `TH_RATECTL_DROP_FRAMES`, on by default and out of libavcodec's reach),
+    // and a dropped picture is an empty packet -- the one before, again. A
+    // whole-range re-encode across a scene change of a low-rate `.ogv` came
+    // out with four pictures of the old scene where the new one began, the
+    // change 160 ms late, and `--verify` said MISMATCH. At a quality nothing
+    // is dropped. The quality is the recording's own (see
+    // [`theora_quality`]); the setup header is the same either way.
+    if codec.name() == "libtheora" && opts.bit_rate.is_none() {
+        let qi = signalling.theora_qi.unwrap_or(THEORA_DEFAULT_QI);
+        unsafe {
+            let e = enc.as_mut_ptr();
+            (*e).flags |= ff::ffi::AV_CODEC_FLAG_QSCALE as i32;
+            (*e).global_quality = theora_global_quality(qi);
+        }
+    }
     // And what the re-encoded pictures are to *say* about the rate, which is
     // not the same question as what to spend.
     //
@@ -11811,6 +11881,96 @@ fn default_bit_rate(src: &Source) -> usize {
     (px * 0.08) as usize
 }
 
+/// The quantiser index a Theora encoder is opened at where the recording's
+/// own cannot be read: libavcodec's `-q:v 7`.
+const THEORA_DEFAULT_QI: u8 = 44;
+
+/// How many quantiser steps finer than the recording's own a Theora picture
+/// is written afresh. At the recording's own index a re-encode loses what
+/// the first encode lost over again: a GStreamer `.ogv` written at index 37
+/// and re-encoded whole at 37 came out 43.8 dB off its own pictures, where
+/// 0.9.15's rate had made 48.0 (at 1.5 times the bytes). Eight steps finer
+/// made 45.8 in four fifths of 0.9.15's bytes, and a centred `.ogv` written
+/// whole what 0.9.15 did, 45.2 dB, a little smaller.
+const THEORA_QI_ABOVE: u8 = 8;
+
+/// What libavcodec's Theora wrapper is to be handed in `global_quality` for
+/// libtheora to write at quantiser index `qi` (0-63): the wrapper takes
+/// `global_quality / FF_QP2LAMBDA` as a quality of 0-10 and multiplies it by
+/// 6.3, in a float, cutting off the fraction. The least value that comes to
+/// `qi` that way.
+fn theora_global_quality(qi: u8) -> i32 {
+    let qi = i32::from(qi.min(63));
+    // libavcodec's FF_QP2LAMBDA.
+    let lambda: i32 = 118;
+    let reaches = |g: i32| ((g as f32 / lambda as f32).clamp(0.0, 10.0) as f64 * 6.3) as i32 >= qi;
+    let mut g = (f64::from(qi) * f64::from(lambda) / 6.3).floor() as i32 - 1;
+    while !reaches(g) {
+        g += 1;
+    }
+    g.max(0)
+}
+
+#[cfg(test)]
+mod theora_quality_tests {
+    use super::theora_global_quality;
+
+    /// Every index comes back as itself through the wrapper's own sum.
+    #[test]
+    fn theora_global_quality_lands_on_the_index() {
+        for qi in 0..=63u8 {
+            let g = theora_global_quality(qi);
+            let lambda = super::ff::ffi::FF_QP2LAMBDA as f32;
+            let quality = ((g as f32 / lambda).clamp(0.0, 10.0) as f64 * 6.3) as i32;
+            assert_eq!(quality, i32::from(qi), "qi {qi}: global_quality {g}");
+        }
+        assert_eq!(theora_global_quality(200), theora_global_quality(63));
+    }
+}
+
+/// **The quantiser index a Theora recording's pictures between `from` and
+/// `to` were written at** (seconds on the cut's clock), the upper quartile
+/// of their own: each picture names its quantiser in its first byte. Where a
+/// recording was written at a quality (ffmpeg's `-q:v`, GStreamer, libtheora's
+/// own encoders) every picture names the same one and that is the answer;
+/// where it was written at a rate the index moves with the pictures, and the
+/// upper quartile keeps a re-encoded picture at least as fine as most of
+/// those it stands among. And [`THEORA_QI_ABOVE`] finer again, for what a
+/// second encode loses. At most a minute of the recording is read; `None`
+/// where it is not Theora or nothing is found.
+fn theora_quality(src: &Source, from: f64, to: f64) -> Option<u8> {
+    if src.video.codec != "theora" {
+        return None;
+    }
+    let to = to.min(from + 60.0);
+    let tol = src.video.frame_duration() * 1e-3;
+    let (mut ictx, index) = open_input(&src.input.url).ok()?;
+    let in_tb = f64::from(ictx.stream(index)?.time_base());
+    crate::input::keep_only(&mut ictx, &[index]);
+    seek_into(&mut ictx, src, from, None).ok()?;
+    let mut qis = Vec::new();
+    for (stream, packet) in ictx.read_packets() {
+        if stream.index() != index {
+            continue;
+        }
+        let at = |p: Option<i64>| p.map(|p| p as f64 * in_tb - src.start_time);
+        if at(packet.dts()).or(at(packet.pts())).is_some_and(|t| t > to + tol) {
+            break;
+        }
+        if !at(packet.pts()).is_some_and(|t| t >= from - tol && t < to - tol) {
+            continue;
+        }
+        if let Some(qi) = packet.data().and_then(theora_qis).and_then(|q| q.first().copied()) {
+            qis.push(qi);
+        }
+    }
+    if qis.is_empty() {
+        return None;
+    }
+    qis.sort_unstable();
+    Some(qis[(qis.len() - 1) * 3 / 4].saturating_add(THEORA_QI_ABOVE).min(63))
+}
+
 /// Bits per second for a re-encoded segment of a variable recording whose
 /// pictures come, around the segment, well under the rate the encoder counts
 /// them at; `None` everywhere else, where [`default_bit_rate`] is the answer.
@@ -11874,6 +12034,18 @@ fn held_bit_rate(src: &Source, seg: &Segment) -> Option<usize> {
     }
     let rate = bytes as f64 * 8.0 / pictures as f64 * fr * 1.2;
     rate.is_finite().then(|| (rate as usize).max(default_bit_rate(src)))
+}
+
+/// [`theora_quality`] of the pictures a re-encoded segment replaces: from
+/// the key picture at or before its start to the one at or after its end.
+fn theora_span_quality(src: &Source, seg: &Segment) -> Option<u8> {
+    if src.video.codec != "theora" {
+        return None;
+    }
+    let tol = src.video.frame_duration() * 1e-3;
+    let from = src.points.iter().rev().find(|p| p.time <= seg.start + tol).map_or(0.0, |p| p.time);
+    let to = src.points.iter().find(|p| p.time >= seg.end - tol).map_or(src.duration, |p| p.time);
+    theora_quality(src, from, to.max(seg.end))
 }
 
 /// Whether this run writes its pictures back smaller, and what with.
@@ -12249,6 +12421,16 @@ fn reencode_segment(
     // without it the segment would claim a progressive sequence.
     // See [`held_bit_rate`].
     let bit_rate = held_bit_rate(src, seg).unwrap_or_else(|| default_bit_rate(src));
+    // The quality the pictures being replaced were written at. See
+    // [`theora_quality`].
+    let at_their_quality;
+    let signalling = match theora_span_quality(src, seg) {
+        Some(qi) => {
+            at_their_quality = Signalling { theora_qi: Some(qi), ..signalling.clone() };
+            &at_their_quality
+        }
+        None => signalling,
+    };
     // `video` is the recording's own shape, or the one its pictures have
     // where they are another size (see `reshaped` below).
     let open_pictures = |params: &ff::codec::Parameters, video: &crate::VideoInfo, signalling: &Signalling| {
@@ -17662,6 +17844,15 @@ fn cut_into(
     } else {
         Signalling::default()
     };
+    // What a Theora master's pictures are written at, for whatever is
+    // written afresh into it. See [`theora_quality`]. Read only where
+    // something is: a cut that copies every picture paid a minute of the
+    // recording for nothing (45 MB of a 6 Mbit/s 720p `.ogv`).
+    let writes_afresh = all_plans().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode);
+    let signalling = Signalling {
+        theora_qi: if writes_afresh { theora_quality(src, 0.0, src.duration) } else { None },
+        ..signalling
+    };
     // A transport or program stream keeps no aspect for its pictures; the
     // aspect the master shows is said in their sequence headers instead.
     // See [`restated_sar`].
@@ -18813,10 +19004,25 @@ fn cut_into(
         hold_latest: false,
         ends: None,
         top_written: None,
+        until_written: None,
         h264_sets: None,
         mpeg4_delay: None,
     };
     writer.ogg_theora = OggTheora::of(&writer.octx);
+    // **Theora into Ogg is written in the order it is shown.** Theora never
+    // reorders, and every picture that reaches an Ogg Theora output is
+    // Theora: copied from a reel of the master's shape or coded afresh by
+    // libtheora, a reel that does not match the master included. The depth
+    // above counted such a reel's own: an H.264 recording with B pictures
+    // joined into an `.ogv` gave every picture a decode time two frames
+    // behind its display, and the Ogg muxer refused the cut with "Invalid
+    // argument" at its third picture. Every other output keeps the depth
+    // above, a Theora master's `.mkv` of the same join included.
+    if matches!(writer.octx.format().name(), "ogg" | "ogv" | "oga")
+        && writer.octx.stream(0).is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA)
+    {
+        writer.depth = 0;
+    }
 
     // What a reel that does not match is written into: the master's own
     // size, rate, codec and pixels, and what its pictures cost per second.
@@ -19528,7 +19734,19 @@ fn cut_into(
                 // than its own. See [`conform_segment`].
                 (SegmentKind::Reencode, None, true) => {
                     // Keyed as the master is keyed. See [`master_gop`].
-                    let keyed = Signalling { gop: master_gop(src), ..ctx.signalling.clone() };
+                    // A Theora reel written into a Theora master keeps its
+                    // own quality rather than the master's: a fine reel in a
+                    // coarse master lost about 6 dB. See
+                    // [`theora_span_quality`].
+                    // Anything else, or a reel that names none, takes the
+                    // master's.
+                    let theora_qi = if src.video.codec == "theora" {
+                        theora_span_quality(rsrc, seg).or(ctx.signalling.theora_qi)
+                    } else {
+                        ctx.signalling.theora_qi
+                    };
+                    let keyed =
+                        Signalling { gop: master_gop(src), theora_qi, ..ctx.signalling.clone() };
                     let ctx = SegmentCtx { signalling: &keyed, ..ctx };
                     conform_segment(rsrc, seg, &ctx, opts, &shaped, &mut writer)?
                 }
@@ -20267,7 +20485,7 @@ mod tests {
             audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
-            keep_last: true, hold_latest: true, ends: None, top_written: None, h264_sets: None,
+            keep_last: true, hold_latest: true, ends: None, top_written: None, until_written: None, h264_sets: None,
             mpeg4_delay: None,
         };
         // Exercise the real 256 MiB threshold without allocating that much.
@@ -20328,7 +20546,7 @@ mod tests {
             audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
-            keep_last: false, hold_latest: false, ends: None, top_written: None, h264_sets: None,
+            keep_last: false, hold_latest: false, ends: None, top_written: None, until_written: None, h264_sets: None,
             mpeg4_delay: None,
         };
         let picture = |display: i64, bytes: usize| Emitted {

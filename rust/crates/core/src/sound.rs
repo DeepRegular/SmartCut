@@ -871,6 +871,10 @@ fn run(
             write_mended(&mut octx, m.close(), clock)?;
         }
         let mut prev: Option<i64> = None;
+        // Where a re-encoded range after the first of this recording opens
+        // on the output: where the recording opens (`placed`, as at a join
+        // below) and the windows before it end to end. See `at_out` below.
+        let re_base = (recoder.is_some() && (n == 0 || !pieces[n - 1].after.kind.overlaps())).then_some(placed);
         for (k, &range) in ranges.iter().enumerate() {
             let at = base + k;
             let win = windows[k];
@@ -930,6 +934,37 @@ fn run(
             // an overlapping crossing, whose stretch sound-only lays its own
             // way.
             let at_out = (k == 0 && n > 0 && !pieces[n - 1].after.kind.overlaps()).then_some(placed);
+            // **And a re-encoded range after another, where the one before
+            // came out short.** The re-encoder fills a hole between two
+            // frames of a window and at its head, but not after its last
+            // frame: frames before a range's end that will not decode (a
+            // lost TS packet breaks a whole LATM frame) left the window
+            // short, and the next range, laid on from there, and everything
+            // after it, came out that much early (58 ms after `--keep
+            // 8-17.3`, three AAC frames, in a .wav), where the cut, which
+            // puts its re-encoder at every range's place, was right. Put
+            // where the windows before end, as there: the window's own
+            // length is the sample count, so an ordinary range is where it
+            // was to the sample and nothing moves (the re-encoder acts only
+            // past 20 ms). Not where the sound is more than half a second
+            // short, the track having run out before the range's end: that
+            // is counted as it always was (see `drift_from`). Short by what
+            // was written, less the fade-out still held back: with
+            // `--audio-fade 0.6` every range after a hole straddling a
+            // range's end was 157 ms early again, the held fade taken for
+            // a track that had run out. What the re-encoder holds, not the
+            // fade asked for: a range whose sound stops short of its fade
+            // holds only the sound it had (the fade is aimed at its last
+            // sample), and counted as the whole fade, a dropout of more
+            // than half a second ending a short range with `--audio-fade
+            // 0.6` was taken for less, and closed up or not by the length
+            // of the fade.
+            let rate = f64::from(track.sample_rate.max(1));
+            let at_out = at_out.or_else(|| {
+                let at = re_base? + windows[..k].iter().map(|w| (w.1 - w.0) as f64 / rate).sum::<f64>();
+                let held = recoder.as_ref().map_or(0.0, |re| re.held_back() as f64 / rate);
+                (k > 0 && at - written - held <= 0.5).then_some(at)
+            });
             let (reached, first, holes, kept, lost) = take_range(
                 piece.src,
                 &track,
@@ -2338,21 +2373,6 @@ fn take_range(
                 }
                 continue;
             }
-            // See `behind_by`: from the second frame laid, whose length the
-            // Vorbis parser has from the frame before it.
-            if laid_any {
-                match lay_from {
-                    Some(from) => {
-                        if behind_by.len() == TRAIL {
-                            behind_by.pop_front();
-                        }
-                        behind_by.push_back(t - from - laid_len);
-                    }
-                    None => lay_from = Some(t),
-                }
-                laid_len += vorbis_own.or_else(|| lengths.again(&packet)).filter(|&own| own > 0.0).unwrap_or(dur);
-            }
-            laid_any = true;
             let mut hole = hole_before(reached, t, dur);
             // **A hole that is only this frame's stamp.** One frame of a
             // damaged recording stamped ahead of where it belongs, by more than
@@ -2365,6 +2385,9 @@ fn take_range(
             // and its stamp is not counted. A real hole is followed by frames
             // that carry on from the frame after it.
             let mut stray = false;
+            // Where the frame belongs, for `behind_by`: its stamp, or where
+            // the frame after it says, where the stamp alone is out of place.
+            let mut belongs = t;
             if hole > 0.0 {
                 while due.is_empty() && !read_over {
                     read_on(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track.stream_index, src.start_time, range.1);
@@ -2383,9 +2406,28 @@ fn take_range(
                         // frame went down before the hole, seconds early.
                         hole = hole_before(reached, after - dur, dur);
                         stray = true;
+                        belongs = after - dur;
                     }
                 }
             }
+            // See `behind_by`: from the second frame laid, whose length the
+            // Vorbis parser has from the frame before it. By where a frame
+            // belongs: the second frame's stamp knocked 23 s ahead by a damaged
+            // header (the rule above) put every frame after it 23 s behind its
+            // own stamp, and a 2 s hole closed up in the range went unsaid.
+            if laid_any {
+                match lay_from {
+                    Some(from) => {
+                        if behind_by.len() == TRAIL {
+                            behind_by.pop_front();
+                        }
+                        behind_by.push_back(belongs - from - laid_len);
+                    }
+                    None => lay_from = Some(belongs),
+                }
+                laid_len += vorbis_own.or_else(|| lengths.again(&packet)).filter(|&own| own > 0.0).unwrap_or(dur);
+            }
+            laid_any = true;
             if hole > 0.0 && std::env::var("SMARTCUT_DEBUG").is_ok() {
                 crate::say!("  sound hole {:.4}-{:.4} in range {:.4}-{:.4}", t - hole, t, range.0, range.1);
             }
@@ -2416,6 +2458,20 @@ fn take_range(
                         if !slip.is_some_and(|s| (hole - s).abs() < 5e-4) {
                             closed_holes += hole;
                         }
+                    }
+                }
+            }
+            // **A hole an MP4 keeps as the length of the frame before it,
+            // closed up**, for the run's note: Opus in an .mp4 whose sound
+            // drops out (one packet stated two frames long, or seconds) went
+            // into an .ogg as its own length, 0.37 s closed up over three
+            // ranges and nothing said, where the same sound from an .mkv
+            // said so. Not of AAC, whose length here is libavcodec's guess
+            // from the track's (HE-AAC states its frames at either rate).
+            if gap.closes() && track.codec != "aac" {
+                if let Some(own) = lengths.again(&packet).filter(|&own| own > 0.0) {
+                    if dur - own > own / 2.0 + 1e-3 {
+                        closed_holes += dur - own;
                     }
                 }
             }
@@ -2727,6 +2783,11 @@ impl Gap {
     /// Whether holes are laid as frames of silence: a file with no clock.
     fn bare(&self) -> bool {
         matches!(self, Gap::Silent { .. })
+    }
+
+    /// Whether every hole is closed up.
+    fn closes(&self) -> bool {
+        matches!(self, Gap::Closed)
     }
 
     /// Lay a hole of `hole` seconds before the frame `next`, the sound

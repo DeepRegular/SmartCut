@@ -1056,12 +1056,15 @@ const CATALOG = {
     "out.doneKeyframes": " / キーフレーム {n} 個",
     "out.joined": "{n} 本を \"{name}\" にまとめました",
     "out.av1Whole": "\"{name}\" は再エンコードした部分とコピーした部分で AV1 の設定が食い違い、MP4 には設定を 1 つしか書けないため、映像をすべて再エンコードしました",
-    // A Theora file whose setup header (quantisers, Huffman tables) or
-    // picture place in the coded frame is not the encoder's -- every picture
-    // written afresh -- or a
-    // joined recording's that is not the master's (that recording only).
+    // Every Theora reason the engine has, in one sentence: a master whose
+    // setup header (quantisers, Huffman tables) is not the encoder's, or
+    // whose picture sits elsewhere in the coded frame than the encoder puts
+    // it AND gets a transition or a fitted join clip drawn at the picture's
+    // size (without one it is cut losslessly) -- every picture written
+    // afresh; or a joined recording whose tables or frame are not the
+    // master's (cut.rs record_unlike) -- that recording only.
     "out.theoraWhole":
-      "\"{name}\" は、Theora の量子化テーブルやフレーム内の映像の位置がエンコーダーのものと違う映像を含むため、コピーした部分と再エンコードした部分を 1 つのファイルに収められず、コピーする予定だった映像も再エンコードしました",
+      "\"{name}\" は、Theora の設定（量子化テーブルやフレーム内の映像の位置）がエンコーダーまたは基準クリップと食い違う映像を含み、コピーした部分と再エンコードした部分を 1 つのファイルに収められないため、コピーする予定だった映像も再エンコードしました",
     // A joined recording whose stream record is not the master's (Ut Video,
     // FFV1): that recording written afresh.
     "out.joinedWhole":
@@ -1528,9 +1531,12 @@ const CATALOG = {
     "engine.coverOnly":
       "{path} には、カットの対象になる映像がありません。映像はカバー画像 1 枚だけです（オーディオブックや音楽ファイル）。" +
       "SmartCut は映像をもとにカットするので、音声は音声ファイル用のツールでカットしてください",
+    // {lead}: empty for a single cut; a join names the recording each line
+    // is about (engine.picturesSpanLead).
     "engine.picturesSpan":
-      "注意: カットに使う映像（{size}、この録画の映像のうち大きいほう）は {first} から {last} までしかないので、" +
+      "注意: {lead}カットに使う映像（{size}、この録画の映像のうち大きいほう）は {first} から {last} までしかないので、" +
       "範囲 {from}〜{to} は{kept}",
+    "engine.picturesSpanLead": "\"{clip}\" の",
     "engine.picturesSpanKept": " {a}〜{b} だけを書き出します",
     "engine.picturesSpanNone": "何も書き出しません",
     // Wholly past it with no sound kept: only that last picture is written
@@ -1539,6 +1545,10 @@ const CATALOG = {
     // A range running past the last picture of a track that stops early:
     // the sound goes on to the range's end over the last picture.
     "engine.picturesSpanSound": "映像 {a}〜{b} と音声 {c}〜{d} を書き出します",
+    // Past the last picture with no sound kept: those pictures, and no
+    // length for the last (a cut of its own ends on it, a join reel holds
+    // it to the range's end).
+    "engine.picturesSpanPictures": "映像 {a}〜{b} を書き出します",
     // Wholly past it: what is written is that last picture, held over the
     // range's sound -- one picture, so not "sound alone".
     "engine.picturesSpanSoundOnly":
@@ -1549,8 +1559,11 @@ const CATALOG = {
     // .aac / .dts): the gaps where packets were lost are closed up, so the
     // sound after each comes early. A .mka or a re-encode keeps them.
     "engine.gapsClosed":
-      "注意: {path} には音声の途切れ（パケットが欠けた箇所）を空白のまま残せないため、範囲内の途切れ（合計 {secs} 秒）を詰めて書き出しました。" +
-      "途切れより後ろの音声は、その分だけ早く鳴ります。.mka で出力するか、音声を再エンコードすれば途切れは空白として残ります。",
+      "注意: {path} には音声の途切れ（パケットが欠けた箇所）を無音のまま残す仕組みがないため、範囲内の途切れ（合計 {secs} 秒）を詰めて書き出しました。" +
+      "途切れより後ろの音声は、その分だけ早く鳴ります。.mka で出力するか、音声を再エンコードすれば、途切れは無音として残ります。",
+    // Sound-only where no range kept holds any of the track (its sound
+    // begins after them): the file is written with nothing in it.
+    "engine.noSoundKept": "注意: 残した範囲には音声がないため、{path} には音声が入っていません",
     "engine.vc1Matroska":
       "{path}: Matroska に収められた VC-1 には表示時刻が記録されていないので、カットを始められるピクチャを決められません。" +
       "先に FFmpeg で時刻を付けて .m2ts に入れ直してください（例: ffmpeg -fflags +genpts -i 入力.mkv -c copy 出力.m2ts）。",
@@ -2549,7 +2562,7 @@ const CATALOG = {
     "out.joined": "{n} clips written into \"{name}\"",
     "out.av1Whole": "\"{name}\": the re-encoded and the copied parts would carry different AV1 settings and an MP4 holds only one, so all of its video was re-encoded",
     "out.theoraWhole":
-      "\"{name}\": a recording's Theora quantiser tables, or where its picture sits in the coded frame, are not the encoder's, so its copied and re-encoded pictures could not share one file, and the video that was to be copied was re-encoded too",
+      "\"{name}\": a recording's Theora settings (its quantiser tables, or where its picture sits in the coded frame) differ from the encoder's or the master clip's, so its copied and re-encoded pictures could not share one file, and the video that was to be copied was re-encoded too",
     "out.joinedWhole":
       "\"{name}\": a joined clip's video settings differ from the master clip's, so it could not be copied and its video was re-encoded",
     "out.writingCrossings": "Writing \"{name}\": {n} crossing{n?s} written afresh, {secs}s of it…",
@@ -3012,18 +3025,21 @@ const CATALOG = {
       "{path} carries no pictures to cut: its only picture is an attached cover (an audiobook or a music " +
       "file), and this program cuts recordings by their pictures. Cut its sound with a tool for sound files",
     "engine.picturesSpan":
-      "note: the pictures cut ({size}, the larger of the recording's video tracks) run only from {first} to {last}, " +
+      "{lead}note: the pictures cut ({size}, the larger of the recording's video tracks) run only from {first} to {last}, " +
       "so range {from}-{to} {kept}",
+    "engine.picturesSpanLead": "\"{clip}\": ",
     "engine.picturesSpanKept": "keeps {a}-{b}",
     "engine.picturesSpanNone": "keeps nothing",
     "engine.picturesSpanLast": "keeps only the last picture",
     "engine.picturesSpanSound": "keeps pictures {a}-{b} and sound {c}-{d}",
+    "engine.picturesSpanPictures": "keeps pictures {a}-{b}",
     "engine.picturesSpanSoundOnly": "keeps no pictures of its own, only sound {c}-{d}",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
     "engine.gapsClosed":
       "note: {path} cannot keep the gaps in the sound where packets of it are missing, so {secs}s of gaps inside the " +
       "ranges were closed up and the sound after each runs that much early. Written as .mka, or with the sound " +
       "re-encoded, the file keeps them.",
+    "engine.noSoundKept": "note: there is no sound in the ranges kept; {path} holds none",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
       "for it), so no picture can be found to start a cut from. Remux it to .m2ts first, letting ffmpeg make " +
@@ -3146,6 +3162,35 @@ export function t(key, vars) {
   return fill(text, vars);
 }
 
+/// The vars of an `engine.picturesSpan` line: `clip` the recording a
+/// join's line names (none for a single cut), `m` the bare line's match.
+function spanSaid(clip, m) {
+  return {
+    lead: clip ? t("engine.picturesSpanLead", { clip }) : "",
+    size: m[1],
+    first: m[2],
+    last: m[3],
+    from: m[4],
+    to: m[5],
+    // Which of the six the engine said: "keeps A-B", "keeps nothing",
+    // "keeps only the last picture" (wholly past it, no sound), "keeps
+    // pictures A-B" (running past it, no sound), and past the last picture
+    // of a track that stops early with its sound kept, "keeps pictures A-B
+    // and sound C-D" or "keeps no pictures of its own, only sound C-D".
+    kept: m[6]
+      ? t("engine.picturesSpanKept", { a: m[6], b: m[7] })
+      : m[8]
+        ? t("engine.picturesSpanSound", { a: m[8], b: m[9], c: m[10], d: m[11] })
+        : m[12]
+          ? t("engine.picturesSpanSoundOnly", { c: m[12], d: m[13] })
+          : m[14]
+            ? t("engine.picturesSpanPictures", { a: m[14], b: m[15] })
+            : /only the last picture$/.test(m[0])
+              ? t("engine.picturesSpanLast")
+              : t("engine.picturesSpanNone"),
+  };
+}
+
 /// The engine's refusals to open a recording, which are written in English
 /// on that side (`smartcut_core`), as the command line prints them, and
 /// reach a window as the text of an error: the row's line, or the `{e}` of a
@@ -3219,28 +3264,12 @@ const ENGINE = [
     (m) => ({ path: m[1] }),
   ],
   [
-    /^note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing|pictures (\S+)-(\S+) and sound (\S+)-(\S+)|no pictures of its own, only sound (\S+)-(\S+)|only the last picture)$/,
+    /^(?:"([\s\S]+)": )?note: the pictures cut \((\d+x\d+), the larger of the recording's video tracks\) run only from (\S+) to (\S+), so range (\S+)-(\S+) keeps (?:(\S+)-(\S+)|nothing|pictures (\S+)-(\S+) and sound (\S+)-(\S+)|no pictures of its own, only sound (\S+)-(\S+)|only the last picture|pictures (\S+)-(\S+))$/,
     "engine.picturesSpan",
-    (m) => ({
-      size: m[1],
-      first: m[2],
-      last: m[3],
-      from: m[4],
-      to: m[5],
-      // Which of the five the engine said: "keeps A-B", "keeps nothing",
-      // "keeps only the last picture" (wholly past it, no sound), and
-      // past the last picture of a track that stops early, "keeps pictures
-      // A-B and sound C-D" or "keeps no pictures of its own, only sound C-D".
-      kept: m[6]
-        ? t("engine.picturesSpanKept", { a: m[6], b: m[7] })
-        : m[8]
-          ? t("engine.picturesSpanSound", { a: m[8], b: m[9], c: m[10], d: m[11] })
-          : m[12]
-            ? t("engine.picturesSpanSoundOnly", { c: m[12], d: m[13] })
-            : /only the last picture$/.test(m[0])
-              ? t("engine.picturesSpanLast")
-              : t("engine.picturesSpanNone"),
-    }),
+    // A join's line comes named by its recording (gui lib.rs export_joined:
+    // `"<file name>": ` ahead of the engine's line); taken off here so that
+    // every index below is the bare line's.
+    ([whole, clip, ...bare]) => spanSaid(clip, [whole, ...bare]),
   ],
   [
     /^note: the arrival times in ([\s\S]*) were left as written: ([\s\S]*)$/,
@@ -3251,6 +3280,11 @@ const ENGINE = [
     /^note: ([\s\S]*) cannot keep the gaps in the sound where packets of it are missing, so (\d+\.\d+)s of gaps inside the ranges were closed up and the sound after each runs that much early\. Written as \.mka, or with the sound re-encoded, the file keeps them\.$/,
     "engine.gapsClosed",
     (m) => ({ path: m[1], secs: m[2] }),
+  ],
+  [
+    /^note: there is no sound in the ranges kept; ([\s\S]*) holds none$/,
+    "engine.noSoundKept",
+    (m) => ({ path: m[1] }),
   ],
 ];
 

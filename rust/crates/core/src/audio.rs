@@ -1790,6 +1790,14 @@ impl Reencoder {
         self.out_rate
     }
 
+    /// How many samples, at the recording's rate, the window taken last
+    /// still holds back for its fade-out (see `spill`): none of them is
+    /// written until the next window opens. No more than the fade-out, and
+    /// no more than the sound the window had.
+    pub fn held_back(&self) -> usize {
+        self.stage[0].len()
+    }
+
     /// Move what is waiting at the recording's rate over to the output's.
     ///
     /// A no-op but a move where the two rates agree, which is the ordinary

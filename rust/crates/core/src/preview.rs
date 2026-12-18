@@ -1416,10 +1416,15 @@ impl Glancer {
             lent,
             untimed,
             vols,
+            palette,
             ..
         } = self;
         let (idx, time_base, sar, start) = (*idx, *time_base, *sar, *start);
         *used = true;
+        // The palette for the first picture sent, as a glance gives it: a
+        // stretch read from a seek begins on a packet that carries none, and
+        // every cell of a palette recording's strip came out black.
+        let mut palette_owed = palette.as_deref();
 
         decoder.flush();
         let want = start + from.max(0.0);
@@ -1508,6 +1513,9 @@ impl Glancer {
             started = started || packet.is_key();
             if !started {
                 continue;
+            }
+            if let Some(p) = palette_owed.take() {
+                give_palette(&mut packet, p);
             }
             in_force.mend(&mut packet, &mut |at, record| lend(lent, spec).map(|src| sets_before(src, at, record)));
             if vols.asks(&packet) {

@@ -7757,7 +7757,15 @@ async fn export_joined(
             sources
                 .iter()
                 .zip(&clips)
-                .flat_map(|(src, clip)| past_the_pictures(src, &clip.ranges, heard))
+                // Each named by its recording, as the command line says each
+                // under that reel's `join :` line: flattened bare, two reels'
+                // "range 0:00-0:20" lines could not be told apart.
+                .flat_map(|(src, clip)| {
+                    let name = clip_name(&clip.path);
+                    past_the_pictures(src, &clip.ranges, heard)
+                        .into_iter()
+                        .map(move |line| format!("\"{name}\": {line}"))
+                })
                 .collect()
         }));
         locked(&REPLANNED).remove(&output);

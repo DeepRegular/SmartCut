@@ -83,7 +83,9 @@ where there is one. The release notes link here rather than listing these.
   early by the length of the dropout. Copied Opus or Vorbis in `.ogg` or `.opus`
   has the same trouble with a dropout anywhere inside a range: it is closed up,
   the sound after it runs that much early, and the run says how much in a note.
-  `.m4a`, `.mka` or `.wav` output lines up.
+  `.m4a`, `.mka` or `.wav` output lines up, except where a dropout longer than
+  about 0.5 s reaches the end of a range: re-encoded sound-only output closes
+  that one up as well, so the ranges after it run early by its length.
 - Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
   show partly broken in players that decode with FFmpeg 7.1 on several threads,
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is

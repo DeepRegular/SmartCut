@@ -3612,6 +3612,13 @@ pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<Stri
                 } else {
                     format!("keeps no pictures of its own, only sound {}-{}", hms(from), hms(end))
                 }
+            } else if to > from && end > last + SLACK {
+                // Past the last picture with no sound kept: those pictures,
+                // and how long the last stays up is not said, as below -- a
+                // cut of its own ends on it, a join reel holds it to the
+                // range's end before the next recording (a range 0-20 of a
+                // share that stopped at 12, joined, is 20 s long).
+                format!("keeps pictures {}-{}", hms(from), hms(to))
             } else if to > from {
                 format!("keeps {}-{}", hms(from), hms(to))
             } else if start >= last {

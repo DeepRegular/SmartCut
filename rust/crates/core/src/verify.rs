@@ -481,6 +481,11 @@ struct Seen {
     /// output has it says nothing of the frame the range's own pictures
     /// come on (see `repeats` below).
     opens_held: bool,
+    /// Whether it is the first picture of its range's own (not one already
+    /// up at the opening): where that range is re-encoded the encoder starts
+    /// it on a key, which is never a repeat of the picture before (see
+    /// `repeats` below).
+    opens: bool,
 }
 
 /// A Theora stream's setup header, from its marker to the end of its record
@@ -496,6 +501,25 @@ fn theora_setup_of(params: &ff::codec::Parameters) -> Option<Vec<u8>> {
     };
     let at = extradata.windows(7).position(|w| w == b"\x82theora")?;
     Some(extradata[at..].to_vec())
+}
+
+/// Whether the output's `frame` is the loose copy `after` rather than
+/// `this`, the picture before it: as near `after` as a loose copy must come
+/// (`LOOSE_DB`), and nearer it than `this`. What `picture_hash` settles for
+/// any other copy, which comes back bit for bit and a loose one never does.
+/// Asked by the hash alone, a `.ogv` near-still cut `--keep 3-7` and joined
+/// `--master 2` to a libtheora 1.1 recording, whose re-encoded head the
+/// encoder held over the copied key after it -- the very packets of the same
+/// cut joined to itself, which read OK -- read "698 written, 699 expected
+/// ... 656 of 695 copied frames differ" MISMATCH.
+fn nearer_after(this: &Seen, after: &Seen, frame: &ff::frame::Video) -> bool {
+    after.loose && {
+        let out = Grid::of(frame);
+        match (after.grid.psnr(&out), this.grid.psnr(&out)) {
+            (Some(a), Some(t)) => a >= LOOSE_DB && a > t,
+            _ => false,
+        }
+    }
 }
 
 /// Luma on a sparse grid: every fourth sample of every fourth line.
@@ -1070,7 +1094,9 @@ pub fn check_placed(
                         let n = if tb > 0.0 { fd / tb } else { 0.0 };
                         n.is_finite() && n >= 1.0 - 1e-9 && (n - n.round()).abs() < 1e-6
                     };
+                    let mut first = true;
                     let mut hand = |t: f64, frame: &ff::frame::Video| {
+                        let opens = t >= *a - eps && std::mem::take(&mut first);
                         let stretch = copies.iter().find(|&&(s, e)| t >= s - 1e-4 && t < e - 1e-4);
                         let hash = picture_hash(frame);
                         let same = was == Some(hash);
@@ -1079,6 +1105,7 @@ pub fn check_placed(
                             hash,
                             same,
                             opens_held: framed && t < *a - eps,
+                            opens,
                             grid: if grids { Grid::of(frame) } else { Grid::empty() },
                             damaged: damaged(frame),
                             t: line + (t - *a).max(0.0),
@@ -1292,6 +1319,31 @@ pub fn check_placed(
                             && (stills.is_none() || up_until.is_some_and(|u| was_out + one < u - a_frame / 2.0))
                             && two > one
                             && (step_out - two).abs() < (step_out - one).abs()
+                            // **Nor where the step cannot tell them apart and
+                            // where the output has the picture says it is this
+                            // one.** A recording on a millisecond clock cut into
+                            // `.ogv` has its pictures snapped onto Ogg's frames,
+                            // each range on its own phase: the last picture of
+                            // one range half a frame early, the first of the
+                            // next on its own place, so the step between them
+                            // came out a hair past the midpoint. `scr.mkv`, a
+                            // screen recording, cut `--keep 1.517-6.483 --keep
+                            // 9.1-13.3` into `.ogv` -- every picture written --
+                            // had the second range's first picture taken for a
+                            // repeat and read "47 written, 46 expected"
+                            // MISMATCH. Into `.mkv` the same cut of a slide
+                            // show, `slide64.mkv`, has the opening laid a whole
+                            // frame after the last picture before it, exactly
+                            // between the two, and read "125 written, 115
+                            // expected" -- each range alone OK. So where the
+                            // step is within a quarter frame of the midpoint,
+                            // the picture is this one where it opens its range
+                            // (re-encoded, so a key: never an encoder's repeat)
+                            // or where the output has it nearer this one's
+                            // place. Never taken for a repeat, a picture is
+                            // only ever counted, so this cannot pass a lost one.
+                            && !(((step_out - (one + two) / 2.0).abs() < a_frame / 4.0)
+                                && (this.opens || (at - this.t).abs() < (at - after.t).abs()))
                             && last_out.as_ref().and_then(|g| g.psnr(&this.grid)).is_some_and(|db| db >= LIKE_DB)
                             // **Nor into a copied picture this one is not.** A
                             // copy comes out bit for bit, so where the picture
@@ -1304,7 +1356,7 @@ pub fn check_placed(
                             // re-encoded one -- "144 written, 143 expected ...
                             // 21 of 21 copied frames differ" MISMATCH on a
                             // right cut (0.9.12 read it OK).
-                            && (!after.copied || picture_hash(frame) == after.hash)
+                            && (!after.copied || picture_hash(frame) == after.hash || nearer_after(&this, &after, frame))
                             // **Nor the first picture after a range's opening
                             // hold, of a recording stamped in frames.** The cut
                             // keeps such a range's pictures on their own frames
