@@ -1064,7 +1064,8 @@ const CATALOG = {
     // afresh; or a joined recording whose tables or frame are not the
     // master's (cut.rs record_unlike) -- that recording only.
     "out.theoraWhole":
-      "\"{name}\" は、Theora の設定（量子化テーブルやフレーム内の映像の位置）がエンコーダーまたは基準クリップと食い違う映像を含み、コピーした部分と再エンコードした部分を 1 つのファイルに収められないため、コピーする予定だった映像も再エンコードしました",
+      "\"{name}\" には、Theora の設定（量子化テーブルやフレーム内の映像の位置）がエンコーダーまたは基準クリップと食い違う映像が含まれています。" +
+      "コピーした部分と再エンコードした部分を 1 つのファイルに収められないため、コピーする予定だった映像も再エンコードしました",
     // A joined recording whose stream record is not the master's (Ut Video,
     // FFV1): that recording written afresh.
     "out.joinedWhole":

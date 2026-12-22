@@ -5694,6 +5694,29 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
     let index = ist.index();
     let params = ist.parameters();
     let in_tb = ist.time_base();
+    // The track's own shape, for the silence laid in its holes (see
+    // [`es_silence`]); FF_PROFILE_AAC_HE and _HE_V2 get none.
+    // SAFETY: the parameters belong to a stream of the open context.
+    let (profile, rate, channels, in_band) = unsafe {
+        let p = params.as_ptr();
+        ((*p).profile, (*p).sample_rate, (*p).ch_layout.nb_channels, (*p).extradata_size == 0)
+    };
+    let he = matches!(profile, 4 | 28);
+    // A configuration that gives its channels by a program config element
+    // (`channel_config` 0: FFmpeg's 2.1 and quad) is laid no silence, as an
+    // in-band frame saying so is not (see [`es_shape`]): the encoder's
+    // silent frame would carry its own elements, not the ones it names.
+    // SAFETY: as above; the extradata is `extradata_size` bytes long.
+    let named_layout = in_band || unsafe {
+        let p = params.as_ptr();
+        let size = usize::try_from((*p).extradata_size).unwrap_or(0);
+        let config = if (*p).extradata.is_null() { &[][..] } else { std::slice::from_raw_parts((*p).extradata, size) };
+        asc_channel_config(config).is_some_and(|c| c != 0)
+    };
+    // What tries each frame where it is copied into a bare stream (see
+    // `broken` below), reopened after every frame it fails on.
+    let decoding = params.clone();
+    let try_on = || ff::codec::context::Context::from_parameters(decoding.clone()).ok()?.decoder().audio().ok();
     // Said in words rather than as the muxer's "Invalid argument", for a cut
     // whose first track turned out not to be AAC after all (one left out as
     // silent in the ranges kept, say).
@@ -5727,11 +5750,125 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
         .ok_or_else(|| anyhow!("no output stream"))?
         .time_base();
 
+    // **A hole in the cut's sound is laid as silence.** The cut keeps every
+    // frame at its own instant, so where the recording lost some (a lost
+    // transport packet takes the frame it was part of) the cut's track has a
+    // gap in its stamps there, and plays silence. A bare stream keeps no
+    // stamps: written one after another, every frame after the gap came
+    // early by it, and the losses added up (26 lost packets in 47 s of a
+    // terrestrial broadcast: 0.26 s early by the third range). Laid as the
+    // encoder's silent frames, as `--sound-only` lays them in a bare stream
+    // (see [`crate::sound`]'s `Gap`). A file with stamps keeps the gap.
+    let bare = octx.format().flags().contains(ff::format::Flags::NO_TIMESTAMPS) && !he;
+    let mut silence: std::collections::HashMap<(u16, u32), Option<Vec<u8>>> = Default::default();
+    let mut reached: Option<f64> = None;
+    let (mut tried_on, mut tried_frame) = (if bare { try_on() } else { None }, ff::frame::Audio::empty());
+    // Broken frames left out: before silence laid in their place, before a
+    // frame whose hole is closed up instead, and those not yet followed by
+    // a frame (see `last_broken`), for what the run says.
+    let (mut filled, mut closed, mut pending) = (0usize, 0usize, 0usize);
+    // The broken frame just left out, while no frame has come after it.
+    let mut last_broken: Option<ff::Packet> = None;
     let mut written = 0usize;
     let mut packets = ictx.read_packets();
     for (stream, mut packet) in packets.by_ref() {
         if stream.index() != index {
             continue;
+        }
+        let tb = f64::from(in_tb);
+        let at = packet.pts().map(|p| p as f64 * tb);
+        if bare {
+            // The shape the next frame says it is in, else the track's.
+            let adts = packet.data().and_then(crate::adts::AdtsFormat::parse);
+            let shape = match adts {
+                Some(f) if f.profile != 1 => None,
+                Some(f) => es_shape(f),
+                None if named_layout => u16::try_from(channels).ok().zip(u32::try_from(rate).ok()),
+                None => None,
+            };
+            let secs = shape.map_or(1024.0 / f64::from(rate.max(1)), |s| 1024.0 / f64::from(s.1));
+            // An AAC frame is 1024 samples, whatever the container says: an
+            // MP4 or Matroska cut keeps a hole as the length of the frame
+            // before it.
+            let dur = secs;
+            // **And a frame that is broken**: one whose header is gone or
+            // whose stated length is not its own, or that will not decode
+            // (the frame a lost transport packet was in, which the cut
+            // carries in its own place). In a bare stream it took the place
+            // of the sound after it: a reader resyncs over it and throws
+            // good frames away, or drops it, and every frame after it came
+            // early by that (21 ms each). Left out, as `--sound-only` leaves
+            // it, so the frame after it finds the hole and silence is laid
+            // there. Not the file's first frame.
+            // A track whose frames carry their own ADTS headers (a
+            // transport stream's): one with a stated configuration has
+            // its headers made by the muxer.
+            if in_band && reached.is_some() {
+                let data = packet.data().unwrap_or(&[]);
+                let whole = data.len() >= 7
+                    && crate::adts::AdtsFormat::parse(data).is_some()
+                    && ((usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | (usize::from(data[5]) >> 5))
+                        == data.len();
+                let mut broken = !whole;
+                // Not one that names its channels by a program config
+                // element (`channel_config` 0), as in `crate::sound`'s
+                // `bare_adts`. One read against an element sent earlier
+                // (FFmpeg writes a 2.1, quad or 5.1(side) track's in its first
+                // frame only) failed on the decoder here, which never saw that
+                // frame, and the whole track was left out. And one carrying
+                // its own has no silence laid in its hole (see [`es_shape`]):
+                // left out, the sound after it ran a frame early for each,
+                // where written as it is, as up to 0.9.16, it keeps its place.
+                let unsaid = !broken && crate::adts::AdtsFormat::parse(data).is_some_and(|h| h.channel_config == 0);
+                if let Some(dec) = tried_on.as_mut().filter(|_| !broken && !unsaid) {
+                    broken = dec.send_packet(&packet).is_err() || dec.receive_frame(&mut tried_frame).is_err();
+                    if broken {
+                        tried_on = try_on();
+                    }
+                }
+                if broken {
+                    pending += 1;
+                    last_broken = Some(packet);
+                    continue;
+                }
+            }
+            last_broken = None;
+            let mut laid = false;
+            if let Some(t) = at {
+                let hole = match reached {
+                    Some(end) if t - end > dur / 2.0 + 1e-3 => t - end,
+                    _ => 0.0,
+                };
+                let count = (hole / secs).round() as usize;
+                let made = match shape.filter(|_| count > 0) {
+                    Some(shape) => silence.entry(shape).or_insert_with(|| es_silence(shape.0, shape.1)).as_ref(),
+                    None => None,
+                };
+                if let (Some(payload), Some(end)) = (made, reached) {
+                    let bytes = adts.map_or_else(|| payload.clone(), |f| f.wrap(payload));
+                    for n in 0..count {
+                        let mut quiet = ff::Packet::copy(&bytes);
+                        quiet.set_flags(ff::packet::Flags::KEY);
+                        let stamp = ((end + n as f64 * secs) / tb).round() as i64;
+                        quiet.set_pts(Some(stamp));
+                        quiet.set_dts(Some(stamp));
+                        quiet.set_duration((secs / tb).round() as i64);
+                        quiet.rescale_ts(in_tb, out_tb);
+                        quiet.set_stream(0);
+                        quiet.write(&mut octx)?;
+                    }
+                    laid = true;
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  sound hole of {hole:.4}s at {end:.4}s laid as {count} frame(s) of silence");
+                    }
+                }
+                reached = Some(t + dur);
+            }
+            if laid {
+                filled += std::mem::take(&mut pending);
+            } else {
+                closed += std::mem::take(&mut pending);
+            }
         }
         packet.rescale_ts(in_tb, out_tb);
         packet.set_stream(0);
@@ -5740,8 +5877,153 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
         written += 1;
     }
     packets.finished()?;
+    // **Except the very last.** A recording that ends inside a frame ends
+    // the cut kept to its end on the head of one, and nothing comes after
+    // it to lay silence before: written as it always was.
+    if let Some(mut packet) = last_broken {
+        pending -= 1;
+        packet.rescale_ts(in_tb, out_tb);
+        packet.set_stream(0);
+        packet.set_position(-1);
+        packet.write(&mut octx)?;
+        written += 1;
+    }
     octx.write_trailer()?;
+    // Said as it is: no silence where none could be made (a 2.1 or quad
+    // track's hole, see [`es_shape`]) or where no frame came after them.
+    if filled > 0 {
+        crate::say!(
+            "note: {filled} damaged frame(s) of the cut's sound were left out of {output}; \
+             silence is in their place."
+        );
+    }
+    if closed + pending > 0 {
+        let left = closed + pending;
+        crate::say!("note: {left} damaged frame(s) of the cut's sound were left out of {output}.");
+    }
     Ok(written)
+}
+
+/// The `channelConfiguration` of an AudioSpecificConfig (ISO 14496-3
+/// 1.6.2.1): after the object type (5 bits, 6 more where it says 31) and the
+/// sampling frequency index (4 bits, 24 more where it says 15).
+fn asc_channel_config(config: &[u8]) -> Option<u8> {
+    let bit = |n: usize| config.get(n / 8).map(|b| (b >> (7 - n % 8)) & 1);
+    let take = |from: usize, len: usize| (from..from + len).try_fold(0u32, |v, n| Some(v << 1 | u32::from(bit(n)?)));
+    let mut at = 5;
+    if take(0, 5)? == 31 {
+        at += 6;
+    }
+    if take(at, 4)? == 15 {
+        at += 24;
+    }
+    at += 4;
+    take(at, 4).and_then(|c| u8::try_from(c).ok())
+}
+
+/// The channels and rate an LC frame's ADTS header names, where it names
+/// them in its own fields.
+fn es_shape(f: crate::adts::AdtsFormat) -> Option<(u16, u32)> {
+    const RATES: [u32; 13] =
+        [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let channels = match f.channel_config {
+        c @ 1..=6 => u16::from(c),
+        7 => 8,
+        _ => return None,
+    };
+    Some((channels, *RATES.get(usize::from(f.sampling_index))?))
+}
+
+/// One raw frame of AAC LC silence in this shape, from the encoder: the
+/// middle of a few, past what it opens with. The AAC case of
+/// `crate::sound`'s `silent_frame`, which `--sound-only` lays in a bare
+/// stream's holes. `None` where the encoder will not open so.
+fn es_silence(channels: u16, rate: u32) -> Option<Vec<u8>> {
+    use ff::channel_layout::ChannelLayout;
+    let codec = ff::encoder::find(ff::codec::Id::AAC)?;
+    let format = codec.audio().ok()?.formats().and_then(|mut f| f.next())?;
+    // Three channels as the 3/0 their channel_config names, not the 2.1
+    // the count defaults to (see `silent_frame`).
+    let layout = if channels == 3 { ChannelLayout::SURROUND } else { ChannelLayout::default(i32::from(channels)) };
+    let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().audio().ok()?;
+    unsafe {
+        (*enc.as_mut_ptr()).log_level_offset = ff::ffi::AV_LOG_ERROR;
+    }
+    enc.set_rate(rate as i32);
+    enc.set_channel_layout(layout);
+    enc.set_format(format);
+    enc.set_time_base(ff::Rational::new(1, rate as i32));
+    let mut opts = ff::Dictionary::new();
+    opts.set("aac_pns", "0");
+    let mut enc = enc.open_as_with(codec, opts).ok()?;
+    let size = usize::try_from(enc.frame_size()).ok().filter(|&s| s == 1024)?;
+    if enc.rate() != rate {
+        return None;
+    }
+    let mut frame = ff::frame::Audio::new(format, size, layout);
+    frame.set_rate(rate);
+    // SAFETY: the frame's planes were allocated for this many samples.
+    unsafe {
+        let f = frame.as_mut_ptr();
+        ff::ffi::av_samples_set_silence((*f).extended_data, 0, size as i32, i32::from(channels), format.into());
+    }
+    let (mut got, mut packet) = (Vec::new(), ff::Packet::empty());
+    for n in 0..5 {
+        frame.set_pts(Some((n * size) as i64));
+        enc.send_frame(&frame).ok()?;
+        while enc.receive_packet(&mut packet).is_ok() {
+            got.extend(packet.data().filter(|d| !d.is_empty()).map(<[u8]>::to_vec));
+        }
+    }
+    enc.send_eof().ok()?;
+    while enc.receive_packet(&mut packet).is_ok() {
+        got.extend(packet.data().filter(|d| !d.is_empty()).map(<[u8]>::to_vec));
+    }
+    let middle = got.len() / 2;
+    got.into_iter().nth(middle)
+}
+
+#[cfg(test)]
+mod es_silence_tests {
+    /// A frame of silence in each everyday shape, read back as it was asked
+    /// for under the header the frame after a hole gives it.
+    #[test]
+    fn a_silent_frame_decodes_in_its_shape() {
+        crate::init().unwrap();
+        for (channels, rate) in [(1u16, 48000u32), (2, 48000), (2, 44100), (3, 48000), (6, 48000)] {
+            let payload = super::es_silence(channels, rate).expect("a frame");
+            let format = crate::adts::AdtsFormat {
+                mpeg2: true,
+                profile: 1,
+                sampling_index: crate::adts::sampling_index(rate).unwrap(),
+                channel_config: crate::adts::channel_config(channels).unwrap(),
+                private: false,
+                original: false,
+                home: false,
+            };
+            let frame = format.wrap(&payload);
+            assert_eq!(super::es_shape(crate::adts::AdtsFormat::parse(&frame).unwrap()), Some((channels, rate)));
+            let codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::AAC).unwrap();
+            let mut dec = ffmpeg_next::codec::context::Context::new_with_codec(codec).decoder().audio().unwrap();
+            dec.send_packet(&ffmpeg_next::Packet::copy(&frame)).unwrap();
+            let mut out = ffmpeg_next::frame::Audio::empty();
+            dec.receive_frame(&mut out).unwrap();
+            assert_eq!((out.samples(), out.rate(), out.channels()), (1024, rate, channels));
+        }
+    }
+
+    /// The channel configuration of an MP4 or Matroska track's
+    /// AudioSpecificConfig: LC 48 kHz stereo, FFmpeg's 2.1 (0, a program
+    /// config element follows), an escaped object type and rate.
+    #[test]
+    fn the_channel_configuration_is_read() {
+        assert_eq!(super::asc_channel_config(&[0x11, 0x90]), Some(2));
+        assert_eq!(super::asc_channel_config(&[0x11, 0x80, 0x04]), Some(0));
+        assert_eq!(super::asc_channel_config(&[0xF8, 0x1E, 0x40]), None);
+        // AOT 31+1 (6 bits), index 15 + 24-bit rate, then config 6.
+        assert_eq!(super::asc_channel_config(&[0xF8, 0x3E, 0x00, 0xBB, 0x80, 0xC0]), Some(6));
+        assert_eq!(super::asc_channel_config(&[]), None);
+    }
 }
 
 /// The PIDs and service number a transport stream was carrying.
@@ -12422,9 +12704,17 @@ fn reencode_segment(
     // See [`held_bit_rate`].
     let bit_rate = held_bit_rate(src, seg).unwrap_or_else(|| default_bit_rate(src));
     // The quality the pictures being replaced were written at. See
-    // [`theora_quality`].
+    // [`theora_quality`]. Where those cannot be read, the master's where it
+    // was read (see [`cut_into`]), else this recording's own first minute.
     let at_their_quality;
-    let signalling = match theora_span_quality(src, seg) {
+    let theora_qi = theora_span_quality(src, seg).or_else(|| {
+        if signalling.theora_qi.is_some() {
+            None
+        } else {
+            theora_quality(src, 0.0, src.duration)
+        }
+    });
+    let signalling = match theora_qi {
         Some(qi) => {
             at_their_quality = Signalling { theora_qi: Some(qi), ..signalling.clone() };
             &at_their_quality
@@ -17845,12 +18135,13 @@ fn cut_into(
         Signalling::default()
     };
     // What a Theora master's pictures are written at, for whatever is
-    // written afresh into it. See [`theora_quality`]. Read only where
-    // something is: a cut that copies every picture paid a minute of the
-    // recording for nothing (45 MB of a 6 Mbit/s 720p `.ogv`).
-    let writes_afresh = all_plans().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Reencode);
+    // made afresh into it: a transition, a reel conformed to it. See
+    // [`theora_quality`]. Read only where one of those is: a seam reads the
+    // quality of the pictures it replaces (see [`reencode_segment`]), so a
+    // cut that copies every picture, or only re-encodes its seams, paid a
+    // minute of the recording for nothing (45 MB of a 6 Mbit/s 720p `.ogv`).
     let signalling = Signalling {
-        theora_qi: if writes_afresh { theora_quality(src, 0.0, src.duration) } else { None },
+        theora_qi: if made { theora_quality(src, 0.0, src.duration) } else { None },
         ..signalling
     };
     // A transport or program stream keeps no aspect for its pictures; the
@@ -19009,18 +19300,19 @@ fn cut_into(
         mpeg4_delay: None,
     };
     writer.ogg_theora = OggTheora::of(&writer.octx);
-    // **Theora into Ogg is written in the order it is shown.** Theora never
-    // reorders, and every picture that reaches an Ogg Theora output is
-    // Theora: copied from a reel of the master's shape or coded afresh by
+    // **Theora is written in the order it is shown.** Theora never
+    // reorders, and every picture that reaches a Theora output is Theora:
+    // copied from a reel of the master's shape or coded afresh by
     // libtheora, a reel that does not match the master included. The depth
     // above counted such a reel's own: an H.264 recording with B pictures
     // joined into an `.ogv` gave every picture a decode time two frames
     // behind its display, and the Ogg muxer refused the cut with "Invalid
-    // argument" at its third picture. Every other output keeps the depth
-    // above, a Theora master's `.mkv` of the same join included.
-    if matches!(writer.octx.format().name(), "ogg" | "ogv" | "oga")
-        && writer.octx.stream(0).is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA)
-    {
+    // argument" at its third picture. Into a `.mkv` the same depth kept
+    // [`Writer::queue`] from taking libtheora's empty repeats into the
+    // picture before, and they were dropped: a reel ending on a 1.5 s still
+    // joined after a Theora master ended 0.47 s short. Every output whose
+    // pictures are not Theora keeps the depth above.
+    if writer.octx.stream(0).is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA) {
         writer.depth = 0;
     }
 

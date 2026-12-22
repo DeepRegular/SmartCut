@@ -1867,6 +1867,23 @@ fn states_frame_rate(ictx: &ff::format::context::Input) -> bool {
 /// neither. A track for the impaired still stays below one that is not, as
 /// libav ranks it.
 pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::format::stream::Stream<'a>> {
+    pictures_and_smaller(ictx).map(|(s, _)| s)
+}
+
+/// Whether [`main_pictures`] chose the larger of two or more tracks of
+/// moving pictures of the recording, whoever ranked it first: libav as well
+/// as this program. A fragmented `.mp4` (OBS's "Fragmented MP4") of a webcam
+/// and a screen share is read by libav as its larger track already, and
+/// [`pictures_chosen_by_size`] is false of it -- but its screen share need
+/// not run as long as the file any more than in a `.mkv` of the same
+/// streams. See [`crate::chosen_pictures_span`].
+pub(crate) fn pictures_among_sizes(ictx: &ff::format::context::Input) -> bool {
+    pictures_and_smaller(ictx).is_some_and(|(_, smaller)| smaller)
+}
+
+/// [`main_pictures`], and whether another track of moving pictures of the
+/// same service is smaller than it.
+fn pictures_and_smaller<'a>(ictx: &'a ff::format::context::Input) -> Option<(ff::format::stream::Stream<'a>, bool)> {
     let best = ictx.streams().best(ff::media::Type::Video)?;
     // SAFETY: the streams and their parameters belong to the open context.
     let area = |s: &ff::format::stream::Stream| unsafe {
@@ -1947,7 +1964,12 @@ pub fn main_pictures<'a>(ictx: &'a ff::format::context::Input) -> Option<ff::for
             Some(k) if area(&k) >= area(&s) => Some(k),
             _ => Some(s),
         });
-    Some(larger.unwrap_or(best))
+    let chosen = larger.unwrap_or(best);
+    let smaller = moving(&chosen)
+        && ictx
+            .streams()
+            .any(|s| s.index() != chosen.index() && moving(&s) && beside(&s) && area(&s) < area(&chosen));
+    Some((chosen, smaller))
 }
 
 /// How long the container says the stream `s` lasts, in seconds, where it

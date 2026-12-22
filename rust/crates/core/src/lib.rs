@@ -251,6 +251,12 @@ pub struct VideoInfo {
     /// ([`input::main_pictures`]): what 0.9.9 and before opened such a
     /// recording as, and kept a proxy of, was the other one.
     pub chosen_by_size: bool,
+    /// Whether these are the larger of two or more streams of moving
+    /// pictures, whichever stream libav ranked first
+    /// ([`input::pictures_among_sizes`]), or were [`Self::chosen_by_size`]:
+    /// the recordings whose pictures need not run as long as the file
+    /// ([`chosen_pictures_span`]). Notes only.
+    pub among_sizes: bool,
 }
 
 /// How the samples of a picture are laid out, and what their numbers mean.
@@ -642,7 +648,9 @@ pub struct DroppedStream {
     /// format, whose typeface is on the disc. `"data"` is a transport stream's,
     /// which may be a data broadcast; `"data stream"` is any other
     /// container's -- a camera's timecode or metadata track, a DVD's
-    /// navigation packets -- which never is. A name rather than a sentence,
+    /// navigation packets -- which never is, or a transport stream's private
+    /// data of no stated kind outside an ARIB broadcast (where it is
+    /// `"superimpose"`). A name rather than a sentence,
     /// because the window says this in the language it is set to and the
     /// command line says it in English.
     pub what: &'static str,
@@ -2951,6 +2959,18 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         })
         .unwrap_or_default();
 
+    // **Bytes of no stated kind are a crawl only on an ARIB broadcast.**
+    // Beside the captions above, a `bin_data` stream the map said nothing of
+    // was always called superimposed text -- of a .mkv's PGS remuxed by
+    // ffmpeg into a .ts as well (private data, no descriptor). It is that
+    // only where the recording is a Japanese broadcast's: an ARIB caption
+    // stream, or a stream with the data component descriptor (0xFD), which
+    // only ARIB writes. Anywhere else it is a data stream.
+    let arib = on_a_ts
+        && (captions.iter().any(|c| c.format == TextFormat::Arib)
+            || ictx.streams().any(|s| s.parameters().id() == ff::codec::Id::ARIB_CAPTION)
+            || streams.iter().any(|e| e.data_component_id().is_some()));
+
     // What is being left behind, so it can be said out loud. See
     // [`DroppedStream`].
     let mut dropped: Vec<DroppedStream> = ictx
@@ -2986,7 +3006,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
                 (ff::media::Type::Data, ff::codec::Id::BIN_DATA) => Some(DroppedStream {
                     pid: s.id(),
                     stream_index: s.index(),
-                    what: "superimpose",
+                    what: if arib { "superimpose" } else { "data stream" },
                 }),
                 // A data broadcast is a transport stream's. Anywhere else
                 // this is a timecode or metadata track, and it is named so:
@@ -3056,6 +3076,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     };
     let video = VideoInfo {
         chosen_by_size: input::pictures_chosen_by_size(&ictx),
+        among_sizes: input::pictures_chosen_by_size(&ictx) || input::pictures_among_sizes(&ictx),
         stream_index,
         codec: codec.clone(),
         width,
@@ -3420,7 +3441,9 @@ fn stated_end_read(url: &str, stated: f64, start: f64) -> Option<Option<f64>> {
 /// Where the pictures that are cut run, from the first to the end of the
 /// last, in seconds rebased like [`AccessPoint::time`]: only where they are
 /// the larger of a recording's video tracks ([`input::main_pictures`]'s
-/// choice by size), which need not run as long as the file. A screen share
+/// choice by size, or libav's where it ranked the larger first, as in every
+/// fragmented `.mp4`: [`VideoInfo::among_sizes`]), which need not run as
+/// long as the file. A screen share
 /// that joins a webcam's recording at 8 seconds, or stops at 12 of 20: a
 /// range asked for before it is written from its first picture, the sound
 /// with it; one asked for past it has its sound written on with the last
@@ -3432,13 +3455,13 @@ fn stated_end_read(url: &str, stated: f64, start: f64) -> Option<Option<f64>> {
 /// stopped early, until the other streams are ten seconds past it.
 pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
     // Known from the open: every other recording is spared opening again.
-    if !src.video.chosen_by_size {
+    if !src.video.among_sizes {
         return None;
     }
     let key = src.points.first()?.time;
     let last = src.points.last()?.time;
     let mut ictx = input::demux(&src.input.url).ok()?;
-    if !input::pictures_chosen_by_size(&ictx) {
+    if !(input::pictures_chosen_by_size(&ictx) || input::pictures_among_sizes(&ictx)) {
         return None;
     }
     let index = src.video.stream_index;
@@ -3578,7 +3601,7 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
 
 /// What to say of `ranges` that reach outside [`chosen_pictures_span`]: one
 /// line for each, naming what it keeps. Empty where the pictures cut run
-/// the whole file, or are not chosen by size. Said by the CLI and handed to
+/// the whole file, or are not the larger of two tracks. Said by the CLI and handed to
 /// the window with the run's other notes (`gui/src/i18n.js` reads it back).
 pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<String> {
     let Some((first, last)) = chosen_pictures_span(src) else {

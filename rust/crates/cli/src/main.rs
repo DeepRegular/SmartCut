@@ -2992,16 +2992,18 @@ fn run() -> Result<()> {
     // they are, sound and all (the maintainer's rule for which track is cut,
     // 0.9.10 on). Said, rather than left to be found in the output. Not of
     // the sound alone, which runs as asked. Asked only of a recording whose
-    // pictures were chosen by size (as the open found them): the answer
-    // opens the recording once more, which every other run paid for
-    // nothing.
+    // pictures are the larger of two or more tracks (as the open found them,
+    // whether libav or the open ranked them first: every fragmented .mp4 of
+    // a webcam and a screen share is read by its larger track by libav
+    // itself, and was cut to its pictures without a word): the answer opens
+    // the recording once more, which every other run paid for nothing.
     //
     // And of the sound the run keeps: with every sound track dropped, "and
     // sound 09.000-16.000" was said of a cut that has none. Known here where
     // the first recording is the one the output is shaped like; a `--master`
     // further on is not open yet, and is taken to keep some.
     let heard = master != 0 || src.audios.iter().any(|a| !drop_streams.contains(&a.stream_index));
-    let past = !sound_only && src.video.chosen_by_size;
+    let past = !sound_only && src.video.among_sizes;
     for line in if past { past_the_pictures(&src, &ranges, heard) } else { Vec::new() } {
         smartcut_core::say!("{line}");
     }
@@ -3801,7 +3803,7 @@ fn run() -> Result<()> {
         // it is cut to them all the same, taken whole, and a screen share
         // joining a webcam's recording late lost the head of it without a
         // word. Under its own `join` line, which names it.
-        if !sound_only && also.video.chosen_by_size {
+        if !sound_only && also.video.among_sizes {
             for line in past_the_pictures(&also, &[(0.0, also.duration)], heard) {
                 smartcut_core::say!("{line}");
             }

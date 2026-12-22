@@ -1405,13 +1405,20 @@ on that picture and claims the frame nearest it, so the priming frame is not in
 its sound. Read from the range's own start, the sound alone opened on it, and
 the whole file ran one frame (21 ms) late against the cut's sound: 282 frames
 for 281 in six seconds. Such a range now starts where the cut starts it
-(`primed_from`). Only that frame goes: the half second a broadcast sends ahead
-of its first picture is the recording's own and is kept as before.
+(`primed_from`). So does the sound a recording sends ahead of its first
+picture: half a second to a second on a broadcast, and more on a recorder's
+BD-RE title. The cut with pictures starts a range that
+opens before the first picture on that picture, and its sound with it
+(`cut::sound_span`). Until 0.9.16 the sound alone kept that lead as the
+recording's own, and the whole of a sound-only file whose first range ran from
+the head played that much late against the cut's sound, every range of it:
+0.91 s on a terrestrial recording kept as `--keep 0-10 --keep 60-70`, 1.25 s
+on a BD-RE title. It now starts
+where the cut starts it, as every other range does.
 
-**A recording joined on starts on its first picture.** The sound a recording
-sends ahead of its first picture is its own only at the head of the file;
-joined on, it is at the head of nothing, and the cut with pictures starts that
-recording on its first picture. The sound alone now does the same
+**A recording joined on starts on its first picture.** As at the head of the
+file: joined on, the cut with pictures starts that recording on its first
+picture, and the sound alone does the same
 (`joined_lead`, where the range runs from before the recording's first entry
 point). Up to 0.8.44 the lead went in at the join, on the end of the
 recording before -- 0.89 s of a satellite recording's -- and a join's fade-in

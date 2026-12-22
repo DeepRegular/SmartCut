@@ -85,7 +85,10 @@ where there is one. The release notes link here rather than listing these.
   the sound after it runs that much early, and the run says how much in a note.
   `.m4a`, `.mka` or `.wav` output lines up, except where a dropout longer than
   about 0.5 s reaches the end of a range: re-encoded sound-only output closes
-  that one up as well, so the ranges after it run early by its length.
+  that one up as well, so the ranges after it run early by its length, and by
+  no more (a shorter dropout at the end of a later range still lines up). A
+  first range with no sound at all, longer than about 0.5 s, is left out the
+  same way.
 - Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
   show partly broken in players that decode with FFmpeg 7.1 on several threads,
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is

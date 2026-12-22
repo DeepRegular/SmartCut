@@ -79,6 +79,24 @@ impl Seam<'_> {
         shape_for(self.master(), width)
     }
 
+    /// Where each clip's kept material really begins: no earlier than its
+    /// first entry point, as the planner begins a range
+    /// ([`crate::plan::plan_range`]). A row kept from its head is handed over
+    /// from 0, and a recording whose first picture comes after that -- an
+    /// `.mp4` with B pictures and no edit list (80 ms in, measured), a
+    /// transport stream opening mid-GOP -- had the clip after the join shown
+    /// that much later in the window, through the crossing and after it, than
+    /// the cut writes it, and its sound with it.
+    fn after_starts(&self) -> f64 {
+        starts(self.after, self.after_in)
+    }
+
+    /// ...and the clip before the join, whose start caps its lead-in and its
+    /// half of the crossing as the planner's range caps the cut's.
+    fn before_starts(&self) -> f64 {
+        starts(self.before, self.before_in)
+    }
+
     /// The recording the joined file is written in the shape of.
     fn master(&self) -> &Source {
         self.shaped_like.unwrap_or(self.before)
@@ -99,8 +117,8 @@ impl Seam<'_> {
     /// [`crate::cut`].
     pub fn takes(&self) -> (f64, f64) {
         let (want_before, want_after) = self.transition.takes();
-        let room_before = ((self.before_out - self.before_in) / 2.0).max(0.0);
-        let room_after = ((self.after_out - self.after_in) / 2.0).max(0.0);
+        let room_before = ((self.before_out - self.before_starts()) / 2.0).max(0.0);
+        let room_after = ((self.after_out - self.after_starts()) / 2.0).max(0.0);
         let (before, after) = (want_before.min(room_before), want_after.min(room_after));
         if self.transition.kind.overlaps() {
             let both = before.min(after);
@@ -123,8 +141,9 @@ impl Seam<'_> {
         // is mostly dissolve, which is right: the dissolve is the thing being
         // looked at, and the lead is only there to say what it comes out of
         // and what it goes into.
-        let lead_before = lead.min(self.before_out - take_before - self.before_in).max(0.0);
-        let lead_after = lead.min(self.after_out - self.after_in - take_after).max(0.0);
+        let after_in = self.after_starts();
+        let lead_before = lead.min(self.before_out - take_before - self.before_starts()).max(0.0);
+        let lead_after = lead.min(self.after_out - after_in - take_after).max(0.0);
         // Where the crossing starts and stops on the window's own clock. For
         // a fade the two halves are one crossing: the clip before goes down
         // into the colour and the clip after comes up out of it, and an image
@@ -142,7 +161,7 @@ impl Seam<'_> {
             at,
             ends,
             before_from: self.before_out - take_before - lead_before,
-            after_in: self.after_in,
+            after_in,
             // When the clip after the join first appears. During an
             // overlapping crossing it is on screen from the first instant of
             // it; a fade does not reach it until the colour has been arrived
@@ -155,6 +174,12 @@ impl Seam<'_> {
             easing: self.transition.easing,
         }
     }
+}
+
+/// `t_in` moved onto the recording's first entry point where it comes before
+/// it, as [`crate::plan::plan_range`] moves a range's start.
+fn starts(src: &Source, t_in: f64) -> f64 {
+    t_in.max(src.points.first().map_or(0.0, |p| p.time))
 }
 
 /// The previewed stretch, and what it shows at each instant.

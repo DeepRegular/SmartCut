@@ -8732,13 +8732,33 @@ function cutSaid() {
 /// row already, as in the walk's wait (`switchAsked`). See `cancelEdit`.
 let cutSwitch = null;
 
-/// Until the ✂ in `cutting` has landed, for the cross and a row switch --
-/// within reason: a stage that never answers (a share that stopped
-/// answering) leaves them to go on without the cut, as they did before,
-/// rather than a cross that does nothing and a row that never comes.
+/// Until the ✂ in `cutting` has landed, for a queued 取消 (`historyStep`;
+/// the cross, a row switch and キャンセル use `cutsLanded`) -- within
+/// reason: a stage that never answers (a share that stopped answering)
+/// leaves them to go on without the cut, as they did before, rather than a
+/// cross that does nothing and a row that never comes.
 function cutLanded() {
   if (!cutting) return Promise.resolve();
   return Promise.race([cutting.catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
+}
+
+/// `cutLanded` for what leaves the row -- a row switch, the cross, キャンセル
+/// -- which waits for every ✂ and every 取消 / やり直し queued behind it
+/// (`historyStep`), not only the ones in force when it began: a Ctrl+Z
+/// pressed after the next row was double-clicked was chained into a newer
+/// `cutting`, the switch went on as the ✂ landed, and the list was told the
+/// row was settled (`cutSaid`) with the cut the undo was about to take back
+/// -- a batch job or a saved project took it. Within the same 10 s in all.
+/// Not for `historyStep` itself, which is part of the chain it would wait on.
+async function cutsLanded() {
+  const until = Date.now() + 10000;
+  while (cutting && Date.now() < until) {
+    const now = cutting;
+    await Promise.race([now.catch(() => {}), new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
+    // Landed: `done` has let go of it (or a newer one stands). Still there:
+    // the 10 s ran out.
+    if (cutting === now) break;
+  }
 }
 
 el("cut-range").addEventListener("click", () => whileCutting(cutSelection(false)));
@@ -10534,7 +10554,7 @@ async function askCancelEdit() {
     if (asking) return;
     asking = true;
     try {
-      await cutLanded();
+      await cutsLanded();
     } finally {
       asking = false;
     }
@@ -10595,7 +10615,7 @@ if (listen) {
   hear("editor-close-asked", async () => {
     // The ✂ the cross was held for (`tellHold`), landed before what the
     // window holds is handed over.
-    await cutLanded();
+    await cutsLanded();
     if (owesWalk() && !(await waitForWalk())) return;
     if (leaving || okClosing !== null) return;
     clearTimeout(syncTimer);
@@ -10676,7 +10696,7 @@ if (listen) {
     // the one wanted.
     if (arriving && cutting) {
       cutSwitch = id;
-      await cutLanded();
+      await cutsLanded();
       if (cutSwitch === id) cutSwitch = null;
       if (asked !== opensAsked) return;
       // キャンセル taken in that wait has thrown the visit away and said so

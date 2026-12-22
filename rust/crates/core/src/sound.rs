@@ -711,7 +711,7 @@ fn run(
             }
         }
         if let Some(head) = ranges.first_mut() {
-            head.0 = primed_from(piece.src, &track, *head)?;
+            head.0 = primed_from(piece.src, &track, *head, afresh, &opts.plan)?;
         }
         let windows: Vec<(i64, i64)> = ranges
             .iter()
@@ -874,7 +874,20 @@ fn run(
         // Where a re-encoded range after the first of this recording opens
         // on the output: where the recording opens (`placed`, as at a join
         // below) and the windows before it end to end. See `at_out` below.
-        let re_base = (recoder.is_some() && (n == 0 || !pieces[n - 1].after.kind.overlaps())).then_some(placed);
+        let re_base = recoder.is_some() && (n == 0 || !pieces[n - 1].after.kind.overlaps());
+        // What of the recording's ranges before has been closed up, the
+        // sound having run out more than half a second before a range's end
+        // (see `at_out` below): the ranges after it are laid on from there.
+        let mut re_gone = 0.0f64;
+        // Where the cut has the next range open, as `placed` counts it --
+        // but for a recording re-encoded to another's rate (`afresh` above),
+        // whose pictures are not its own: there each window's own length.
+        let afresh = n != master && crate::conform::fit(shape.src, piece.src).video;
+        let mut re_at = placed;
+        // See `whole_adts`.
+        let adts_in = gap.bare()
+            && track.codec == "aac"
+            && matches!(crate::aac::of_track(piece.src, track.stream_index), Some(crate::aac::Framing::Adts(_)));
         for (k, &range) in ranges.iter().enumerate() {
             let at = base + k;
             let win = windows[k];
@@ -959,11 +972,31 @@ fn run(
             // than half a second ending a short range with `--audio-fade
             // 0.6` was taken for less, and closed up or not by the length
             // of the fade.
-            let rate = f64::from(track.sample_rate.max(1));
+            //
+            // **Where the cut puts it** (`re_at`): where a range ends inside
+            // a picture the cut shows whole (a soft-pulldown picture of three
+            // fields, `shown_to`), the cut lays the next range after that
+            // picture, and laid at the window's end it was up to 49 ms early
+            // (`--keep 3-8.69` of a soft-telecine MPEG-2). Anywhere else that
+            // is the window's end to well under a millisecond.
+            //
+            // **Less what was closed up before** (`re_gone`): counted from
+            // the cut's place, a range after one whose track ran out stayed
+            // more than half a second "short" for the rest of the recording,
+            // and a later frame lost at a range's end moved everything after
+            // it early again, as before the rule. Short as the re-encoder
+            // counts it (`laid_secs`), not by what the encoder has given
+            // back, which lags by a frame or two.
             let at_out = at_out.or_else(|| {
-                let at = re_base? + windows[..k].iter().map(|w| (w.1 - w.0) as f64 / rate).sum::<f64>();
-                let held = recoder.as_ref().map_or(0.0, |re| re.held_back() as f64 / rate);
-                (k > 0 && at - written - held <= 0.5).then_some(at)
+                let re = recoder.as_ref().filter(|_| re_base && k > 0)?;
+                let at = re_at - re_gone;
+                let short = at - re.laid_secs();
+                if short <= 0.5 {
+                    Some(at)
+                } else {
+                    re_gone += short;
+                    None
+                }
             });
             let (reached, first, holes, kept, lost) = take_range(
                 piece.src,
@@ -983,6 +1016,7 @@ fn run(
                 mender.as_mut(),
                 &mut gap,
                 owed,
+                adts_in,
             )?;
             closed += lost;
             written = reached;
@@ -1045,6 +1079,7 @@ fn run(
             laid -= holes;
             laid += ends - range.0;
             placed += ends - range.0;
+            re_at += if afresh { (win.1 - win.0) as f64 / f64::from(track.sample_rate.max(1)) } else { ends - range.0 };
             ranges_done += 1;
             say(ranges_done);
         }
@@ -1132,8 +1167,8 @@ fn run(
 /// a picture of an entry point, which the cut copies from that point. Read
 /// off the plan the cut makes of the range, and moved only between pictures
 /// of the recording's own: a bound on a picture (what the editor sends) and
-/// a range from the head of the recording (see [`primed_from`]) are kept as
-/// they are.
+/// a range from the head of the recording are kept as they are (the head is
+/// [`primed_from`]'s).
 ///
 /// Planned as the cut plans it ([`crate::plan::plan_on`], with the cut's own
 /// options), which first settles a bound within two ticks of a picture on a
@@ -1257,12 +1292,12 @@ fn shown_to(src: &Source, b: f64) -> f64 {
 /// recording's first entry point: from there to its first picture. Nought
 /// for any other range.
 ///
-/// At the head of the file the sound a recording sends ahead of its first
-/// picture is its own and is kept (see [`primed_from`]); joined on, it is
-/// not at the head of anything. The cut starts that recording on its first
-/// picture, and laid in here the lead went in at the join instead, on the
-/// end of the recording before: 0.89 s of a satellite recording's lead, and
-/// a join's fade-in spent on it so that the programme came in at full level.
+/// The cut starts that recording on its first picture, and laid in here the
+/// sound it sends ahead of that picture went in at the join, on the end of
+/// the recording before: 0.89 s of a satellite recording's lead, and a
+/// join's fade-in spent on it so that the programme came in at full level.
+/// (The first recording's head range is [`primed_from`]'s, which starts it
+/// on the first picture as well.)
 fn joined_lead(src: &Source, range: (f64, f64), afresh: bool, opts: &crate::plan::PlanOptions) -> f64 {
     let (a, b) = range;
     let slack = crate::cut::on_a_picture_slack(&src.video);
@@ -1290,9 +1325,21 @@ fn joined_lead(src: &Source, range: (f64, f64), afresh: bool, opts: &crate::plan
     }
 }
 
-/// Where a range read from the head of a recording starts, where the cut
-/// with pictures leaves out the frame the track opens on: where the cut
-/// starts it.
+/// Where a range read from the head of a recording starts: where the cut
+/// with pictures starts its sound, on the recording's first picture.
+///
+/// **The sound a recording sends ahead of its first picture.** A broadcast
+/// sends half a second to a second of it, a recorder's BD-RE title a quarter
+/// of a second and more, stamped after the recording's zero like all of it.
+/// The cut with pictures starts a range that opens before the first picture
+/// on that picture, and its sound with it ([`crate::cut::sound_span`]); read
+/// from the range's own start, this writer kept that lead, and the whole of
+/// a sound-only file of such a range ran that much late against the cut's
+/// sound -- every range of it, 0.95 s on a terrestrial recording `--keep 0-10
+/// --keep 60-70`, 0.26 s on a BD-RE title and 1.25 s on the same clip read
+/// on its own. Started where the cut starts it, the ranges line up with the
+/// cut's as every other range does. (Kept until 0.9.16, as the recording's
+/// own; the cut never kept it.)
 ///
 /// **An encoder's priming.** An `ffmpeg`-made .mkv stamps its AAC's first
 /// frame -- the encoder's priming, 1024 samples of it -- at -0.021 s, ahead
@@ -1306,13 +1353,13 @@ fn joined_lead(src: &Source, range: (f64, f64), afresh: bool, opts: &crate::plan
 /// where the cut starts, it claims the same first frame, copied or
 /// re-encoded, and lays its ranges against the same start.
 ///
-/// Only that frame. The sound a broadcast sends ahead of its first picture
-/// -- half a second of it, stamped after the recording's zero like all of it
-/// -- is the recording's own and is kept, as it always was; what is left out
-/// is a frame stamped before the recording's zero, and a track that opens
-/// less than one frame ahead of the cut's start on a frame the cut leaves
-/// out (more than half of it ahead). A track that opens on a frame the cut
-/// claims, or opens after the cut's start, keeps its range as it was.
+/// **Less than half a frame ahead, the range is left as it is**: the frame
+/// the track opens on is the one nearest the cut's start, which this file
+/// opens on either way, and a re-encoded head keeps the few milliseconds it
+/// always had (an .mp4 whose sound opens 8 ms before its pictures). A track
+/// that opens after the cut's start keeps its range as it was too. Where a
+/// track's frames vary in length (`frame` 0), half of the longest Opus frame
+/// stands for half a frame.
 ///
 /// Not the cut's other rule at the head, that its first range opens on no
 /// frame before its start (`min_start`): an AC-3 or Opus priming frame mostly
@@ -1320,9 +1367,29 @@ fn joined_lead(src: &Source, range: (f64, f64), afresh: bool, opts: &crate::plan
 /// on a gap the container keeps. This file is laid from its first frame with
 /// no gap to keep, so the same frame left out here would put the sound a
 /// frame early; kept, it is within half a frame, as every range is.
-fn primed_from(src: &Source, track: &AudioInfo, range: (f64, f64)) -> Result<f64> {
-    let cut_from = src.points.first().map_or(range.0, |p| p.time).max(range.0).min(range.1);
-    if cut_from <= range.0 {
+///
+/// Where the cut starts it is read off the cut's own plan of the range, its
+/// first stretch where the range runs across a seam, as [`joined_lead`]
+/// reads it; the first entry point where there is no plan. A range with no
+/// picture in it, and a recording with no pictures at all, keep their start.
+fn primed_from(
+    src: &Source,
+    track: &AudioInfo,
+    range: (f64, f64),
+    afresh: bool,
+    opts: &crate::plan::PlanOptions,
+) -> Result<f64> {
+    let Some(first) = src.points.first().map(|p| p.time) else {
+        return Ok(range.0);
+    };
+    if first <= range.0 {
+        return Ok(range.0);
+    }
+    let mut plans = crate::plan::plan_on(src, &[range], opts);
+    plans.retain(|p| !p.segments.is_empty());
+    let planned = plans.first().map(|p| crate::cut::sound_span(src, p, afresh).0).filter(|t| t.is_finite());
+    let cut_from = planned.unwrap_or(first).max(range.0);
+    if cut_from <= range.0 || cut_from >= range.1 {
         return Ok(range.0);
     }
     let ictx = crate::input::demux(&src.input.url)?;
@@ -1343,14 +1410,18 @@ fn primed_from(src: &Source, track: &AudioInfo, range: (f64, f64)) -> Result<f64
     // A 33-bit clock (a transport or program stream) is stamped before its
     // zero only where it wraps: a broadcast recorded in the last minute
     // before its clock turns over has every frame up to the turn stamped
-    // negative by libavformat, and the sound it sends ahead of its pictures
-    // was taken for priming and left out -- up to all of it, where the cut
-    // with pictures in the same file is laid as in any other recording.
+    // negative by libavformat. That is not priming, and is not left out as
+    // priming up to the zero; the sound ahead of the first picture is left
+    // out up to the picture, as in any other recording.
     // SAFETY: the stream belongs to a context still open.
     let wraps = unsafe { (*stream.as_ptr()).pts_wrap_bits } < 63;
     let raw = at as f64 * track.time_base;
     Ok(cut_start(range.0, cut_from, src.start_time, raw, frame, !wraps))
 }
+
+/// Half the longest frame of a track whose frames vary in length: Opus's
+/// longest is 120 ms. See [`primed_from`].
+const HALF_A_VARIED_FRAME: f64 = 0.06;
 
 /// The arithmetic of [`primed_from`]: `from` is the range's own start,
 /// `cut_from` the cut's, `start_time` the recording's, `raw` where the track's
@@ -1365,12 +1436,13 @@ fn cut_start(from: f64, cut_from: f64, start_time: f64, raw: f64, frame: f64, pr
     if primes && raw < 0.0 {
         from = from.max(cut_from.min(-start_time));
     }
-    // And where what is left opens on a frame the cut leaves out, less than
-    // one frame ahead of its start -- give or take the millisecond a
-    // Matroska clock rounds the picture's time by.
+    // And where what is left opens half a frame or more ahead of the cut's
+    // start -- a frame the cut leaves out, or the sound a recording sends
+    // ahead of its pictures -- from the cut's start.
     let opens = (raw - start_time).max(from);
     let ahead = cut_from - opens;
-    if frame > 0.0 && ahead >= frame / 2.0 && ahead < frame + 1e-3 {
+    let half = if frame > 0.0 { frame / 2.0 } else { HALF_A_VARIED_FRAME };
+    if ahead >= half {
         from = cut_from;
     }
     from
@@ -1904,6 +1976,9 @@ fn take_range(
     // Silence the range before ran out of sound for, laid (as `gap` lays a
     // hole) in front of this range's first frame; see `owed` in `run`.
     owed: f64,
+    // Whether the track is ADTS-framed AAC going into a file with no clock,
+    // where a broken frame is left out. See `whole_adts`.
+    adts_in: bool,
 ) -> Result<(f64, Option<Opening>, f64, bool, f64)> {
     // **And once more by the sound's own clock, where the first read began
     // inside the range.** A seek is made by the pictures, and lands where
@@ -1953,8 +2028,15 @@ fn take_range(
         // first of a sound-only file of an `.ogv` with FLAC in it came out
         // 28-45 ms late, where the cut with pictures had it right. Vorbis
         // and Opus are stamped from their own packets, and are read as ever.
+        //
+        // **A range the cut opens on the recording's first picture is read
+        // from the head too**, though [`primed_from`] has moved its start
+        // there, most of a second in on a broadcast: there is no picture
+        // before it for a seek to land on.
         let lead = if track.codec == "flac" && ictx.format().name() == "ogg" { 2.0 } else { 0.5 };
-        let landing = (range.0 - lead).max(0.0);
+        let slack = crate::cut::on_a_picture_slack(&src.video);
+        let at_head = src.points.first().is_some_and(|p| range.0 <= p.time + slack);
+        let landing = if at_head { 0.0 } else { (range.0 - lead).max(0.0) };
         if landing > 0.0 && by_track {
             let ts = ((landing + src.start_time) / track.time_base) as i64;
             let index = std::os::raw::c_int::try_from(track.stream_index).unwrap_or(-1);
@@ -1983,6 +2065,18 @@ fn take_range(
 
         let in_tb = track.time_base;
         let mut lengths = Lengths::new(ictx.stream(track.stream_index).map(|s| s.parameters()));
+        // What tries each frame where broken ones are left out: see
+        // `whole_adts` below.
+        let tried_with = ictx.stream(track.stream_index).map(|s| s.parameters()).filter(|_| adts_in);
+        let try_on = || {
+            let params = tried_with.clone()?;
+            ff::codec::context::Context::from_parameters(params).ok()?.decoder().audio().ok()
+        };
+        let mut tried_on = try_on();
+        let mut tried_frame = ff::frame::Audio::empty();
+        // Where a frame was left out as broken, until a frame of the range
+        // after it says so. See `whole_adts` below.
+        let mut left_out: Vec<f64> = Vec::new();
         let mut first: Option<Opening> = None;
         // Where the last of the track's frames passed over before the range
         // opens ended. See `head_owed`.
@@ -2209,6 +2303,75 @@ fn take_range(
                 // A frame with no length is a frame there is nowhere to put:
                 // what follows would land on top of it.
                 continue;
+            }
+            // **A broken ADTS frame, into a file with no clock** (a `.aac`):
+            // what a TS packet lost in the middle of a frame leaves, a frame
+            // whose header is gone or whose stated length is not its own.
+            // Written as it is, players resynced over it, often on a false
+            // sync, and threw good frames away; it also took the lost frame's
+            // place, so no silence went there, and the sound after every
+            // such loss ran early, adding up (1.1 s over 28 s of a broadcast
+            // with 26 TS packets of its sound lost). Left out, as the MP4 and
+            // Matroska muxers leave it: the frame after it finds the hole,
+            // which is laid as silence (see [`Gap`]).
+            //
+            // **And a frame that will not decode**: the frame the lost packet
+            // was in, which runs on into the next one's bytes up to the
+            // length its header states. Players throw it away, and in a file
+            // with no clock its place went with it (a dozen such frames in
+            // the same broadcast, 0.22 s early by its end).
+            // A decoder that has met one is opened again: what a broken frame
+            // set up in it (a program config element of another shape) failed
+            // every frame after it.
+            //
+            // Not the head of the file, which opens on the tail of a frame
+            // sent before the recording began: written as it always was.
+            //
+            // **Nor tried on the decoder, a frame that names its channels by
+            // a program config element** (`channel_config` 0). One read
+            // against an element sent before it (FFmpeg's encoder names a
+            // 2.1, 4.0 or 5.1(side) layout in its first frame only): the
+            // decoder here has not seen that element -- it is not fed the
+            // frames before a range -- and fails every such frame; a
+            // sound-only `.aac` of an `ffmpeg`-made `.ts` with 2.1 sound came
+            // out with nothing in it. And one carrying its own: no silence
+            // is laid in its hole (see [`Gap::lay`]), so left out it closed
+            // up, and the sound after it ran a frame early for each one,
+            // where written as it is, as up to 0.9.16, it keeps its place.
+            // Its header is still checked.
+            let mut broken = adts_in && reached.or(before).is_some() && packet.data().is_some_and(|d| !whole_adts(d));
+            let bare = packet.data().is_some_and(bare_adts);
+            if adts_in && reached.or(before).is_some() && !broken && !bare {
+                if let Some(dec) = tried_on.as_mut() {
+                    broken = dec.send_packet(&packet).is_err() || dec.receive_frame(&mut tried_frame).is_err();
+                }
+                if broken {
+                    tried_on = try_on();
+                }
+            }
+            // Said once a frame of the range comes after it, which is where
+            // the silence goes in. Not of the last frame of a recording that
+            // stops in the middle of one -- every broadcast recording, near
+            // enough -- which is cut short and left out with nothing after
+            // it: a whole recording's `.aac` said it had a damaged frame.
+            //
+            // Silence only where [`Gap::lay`] can make it in the shape of the
+            // frame it goes in front of, the next whole one: not for a 2.1 or
+            // 4.0 track (`channel_config` 0), whose hole is closed up and said
+            // at the end, which the note contradicted.
+            if broken {
+                left_out.push(t);
+                continue;
+            }
+            // Nor at the opening of the file's first range, where nothing
+            // goes before the frame that opens it (see `written > 0.0` below).
+            let fills = packet.data().is_some_and(|d| gap.fills(d)) && (first.is_some() || written > 0.0);
+            for at in left_out.drain(..) {
+                if fills {
+                    crate::say!("note: a frame of the sound at {at:.3}s is damaged and was left out; silence is in its place.");
+                } else {
+                    crate::say!("note: a frame of the sound at {at:.3}s is damaged and was left out.");
+                }
             }
             // **The range's opening frame stamped out of place**: more than
             // half a frame late after the frame passed over before it, with
@@ -2790,6 +2953,20 @@ impl Gap {
         matches!(self, Gap::Closed)
     }
 
+    /// Whether a hole before the frame `next` is laid as silence, by the
+    /// shape [`Gap::lay`] reads off an ADTS header (for what a note says).
+    fn fills(&self, next: &[u8]) -> bool {
+        match self {
+            Gap::Closed => false,
+            Gap::Timed => true,
+            Gap::Silent { id, .. } => {
+                *id != ff::codec::Id::AAC
+                    || crate::adts::AdtsFormat::parse(next)
+                        .is_none_or(|f| f.profile == 1 && matches!(f.channel_config, 1..=7))
+            }
+        }
+    }
+
     /// Lay a hole of `hole` seconds before the frame `next`, the sound
     /// having reached `at`. How much of it the file now holds, or `None`
     /// where it is closed up.
@@ -3243,6 +3420,22 @@ fn opening(packet: ff::Packet) -> ff::Packet {
     out
 }
 
+/// Whether an ADTS-framed AAC packet is one whole frame: its header is
+/// there and states the packet's own length. See `adts_in` in
+/// [`take_range`].
+fn whole_adts(data: &[u8]) -> bool {
+    crate::adts::AdtsFormat::parse(data).is_some()
+        && data.len() >= 7
+        && ((usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | (usize::from(data[5]) >> 5)) == data.len()
+}
+
+/// Whether an ADTS-framed AAC packet names its channels by a program config
+/// element, its own or one sent before it: `channel_config` 0. See `adts_in`
+/// in [`take_range`].
+fn bare_adts(data: &[u8]) -> bool {
+    crate::adts::AdtsFormat::parse(data).is_some_and(|h| h.channel_config == 0)
+}
+
 /// Write one of the recording's own frames where the sound has reached.
 fn write_copied(
     octx: &mut ff::format::context::Output,
@@ -3452,7 +3645,8 @@ fn file_pcm(output: &str) -> Option<ff::codec::Id> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adts_samples, behind, cut_start, drift_from, dts_core, flac_block, head_owed, hole_before, less, opus_samples, silent_frame,
+        adts_samples, bare_adts, behind, cut_start, drift_from, dts_core, flac_block, head_owed, hole_before, less, opus_samples,
+        silent_frame, whole_adts, Gap,
     };
 
     #[test]
@@ -3531,27 +3725,37 @@ mod tests {
     }
 
     #[test]
-    fn the_head_starts_where_the_cut_does_only_past_a_priming_frame() {
+    fn the_head_starts_where_the_cut_does() {
         let aac = 1024.0 / 48000.0;
         // ffmpeg's .mkv: AAC priming at -0.021, the first picture at 0.
         assert!((cut_start(0.0, 0.021, -0.021, -0.021, aac, true) - 0.021).abs() < 1e-9);
         // The same remuxed from an .mp4: everything shifted, the frame at 0.
         let aac441 = 1024.0 / 44100.0;
         assert_eq!(cut_start(0.0, 0.023, 0.0, 0.0, aac441, true), 0.023);
-        // A broadcast's sound half a second ahead of its pictures is kept.
-        assert_eq!(cut_start(0.0, 0.624, 1.4, 1.4, aac, true), 0.0);
+        // A broadcast's sound half a second ahead of its pictures: from the
+        // first picture, as the cut has it.
+        assert_eq!(cut_start(0.0, 0.624, 1.4, 1.4, aac, true), 0.624);
         // A priming frame ahead of sound that runs on before the pictures:
-        // only the priming goes.
-        assert!((cut_start(0.0, 1.323, -0.021, -0.021, aac, true) - 0.021).abs() < 1e-9);
+        // the priming and the lead go.
+        assert_eq!(cut_start(0.0, 1.323, -0.021, -0.021, aac, true), 1.323);
+        // A lead of half a frame and of a frame and a half.
+        assert_eq!(cut_start(0.0, aac / 2.0, 0.0, 0.0, aac, true), aac / 2.0);
+        assert_eq!(cut_start(0.0, 1.5 * aac, 0.0, 0.0, aac, true), 1.5 * aac);
         // A first frame the cut claims (less than half of it ahead) or one
         // after the cut's start: unchanged.
         assert_eq!(cut_start(0.0, 0.008, 0.0, 0.0, aac, true), 0.0);
         assert_eq!(cut_start(0.0, 0.0, 0.0, 0.004, aac, true), 0.0);
         // A broadcast recorded just before its 33-bit clock wraps: the sound
-        // ahead of its pictures is stamped before the zero and still kept.
-        assert_eq!(cut_start(0.0, 0.624, -0.3, -0.3, aac, false), 0.0);
+        // ahead of its pictures is stamped before the zero, and goes up to
+        // the first picture as in any other recording (not to the zero).
+        assert_eq!(cut_start(0.0, 0.624, -0.3, -0.3, aac, false), 0.624);
         // Opus priming that the nearest-frame rule keeps: up to its zero.
         assert!((cut_start(0.0, 0.007, -0.007, -0.007, 0.0, true) - 0.007).abs() < 1e-9);
+        // Frames that vary (0): a lead of 30 ms is kept, one of 0.4 s goes.
+        assert_eq!(cut_start(0.0, 0.03, 0.0, 0.0, 0.0, true), 0.0);
+        assert_eq!(cut_start(0.0, 0.4, 0.0, 0.0, 0.0, true), 0.4);
+        // A range that starts inside the lead: from the first picture too.
+        assert_eq!(cut_start(0.3, 0.95, 0.0, 0.0, aac, true), 0.95);
     }
 
     /// The silence a hole in a bare stream is laid as: one frame of the
@@ -3596,6 +3800,36 @@ mod tests {
         assert_eq!(flac_block(&[0xFF, 0xF8, 0xC9]), None);
         assert_eq!(flac_block(&[0xFF, 0xF8, 0x69, 0x18, 0x80, 0x00]), None);
         assert_eq!(flac_block(&[0xFF, 0xF8, 0x79, 0x18, 0x00, 0x01]), None);
+    }
+
+    #[test]
+    fn a_whole_adts_frame_states_its_own_length() {
+        // A broadcast's frame header stating 9 bytes, and two of payload.
+        let frame = [0xFF, 0xF9, 0x4C, 0x80, 0x01, 0x3F, 0xFC, 0x21, 0x00];
+        assert!(whole_adts(&frame));
+        // Cut short, run on into the next frame, or with no header at all.
+        assert!(!whole_adts(&frame[..8]));
+        assert!(!whole_adts(&[&frame[..], &[0x00]].concat()));
+        assert!(!whole_adts(&frame[2..]));
+        // Stereo by its header, so not read against an element sent before.
+        assert!(!bare_adts(&frame));
+        // The same with `channel_config` 0 and no element of its own: an
+        // FFmpeg-made 2.1 or 4.0 track after its first frame.
+        let mut bare = frame;
+        bare[3] &= 0x3F;
+        assert!(whole_adts(&bare));
+        assert!(bare_adts(&bare));
+        // And with one of its own (id 5 first), whose hole is not laid as
+        // silence either: written as it is, not tried on the decoder.
+        let mut own = bare;
+        own[7] = 0xA0;
+        assert!(bare_adts(&own));
+        // Silence can be made for the stereo frame, not for the bare one,
+        // whose hole is closed up: what the note on a left-out frame says.
+        let gap = Gap::Silent { id: ffmpeg_next::codec::Id::AAC, bit_rate: 0, keep: None, made: Default::default() };
+        assert!(gap.fills(&frame));
+        assert!(!gap.fills(&bare));
+        assert!(!Gap::Closed.fills(&frame));
     }
 
     #[test]

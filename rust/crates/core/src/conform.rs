@@ -603,6 +603,7 @@ mod tests {
     fn video() -> VideoInfo {
         VideoInfo {
             chosen_by_size: false,
+            among_sizes: false,
             stream_index: 0,
             codec: "h264".into(),
             width: 1920,

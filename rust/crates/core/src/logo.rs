@@ -177,10 +177,25 @@ impl Region {
 }
 
 /// Pull one corner's luma out of a decoded frame.
-fn crop(frame: &ff::frame::Video, corner: Corner, cw: usize, ch: usize, out: &mut [u8]) {
+fn crop(
+    frame: &ff::frame::Video,
+    corner: Corner,
+    cw: usize,
+    ch: usize,
+    shades: Option<&[u8; 256]>,
+    out: &mut [u8],
+) {
     let (w, h) = (frame.width() as usize, frame.height() as usize);
     let (ox, oy) = corner.origin(w, h, cw, ch);
     let luma = crate::Luma8::of(frame);
+    if let Some(shades) = shades {
+        for y in 0..ch {
+            for x in 0..cw {
+                out[y * cw + x] = shades[usize::from(luma.at(ox + x, oy + y))];
+            }
+        }
+        return;
+    }
     if luma.bytes() {
         let stride = frame.stride(0);
         let data = frame.data(0);
@@ -196,6 +211,44 @@ fn crop(frame: &ff::frame::Video, corner: Corner, cw: usize, ch: usize, out: &mu
             out[y * cw + x] = luma.at(ox + x, oy + y);
         }
     }
+}
+
+/// **A palette picture's indexes, as the luma they stand for.** Plane nought
+/// of a palette picture -- an 8-bit `.avi`, a 256-colour QuickTime
+/// Animation -- holds indexes into the colours in its second data pointer,
+/// not levels, and two neighbouring colours can sit at either end of the
+/// table. Summed and high-passed as levels they made a template of whatever
+/// indexes happened to jump furthest: eight minutes of broadcast written as
+/// an 8-bit `.avi` came out with every corner twice as strong as the same
+/// pictures in MPEG-4 and no logo found, where the MPEG-4 found one; looked
+/// up, the same corner and strengths within a quarter of it. Each index is
+/// looked up as BT.601's luma at studio levels, which is what libswscale
+/// makes of a palette (see [`crate::blend::palette_as_rgba`]). `None` for a
+/// picture that is not a palette, which every other pass reads as it is.
+fn palette_shades(frame: &ff::frame::Video) -> Option<[u8; 256]> {
+    if frame.format() != ff::format::Pixel::PAL8 {
+        return None;
+    }
+    // SAFETY: a palette picture's second data pointer is 256 native-endian
+    // 0xAARRGGBB entries for as long as the frame is borrowed, as
+    // `palette_as_rgba` reads it; null where the decoder was given none.
+    let table = unsafe { (*frame.as_ptr()).data[1] };
+    if table.is_null() {
+        return None;
+    }
+    let table = unsafe { std::slice::from_raw_parts(table as *const u8, 1024) };
+    let mut shades = [0u8; 256];
+    for (k, c) in table.as_chunks::<4>().0.iter().enumerate() {
+        let p = u32::from_ne_bytes(*c);
+        let (r, g, b) = (
+            ((p >> 16) & 0xFF) as f64,
+            ((p >> 8) & 0xFF) as f64,
+            (p & 0xFF) as f64,
+        );
+        let y = 16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0;
+        shades[k] = y.round().clamp(0.0, 255.0) as u8;
+    }
+    Some(shades)
 }
 
 /// Whether the decoder said this picture is not what was broadcast.
@@ -226,12 +279,13 @@ fn corners_of(frame: &ff::frame::Video, cw: usize, ch: usize) -> Option<Vec<Vec<
     if (frame.width() as usize) < cw || (frame.height() as usize) < ch {
         return None;
     }
+    let shades = palette_shades(frame);
     Some(
         Corner::ALL
             .iter()
             .map(|corner| {
                 let mut buf = vec![0u8; cw * ch];
-                crop(frame, *corner, cw, ch, &mut buf);
+                crop(frame, *corner, cw, ch, shades.as_ref(), &mut buf);
                 buf
             })
             .collect(),
@@ -256,6 +310,12 @@ fn wanted_of(
         return None;
     }
     let luma = crate::Luma8::of(frame);
+    // A palette picture's indexes looked up: see [`palette_shades`].
+    let shades = palette_shades(frame);
+    let level = |x: usize, y: usize| {
+        let v = luma.at(x, y);
+        shades.as_ref().map_or(v, |s| s[usize::from(v)])
+    };
     Some(
         Corner::ALL
             .iter()
@@ -264,7 +324,7 @@ fn wanted_of(
                 let (ox, oy) = corner.origin(w, h, cw, ch);
                 wanted[k]
                     .iter()
-                    .map(|&i| luma.at(ox + i % cw, oy + i / cw))
+                    .map(|&i| level(ox + i % cw, oy + i / cw))
                     .collect()
             })
             .collect(),
@@ -1202,6 +1262,30 @@ fn largest_cluster(picked: &[usize], w: usize, h: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_palette_picture_is_read_as_the_luma_it_stands_for() {
+        let mut frame = ff::frame::Video::new(ff::format::Pixel::PAL8, 64, 64);
+        // Index 0 black, 1 white, 2 pure blue; every sample index 1.
+        unsafe {
+            let table = (*frame.as_mut_ptr()).data[1] as *mut u32;
+            assert!(!table.is_null());
+            *table.add(0) = 0xFF00_0000;
+            *table.add(1) = 0xFFFF_FFFF;
+            *table.add(2) = 0xFF00_00FF;
+        }
+        let stride = frame.stride(0);
+        for y in 0..64 {
+            frame.data_mut(0)[y * stride..y * stride + 64].fill(1);
+        }
+        let shades = palette_shades(&frame).expect("a palette");
+        assert_eq!((shades[0], shades[1], shades[2]), (16, 235, 41));
+        let corners = corners_of(&frame, 16, 16).expect("whole");
+        assert!(corners.iter().all(|c| c.iter().all(|&v| v == 235)));
+        // Anything else is read as it is.
+        let plain = ff::frame::Video::new(ff::format::Pixel::YUV420P, 64, 64);
+        assert!(palette_shades(&plain).is_none());
+    }
 
     /// Scores every half second: the logo up, gone from `gone.0` to
     /// `gone.1`, and up again after it.

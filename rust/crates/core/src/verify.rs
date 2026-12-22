@@ -1733,7 +1733,7 @@ pub fn check_placed(
         // broadcast whose first entry point came 0.77 s after its first
         // picture, cut from its head, was called "19.052s of pictures,
         // 19.820s in the source MISMATCH" with every picture of the range
-        // there. Its sound alone keeps the sound in front, and is held to it.
+        // there. Its sound alone starts there as well (see below).
         let drawn = pictures - held.iter().map(|h| h.ahead).sum::<f64>();
         // A join that crosses by a transition, read without being told the
         // crossings, cannot say how much of the pieces an overlap took: held
@@ -1748,17 +1748,18 @@ pub fn check_placed(
             slack: SOUND_SLACK + a_frame * ranges as f64,
             holes: (!varies).then(|| (gone, held.iter().map(|h| h.holes).sum())),
         });
-        // A file of sound alone is held to the pictures it was cut on: the
-        // first recording's from the head (its sound in front of its first
-        // picture is allowed for as [`Held::lead`]), and a recording joined
-        // on from its first entry point, where the file of sound alone starts
-        // it as the cut with pictures does (`joined_lead` in
+        // A file of sound alone is held to the pictures it was cut on, each
+        // recording's from its first entry point, where the file of sound
+        // alone starts it as the cut with pictures does: the first one's by
+        // `primed_from`, a recording joined on by `joined_lead` (both in
         // [`crate::sound`]). Held to the pictures in front of that, a
         // broadcast joined onto another from its head -- 0.77 s of pictures
         // before its first entry point -- was called "518.123s against
-        // 519.786s OFF".
+        // 519.786s OFF", and so was every broadcast cut from its head once
+        // its sound alone no longer kept the sound in front of the pictures
+        // ("19.086s against 19.786s").
         if !report.pictures {
-            report.seconds = (pictures - held.iter().skip(1).map(|h| h.ahead).sum::<f64>()).max(0.0);
+            report.seconds = drawn.max(0.0);
         }
     }
     // Otherwise worked out from the ranges, as far as the files' ends and a
@@ -1878,12 +1879,13 @@ pub fn check_placed(
                     // [`Sound::step`]. Only where the output's tracks can be
                     // told for the recordings' own.
                     let own = |p: &Piece| places.is_some() || written >= p.src.audios.len();
-                    // **A file of sound alone keeps the sound a recording
-                    // sends ahead of its first picture**, where its first
-                    // range opens at the head (see [`Held::lead`]), and is
-                    // held to the pictures: a recorder's title whose sound
-                    // led its first picture by a second, `--sound-only
-                    // --keep 0-20`, was called "20.011s against 19.002s OFF".
+                    // **A file of sound alone keeps the sound of a range
+                    // wholly in front of the first picture** (see
+                    // [`Held::lead`]), and is held to the pictures: a
+                    // recording whose pictures begin 12 s after its sound,
+                    // cut `--sound-only --keep 3-10 --keep 15-30`, was called
+                    // OFF. (A range from the head that has pictures in it
+                    // starts on the first one, as the cut does.)
                     let over = over
                         + if with_pictures {
                             unheld
@@ -2066,12 +2068,13 @@ struct Held {
     /// Seconds of [`Held::pictures`] in front of the recording's first entry
     /// point, which a range from its head holds and no cut with pictures can
     /// keep: nothing decodes them, and the cut opens on that entry point
-    /// ([`crate::plan`]). The file of sound alone keeps the sound under them.
+    /// ([`crate::plan`]). Nor does the file of sound alone, which starts
+    /// the range on that entry point too (`primed_from` in [`crate::sound`]).
     ahead: f64,
-    /// Seconds of each track in front of the first picture, where the first
-    /// range opens in front of the recording's first entry point: what the
-    /// file of sound alone keeps there and the cut with pictures does not
-    /// (`primed_from` in [`crate::sound`]).
+    /// Seconds of each track in ranges wholly in front of the recording's
+    /// first picture: what the file of sound alone keeps there and the cut
+    /// with pictures leaves out. A range from the head with pictures in it
+    /// keeps nothing in front of them (`primed_from`), and adds nothing here.
     lead: Vec<f64>,
 }
 
@@ -2714,8 +2717,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     }
                 }
                 // **A range wholly in front of the first picture** keeps its
-                // sound in a file of sound alone, as a range from the head
-                // keeps what is in front of it (see [`Held::lead`]): read by
+                // sound in a file of sound alone (see [`Held::lead`]): read by
                 // the track's own clock (`by_track` in [`crate::sound`]), a
                 // recording whose pictures begin 12 s after its sound, cut
                 // `--sound-only --keep 3-10 --keep 15-30`, has the 7 s of the
@@ -2821,9 +2823,6 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     spans.iter().filter(|s| s.1 > t && s.0 < end).map(|s| s.0.max(t)).reduce(f64::min)
                 };
                 held.head[k] = from(first).map(|hi| (from(early).unwrap_or(hi).min(first) - first, hi - first));
-                if a < entered {
-                    held.lead[k] += from(a).map_or(0.0, |s| (first - s).max(0.0));
-                }
             }
         }
         if Some(r) == final_range {

@@ -7550,6 +7550,12 @@ struct JoinClip {
     /// This clip's cover, where the editor set one. The joined file takes
     /// the first clip's that has one.
     poster: Option<f64>,
+    /// What the list calls this row, where the window sends it: the name a
+    /// note about this reel goes by. A disc title's path ends in a clip
+    /// number, and two rows of one recording (a copy, a divided part) share
+    /// a file name, where the list tells them apart. Absent, the file name.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// A transition as the window states one.
@@ -7761,7 +7767,11 @@ async fn export_joined(
                 // under that reel's `join :` line: flattened bare, two reels'
                 // "range 0:00-0:20" lines could not be told apart.
                 .flat_map(|(src, clip)| {
-                    let name = clip_name(&clip.path);
+                    let name = clip
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| clip_name(&clip.path));
                     past_the_pictures(src, &clip.ranges, heard)
                         .into_iter()
                         .map(move |line| format!("\"{name}\": {line}"))

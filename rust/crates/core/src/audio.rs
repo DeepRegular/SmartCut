@@ -1790,12 +1790,16 @@ impl Reencoder {
         self.out_rate
     }
 
-    /// How many samples, at the recording's rate, the window taken last
-    /// still holds back for its fade-out (see `spill`): none of them is
-    /// written until the next window opens. No more than the fade-out, and
-    /// no more than the sound the window had.
-    pub fn held_back(&self) -> usize {
-        self.stage[0].len()
+    /// Where the sound laid down so far reaches on the output, in seconds:
+    /// what [`Reencoder::align`] counts, and the fade-out the window taken
+    /// last still holds back (see `spill`), none of which is written until
+    /// the next window opens. Not what has come out of the encoder, which
+    /// holds a frame or two back.
+    pub fn laid_secs(&self) -> f64 {
+        let out = f64::from(self.out_rate.max(1));
+        let rate = f64::from(self.sample_rate.max(1));
+        ((self.fed - self.lead) as f64 + self.ready[0].len() as f64) / out
+            + (self.pending[0].len() + self.stage[0].len()) as f64 / rate
     }
 
     /// Move what is waiting at the recording's rate over to the output's.
