@@ -61,7 +61,7 @@ AppImage・tar.gz・deb・Windows インストーラの作り方は[配布](dist
 
 ```bash
 bash tests/run_tests.sh               # Python E2E                                      13
-bash tests/run_rust_tests.sh          # Rust E2E（コンテナ索引で +11）                   29
+bash tests/run_rust_tests.sh          # Rust E2E（コンテナ索引では 32）                36
 bash tests/run_audio_tests.sh         # A/V 同期（copy と reencode で +10）               5
 bash tests/run_audio_content_tests.sh # 実素材の音声が正しい位置にあるか                  6
 bash tests/run_aac_tests.sh           # 出力の AAC フレームが何でできているか             8
@@ -71,7 +71,7 @@ bash tests/run_audio_codec_tests.sh   # 音声を別のコーデックで書き�
 bash tests/run_audio_smart_tests.sh   # コーデックごとのスマートレンダリング             24
 bash tests/run_audio_format_tests.sh  # 音声のサンプリングレートと量子化ビット数         23
 bash tests/run_audio_head_tests.sh    # 冒頭が前の番組になっている録画                   22
-bash tests/run_preview_tests.sh       # スクラブで指定した時刻の映像が出るか              7
+bash tests/run_preview_tests.sh       # スクラブで指定した時刻の映像が出るか             11
 bash tests/run_index_tests.sh         # 索引が走査と同じ答えを返すか                     38
 bash tests/run_proxy_tests.sh         # プロキシが録画の代役になれるか                   22
 bash tests/run_scene_tests.sh         # シーン検出と CM 境界の照合                        1
@@ -79,18 +79,19 @@ bash tests/run_ts_layout_tests.sh     # TS の出自とシーケンスヘッダ 
 bash tests/run_broadcast_tests.sh     # 字幕・番組情報・データ放送・音声多重             17
 bash tests/run_bilingual_tests.sh     # 途中から現れる副音声と、前の番組だけの副音声      9
 bash tests/run_cm_tests.sh            # CM 検出と目視の正解との照合                       5
-bash tests/run_disc_tests.sh          # BDAV と BDMV をフォルダーと .iso から読む       38
+bash tests/run_disc_tests.sh          # BDAV と BDMV をフォルダーと .iso から読む       40
 bash tests/run_bdav_tests.sh          # ディスクを書く。索引・イメージ・その中身       72
 bash tests/run_udf_tests.sh           # イメージをファイルシステムとして実物と並べる  50
 bash tests/run_dvd_tests.sh           # DVD-Video をフォルダーと .iso から読む          23
 bash tests/run_bd_audio_tests.sh      # ディスクの音声が書き出せるか                    39
+bash tests/run_crawl_tests.sh         # 時刻の無い文字スーパーが出力に入っているか   11
 bash tests/run_vc1_tests.sh           # VC-1 エンコーダをデコーダに通す                  4
 bash tests/run_vp9_av1_tests.sh       # VP9 と AV1 を継いで、録画のバイトのままか        5
 bash tests/run_sar_tests.sh           # SAR（書き出し 44・輪郭 16）                     60
 bash tests/run_av1_mp4_tests.sh       # AV1 の MP4。継ぎ目の level と mkv の対照          21
 bash tests/run_vfr_tests.sh           # 保持されたフレームが保持されたままか、速い差し込みが残るか  8
 bash tests/run_source_clock_tests.sh  # 元の時計・範囲の終わり・可変レートのコピー        95
-bash tests/run_demux_tests.sh         # 読まないストリームを切ると何が戻るか              9
+bash tests/run_demux_tests.sh         # 読まないストリームを切ると何が戻るか             13
 bash tests/run_transrate_tests.sh     # 容量に合わせる。同一性・サイズ・代償         15
 bash tests/run_join_tests.sh          # 複数の録画を 1 ファイルに。継ぎ目の効果も      17
 ```

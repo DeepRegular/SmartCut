@@ -261,7 +261,7 @@ fn pictures_afresh(
     // hands its pictures over as they were decoded, RPUs and all, and is
     // written as it always was. See [`without_dovi`].
     //
-    // Nor a reel whose matrix or range is not the master's: [`reshape`]
+    // Nor a reel whose matrix, range or turn is not the master's: [`reshape`]
     // converts every one of its pictures into a frame of its own as well. A
     // profile 5 or 8.2 reel joined onto an iPhone's 8.4 at the same size
     // stopped the cut there, as the transition did. The matrix as
@@ -277,7 +277,8 @@ fn pictures_afresh(
             || (src.video.width, src.video.height) != (into.video.width, into.video.height)
             || crate::conform::read_matrix(src.video.shape.matrix, src.video.width, src.video.height)
                 != crate::conform::read_matrix(into.video.shape.matrix, into.video.width, into.video.height)
-            || src.video.shape.full_range() != into.video.shape.full_range())
+            || src.video.shape.full_range() != into.video.shape.full_range()
+            || src.video.shape.turn != into.video.shape.turn)
     {
         plain = without_dovi(ctx.signalling);
         say_without_dovi(&src.path);
@@ -417,6 +418,8 @@ fn pictures_afresh(
     let mut fed = 0i64;
     let mut span = Span::default();
     let mut damaged = 0usize;
+    // Those of them from the segment's start on, as in the cut's own.
+    let mut missing = 0usize;
     // Whether the decoder has taken a key picture of this read yet; see
     // where `damaged` is counted.
     let mut keyed = false;
@@ -654,7 +657,7 @@ fn pictures_afresh(
                 // and it may have arrived long before. So the last one to
                 // arrive early is kept, and the anchor is not set until the
                 // range begins.
-                let shaped = reshape(&frame, into, &mut rescale)?;
+                let shaped = reshape(&frame, src, into, &mut rescale)?;
                 if anchor.is_none() {
                     anchor = Some(t.max(seg.start));
                 }
@@ -666,7 +669,8 @@ fn pictures_afresh(
 
     // See [`crate::input::LateFrames`], as in the cut's own segments.
     let mut late = crate::input::LateFrames::new(&ictx, ctx.audio.len());
-    let mut packets = untimed.paired(ictx.read_packets(), ist_index);
+    let timed = crate::crawl::Timed::new(ictx.read_packets(), ist_index, segment_crawls(ctx));
+    let mut packets = untimed.paired(timed, ist_index);
     // A picture whose time alone is damaged, placed as the cut's own
     // re-encode places it: see [`crate::cut::stray_place`].
     let fd = src.video.frame_duration();
@@ -847,9 +851,11 @@ fn pictures_afresh(
         }
         if decoder.send_packet(&packet).is_err() {
             let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
-            if keyed || at.is_none_or(|t| t >= seg.start - slack) {
+            let own = at.is_none_or(|t| t >= seg.start - slack);
+            if keyed || own {
                 damaged += 1;
             }
+            missing += usize::from(own);
             continue;
         }
         keyed |= packet.is_key();
@@ -860,7 +866,7 @@ fn pictures_afresh(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
-    packets.inner().finished()?;
+    packets.inner().inner().finished()?;
     if !past_end {
         decoder.send_eof()?;
         // The last pictures the decoder was holding. Nothing reads
@@ -894,9 +900,9 @@ fn pictures_afresh(
             seg.end
         );
     }
-    if damaged > 0 {
+    if missing > 0 {
         crate::say!(
-            "note: {damaged} packet(s) between {:.3}s and {:.3}s of {} are damaged and could \
+            "note: {missing} packet(s) between {:.3}s and {:.3}s of {} are damaged and could \
              not be decoded, so the pictures they carried are missing from the {} written \
              there.",
             seg.start,
@@ -1003,6 +1009,29 @@ pub(crate) fn instants(src: &Source, step: f64, start: f64, end: f64) -> i64 {
     made
 }
 
+/// How long that stretch comes out into `master`, in seconds, for a file of
+/// the join's sound alone ([`crate::sound`]): whole frames of the master,
+/// the last of which, on a constant-rate master of stills, stops on a field
+/// near the stretch's end (`stills_master` in [`pictures_afresh`]). Counted
+/// whole there as well, a clip joined onto a slide show of 5 s a picture put
+/// everything after each of its ranges up to 2.5 s late. `None` on a master
+/// into which a reel's pictures go at their own instants.
+pub(crate) fn afresh_secs(src: &Source, master: &Source, start: f64, end: f64) -> Option<f64> {
+    if own_instants(&master.video) {
+        return None;
+    }
+    let step = master.video.frame_duration();
+    let frames = instants(src, step, start, end);
+    if frames < 1 || !crate::cut::comes_as_stills(&master.video) {
+        return Some(frames as f64 * step);
+    }
+    let field = Grid::of(master).unit();
+    let until = if src.duration > 0.0 { end.min(src.duration) } else { end };
+    let before = (frames - 1) as f64 * step;
+    let last = ((until - start) / field).round() * field - before;
+    Some(before + last.min(step).max(field))
+}
+
 /// The master's pixel format, where its parameters state one.
 ///
 /// **Not every recording does.** A Blu-ray's VC-1 can be probed without a
@@ -1032,8 +1061,13 @@ fn pixels_of(video: &crate::VideoInfo) -> Option<ff::format::Pixel> {
 /// reel whose sound alone had to be written afresh decodes and re-encodes
 /// its pictures for nothing otherwise, and a scaler that is not needed is a
 /// pass over every pixel that buys nothing.
+///
+/// `src` is the reel the picture is of, which says how it is turned: a clip
+/// taken upright goes into a file stating a sideways master's turn standing
+/// up, between bars. See [`crate::blend::stood`].
 fn reshape(
     frame: &ff::frame::Video,
+    src: &Source,
     into: &Shaped,
     rescale: &mut Option<Rescale>,
 ) -> Result<ff::frame::Video> {
@@ -1046,6 +1080,19 @@ fn reshape(
     };
     let frame = looked_up.as_ref().unwrap_or(frame);
     let want = master_pixels(into).unwrap_or(frame.format());
+    let stood = src
+        .video
+        .shape
+        .turn
+        .within(into.video.shape.turn)
+        .map(|turn| {
+            let sar = into.video.sample_aspect_ratio;
+            let shown = f64::from(into.video.width) * if sar > 0.0 { sar } else { 1.0 }
+                / f64::from(into.video.height.max(1));
+            crate::blend::stood(frame, turn, shown)
+        })
+        .transpose()?;
+    let frame = stood.as_ref().unwrap_or(frame);
     // Whether the samples are full range, the picture's and the master's.
     // A clip on the other side from the master is converted on the way
     // through: `conform` calls that a colour difference, and the reel is
@@ -1143,7 +1190,7 @@ fn retouched(
                 // what would have been there with no transition at all.
                 return crate::blend::copy_into(from, out);
             };
-            match kind {
+            match into.video.shape.turn.stored(kind) {
                 Crossing::Dissolve => crate::blend::dissolve(from, theirs, out, a),
                 Crossing::Wipe(side) => crate::blend::wipe(from, theirs, out, side, a, false),
                 Crossing::Slide(side) => crate::blend::wipe(from, theirs, out, side, a, true),
@@ -1357,7 +1404,7 @@ impl<'s> FarSide<'s> {
                 self.shown = true;
                 let Some(pts) = frame.pts() else { continue };
                 let t = pts as f64 * self.in_tb - self.start_time;
-                return Ok(Some((t, reshape(&frame, into, &mut self.rescale)?)));
+                return Ok(Some((t, reshape(&frame, self.src, into, &mut self.rescale)?)));
             }
             let (read, ended) = match self.queue.pop_front() {
                 Some(packet) => (Some((self.ist, packet)), Ok(())),
@@ -1464,5 +1511,6 @@ fn read_overlay(path: &str, into: &Shaped) -> Result<crate::blend::Laid> {
         want,
         into.video.shape.full_range(),
         crate::conform::read_matrix(into.video.shape.matrix, into.video.width, into.video.height),
+        into.video.shape.turn,
     )
 }

@@ -2068,6 +2068,7 @@ fn run() -> Result<()> {
                 }
                 Some(
                     unfit @ (smartcut_core::seek_index::Unfit::Empty
+                    | smartcut_core::seek_index::Unfit::Length
                     | smartcut_core::seek_index::Unfit::Older
                     | smartcut_core::seek_index::Unfit::Clock),
                 ) => {
@@ -2991,7 +2992,8 @@ fn run() -> Result<()> {
     // not run as long as the file: a range outside them is written only where
     // they are, sound and all (the maintainer's rule for which track is cut,
     // 0.9.10 on). Said, rather than left to be found in the output. Not of
-    // the sound alone, which runs as asked. Asked only of a recording whose
+    // the sound alone, which runs on past the last picture as asked; what it
+    // leaves out ahead of the first is said below. Asked only of a recording whose
     // pictures are the larger of two or more tracks (as the open found them,
     // whether libav or the open ranked them first: every fragmented .mp4 of
     // a webcam and a screen share is read by its larger track by libav
@@ -3006,6 +3008,31 @@ fn run() -> Result<()> {
     let past = !sound_only && src.video.among_sizes;
     for line in if past { past_the_pictures(&src, &ranges, heard) } else { Vec::new() } {
         smartcut_core::say!("{line}");
+    }
+    // And where the pictures begin well after the sound (a webcam turned on
+    // minutes into a recorded call), of whichever track.
+    if sound_only {
+        if let Some(line) = ranges.first().and_then(|&r| smartcut_core::sound_ahead_left_out(&src, r)) {
+            smartcut_core::say!("{line}");
+        }
+    } else if let Some(first) = src.points.first().map(|p| p.time).filter(|_| !past) {
+        // A range that ends before the first picture is planned to nothing,
+        // and beside another range, or in front of a joined recording, it
+        // went without a word (but for the recordings the lines above speak
+        // of). The only range of the only recording ends the run in an error
+        // that says as much. To the millisecond the picture's time is printed
+        // in, as for the stretches with no picture above.
+        let said_elsewhere = ranges.len() == 1 && joined.is_empty();
+        let up_to = first + 0.0005 + 1e-6;
+        for &(start, end) in ranges.iter().filter(|(_, end)| *end <= up_to && !said_elsewhere) {
+            smartcut_core::say!(
+                "note: range {}-{} lies before the recording's first picture, at {}, and keeps \
+                 nothing",
+                fmt_hms(start),
+                fmt_hms(end),
+                fmt_hms(first)
+            );
+        }
     }
     // Planned as asked on its own, a range past the end is only a copy that
     // stops where the packets do. Followed by another recording it is more:
@@ -3086,7 +3113,9 @@ fn run() -> Result<()> {
     let total = copied + enc;
     tell!("\nplan  : {} range(s), {total:.3}s output", plans.len());
     for p in &plans {
-        tell!("  keep {:.3} -> {:.3}", said(p.t_in), said(p.t_out));
+        // Never backwards: a range wholly before the first picture is planned
+        // from that picture, and read "keep 12.000 -> 5.000".
+        tell!("  keep {:.3} -> {:.3}", said(p.t_in), said(p.t_out.max(p.t_in)));
         for s in &p.segments {
             tell!(
                 "    {:>8}  {:8.3} -> {:8.3}  ({:6.3}s, {} frames)",
@@ -3805,6 +3834,11 @@ fn run() -> Result<()> {
         // word. Under its own `join` line, which names it.
         if !sound_only && also.video.among_sizes {
             for line in past_the_pictures(&also, &[(0.0, also.duration)], heard) {
+                smartcut_core::say!("{line}");
+            }
+        }
+        if sound_only {
+            if let Some(line) = smartcut_core::sound_ahead_left_out(&also, (0.0, also.duration)) {
                 smartcut_core::say!("{line}");
             }
         }

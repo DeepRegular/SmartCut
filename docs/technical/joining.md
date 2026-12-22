@@ -50,7 +50,7 @@ reel — **the master** — supplies all of them:
 
 | | |
 |---|---|
-| The pictures | Codec, size, pixel format, frame rate, scan, pixel aspect, colour |
+| The pictures | Codec, size, pixel format, frame rate, scan, pixel aspect, rotation, colour |
 | The timeline | What a tick is, worked out from the master's rate; see `Grid` |
 | The tracks | How many sound tracks the file has, what each is declared as, and what the captions are |
 | The tables | A broadcast's own SDT, EIT and TOT, and the PIDs everything is written on |
@@ -109,8 +109,10 @@ onto one track.
 from and the answer the cut acts on cannot differ.
 
 A clip matches when it agrees with the master on the codec, the frame size, the
-pixel format, the frame rate, the scan, the pixel aspect and the three colour
-fields. A sound track matches when it agrees on codec, sample rate and channel
+pixel format, the frame rate, the scan, the pixel aspect, the rotation the file
+states (a phone held upright films on its side and says so) and the three colour
+fields. A clip turned otherwise than the master is written afresh the way up it is
+seen, and one a quarter turn off stands between black bars. A sound track matches when it agrees on codec, sample rate and channel
 count. Anything else is a mismatch, reported by name:
 
 ```

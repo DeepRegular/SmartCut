@@ -60,7 +60,7 @@ For how the AppImage, tar.gz, deb and the Windows installer are produced, see
 
 ```bash
 bash tests/run_tests.sh               # Python E2E                                     13
-bash tests/run_rust_tests.sh          # Rust E2E (+11 with the container index)         29
+bash tests/run_rust_tests.sh          # Rust E2E (32 with the container index)          36
 bash tests/run_audio_tests.sh         # A/V sync (+10 with copy and reencode)            5
 bash tests/run_audio_content_tests.sh # is real material's audio in the right place      6
 bash tests/run_aac_tests.sh           # what the output's AAC frames are made of         8
@@ -70,7 +70,7 @@ bash tests/run_audio_codec_tests.sh   # writing the sound as another codec entir
 bash tests/run_audio_smart_tests.sh   # smart rendering, codec by codec                 24
 bash tests/run_audio_format_tests.sh  # the rate and the width the samples are written  23
 bash tests/run_audio_head_tests.sh    # a recording whose opening is another programme  22
-bash tests/run_preview_tests.sh       # does a scrub show the time you asked for         7
+bash tests/run_preview_tests.sh       # does a scrub show the time you asked for        11
 bash tests/run_index_tests.sh         # does the index answer as the walk did           38
 bash tests/run_proxy_tests.sh         # can the proxy stand in for the recording        22
 bash tests/run_scene_tests.sh         # scene detection vs commercial boundaries         1
@@ -78,18 +78,19 @@ bash tests/run_ts_layout_tests.sh     # TS provenance and sequence headers      
 bash tests/run_broadcast_tests.sh     # captions, tables, data broadcast, dual audio    17
 bash tests/run_bilingual_tests.sh     # a second sound track that comes late or goes early 9
 bash tests/run_cm_tests.sh            # commercial detection vs a human's answer         5
-bash tests/run_disc_tests.sh          # a BDAV and a BDMV disc, as folders and as .isos 38
+bash tests/run_disc_tests.sh          # a BDAV and a BDMV disc, as folders and as .isos 40
 bash tests/run_bdav_tests.sh          # writing a disc: the index, the image, and both   72
 bash tests/run_udf_tests.sh           # the image as a filesystem, beside real discs     50
 bash tests/run_dvd_tests.sh           # a DVD-Video disc, as a folder and as an .iso    23
 bash tests/run_bd_audio_tests.sh      # the sound a disc carries, written out             39
+bash tests/run_crawl_tests.sh         # a broadcast's crawl, whose packets have no time  11
 bash tests/run_vc1_tests.sh           # the VC-1 encoder, put through a decoder          4
 bash tests/run_vp9_av1_tests.sh       # VP9 and AV1: cut, and still the source's bytes   5
 bash tests/run_sar_tests.sh           # SAR: 44 exports + 16 outlines                  60
 bash tests/run_av1_mp4_tests.sh       # AV1 MP4 seam levels and Matroska controls       21
 bash tests/run_vfr_tests.sh           # variable rate, both ways round                   8
 bash tests/run_source_clock_tests.sh  # source clocks, range ends and VFR copying       95
-bash tests/run_demux_tests.sh         # what a reader loses by reading what it does not  9
+bash tests/run_demux_tests.sh         # what a reader loses by reading what it does not 13
 bash tests/run_transrate_tests.sh     # fitting a disc: the identity, the size, the cost 15
 bash tests/run_join_tests.sh          # several recordings into one file, and the seams  17
 ```

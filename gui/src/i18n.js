@@ -937,6 +937,8 @@ const CATALOG = {
     "out.idle": "出力するクリップを一覧に追加してください",
     "out.walkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから出力を始めてください。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
+    "out.cutOwed":
+      "「{name}」のカットが編集画面で終わるのを待っています。出力をやめるときは「出力中止」を押してください",
     "out.notReadAgain":
       "「{name}」の録画が変わっていたので読み直していましたが、途中で止まりました。まだ何も書いていません。もう一度「出力開始」を押してください",
     "out.needDiscFolder":
@@ -1003,6 +1005,7 @@ const CATALOG = {
     "fit.scan": "走査方式",
     "fit.aspect": "画素アスペクト比",
     "fit.colour": "色",
+    "fit.turn": "回転",
     "fit.audioCodec": "音声コーデック",
     "fit.audioRate": "サンプリング周波数",
     "fit.audioChannels": "チャンネル数",
@@ -1368,7 +1371,7 @@ const CATALOG = {
     "tracks.button.title": "この録画のどのストリームを書き出すか選ぶ",
     "tracks.title": "書き出すトラック",
     "tracks.note":
-      "チェックを外したトラックは出力に含まれません。字幕を残せるのは TS で出力するときだけです。",
+      "チェックを外したトラックは出力に含まれません。字幕と文字スーパーを残せるのは、.ts・.m2ts とディスク（BDAV）に書き出すときだけです。",
     "tracks.audio": "音声",
     "tracks.caption": "字幕",
     "tracks.superimpose": "文字スーパー",
@@ -1403,7 +1406,7 @@ const CATALOG = {
     "tracks.settledNote":
       "データ放送を残すかどうかは環境設定で決めます。残せるのは .ts のときだけで、既定では残します。",
     "tracks.droppedNote":
-      "これらは選べません。文字スーパーはパケットに時刻を持たず、メニューとテキスト字幕はディスクの上でしか機能しないからです。",
+      "これらは選べません。メニューとテキスト字幕はディスクの上でしか機能しません。文字スーパーがここに出るのは、録画の中の記述だけでは文字スーパーだと確かめられなかったときです。",
     "tracks.substreamNote":
       "Blu-ray のロスレス音声には、再生できない機器のための AC-3 が同じ PID に重ねて入っています。1 つの PID に 2 本は書き戻せないので、本体の TrueHD だけを出力し、内側の AC-3 は外します。",
     "tracks.tablesNote":
@@ -1565,6 +1568,19 @@ const CATALOG = {
     // Sound-only where no range kept holds any of the track (its sound
     // begins after them): the file is written with nothing in it.
     "engine.noSoundKept": "注意: 残した範囲には音声がないため、{path} には音声が入っていません",
+    // The damaged frames of a copied track, left out of the file: with
+    // silence in their place, or with none.
+    "engine.damagedFilled": "注意: 音声の壊れたフレーム {n} 個は {path} に書き出さず、その部分を無音にしました",
+    "engine.soundLateEarly":
+      "注意: この録画の音声は映像より {secs} 秒遅れて始まりますが、{path} の先頭には無音を入れられないので、音声がその分だけ早く始まります。.wav で書き出すと映像とそろいます。",
+    "engine.soundLateStamped":
+      "注意: この録画の音声は映像より {secs} 秒遅れて始まりますが、{path} の先頭には無音を入れられません。最初のフレームの時刻をその分だけ遅らせてありますが、プレーヤーによっては無視されます。.wav で書き出すと映像とそろいます。",
+    "engine.turnFlip": "・反転",
+    "engine.turnLost":
+      "注意: この録画の映像は回転（{turn}）して表示するものですが、{path} には回転を記録できないので、回転なしの向きで表示されます。.mp4・.mov・.mkv で書き出すと回転が残ります。",
+    "engine.soundAhead":
+      "注意: {lead}録画は映像が {first} から始まります。音声もそこから書き出すので、それより前の音声は出力に入りません（映像付きの出力と同じです）",
+    "engine.damagedLeft": "注意: 音声の壊れたフレーム {n} 個は {path} に書き出していません",
     "engine.vc1Matroska":
       "{path}: Matroska に収められた VC-1 には表示時刻が記録されていないので、カットを始められるピクチャを決められません。" +
       "先に FFmpeg で時刻を付けて .m2ts に入れ直してください（例: ffmpeg -fflags +genpts -i 入力.mkv -c copy 出力.m2ts）。",
@@ -1671,7 +1687,7 @@ const CATALOG = {
     "prefs.seconds": "seconds",
     "prefs.step.frame": "frames",
     "prefs.step.sec": "seconds",
-    "prefs.step.pct": "% a second, scrolling",
+    "prefs.step.pct": "% of top scroll speed",
     "prefs.len.frame": "pictures",
     "prefs.len.sec": "seconds",
     "prefs.pageStepNote":
@@ -2091,8 +2107,8 @@ const CATALOG = {
     "props.error": "{name}\n{error}",
     "props.body":
       "Clip:  {name}{copy}\n{path}\nVideo:  {codec}, {w}x{h}, {fps} fps, {flags}\n" +
-      "{audio}\nLength:  {len} ({frames} frame{frames?s}){cut}   {points} lossless points{unusable}" +
-      "\n{scenes} scenes   index {index}{cm}{flat}{poster}",
+      "{audio}\nLength:  {len} ({frames} frame{frames?s}){cut}   {points} lossless point{points?s}{unusable}" +
+      "\n{scenes} scene{scenes?s}   index {index}{cm}{flat}{poster}",
     "props.copyOf": " (copy {n} of this recording)",
     "props.poster": "\nThumbnail:  {t} (carried as the cover of .mp4 and .mkv)",
     // Follows the length. Empty on a row nothing has been cut out of.
@@ -2302,9 +2318,9 @@ const CATALOG = {
     "outset.crossAll": "Apply to every join",
     "outset.crossNone": "Clear them all",
     "outset.crossNoJoins": "One clip, so there is no join for anything to happen at",
-    "outset.crossNoneSet": "{of} joins, none of them with an effect on",
-    "outset.crossSet": "{n} of {of} joins carry an effect",
-    "outset.crossSetShort": "{n} of {of} joins carry an effect (the file comes out {secs}s shorter)",
+    "outset.crossNoneSet": "{of} join{of?s}, with no effect set",
+    "outset.crossSet": "An effect is set on {n} of {of} join{of?s}",
+    "outset.crossSetShort": "An effect is set on {n} of {of} join{of?s} (the file comes out {secs}s shorter)",
     "outset.crossKeeps": "A fade takes half its time from each side, so the file keeps its length. What it covers is re-encoded",
     "outset.crossShortens": "Both clips are on screen at once, so the file comes out {secs}s shorter. What they share is re-encoded",
     "cross.none": "None",
@@ -2457,6 +2473,8 @@ const CATALOG = {
     "out.idle": "Add clips to the list to export them",
     "out.walkOwed":
       "\"{name}\" is still being read in the editor. Start the output once it has been read to the end; OK in the editor hands your edits over once it has (or press \"Hand over now\" there not to wait)",
+    "out.cutOwed":
+      "Waiting for a cut made in the editor on \"{name}\" to finish. To give up the run instead, press \"Stop export\"",
     "out.notReadAgain":
       "\"{name}\" had changed and was being read again when that was stopped. Nothing has been written: press \"Start export\" again",
     "out.needDiscFolder": "A BDAV disc needs somewhere to be built: choose an output folder",
@@ -2515,6 +2533,7 @@ const CATALOG = {
     "fit.scan": "scan",
     "fit.aspect": "pixel aspect",
     "fit.colour": "colour",
+    "fit.turn": "rotation",
     "fit.audioCodec": "audio codec",
     "fit.audioRate": "sample rate",
     "fit.audioChannels": "channels",
@@ -2859,7 +2878,7 @@ const CATALOG = {
     "tracks.button.title": "Choose which of this recording's streams are written",
     "tracks.title": "Tracks to write",
     "tracks.note":
-      "A track switched off is left out of the output. Captions can only be kept when writing a .ts.",
+      "A track switched off is left out of the output. Captions and the crawl can only be kept when writing a .ts, a .m2ts or a BDAV disc.",
     "tracks.audio": "Sound",
     "tracks.caption": "Captions",
     "tracks.superimpose": "Crawl",
@@ -2894,7 +2913,7 @@ const CATALOG = {
     "tracks.settledNote":
       "The data broadcast is answered in the preferences rather than per track here. Only a .ts can hold one, and it is kept by default.",
     "tracks.droppedNote":
-      "These are not choices here: superimposed text arrives with no time on its packets, and a menu or a disc's text subtitles live on the disc rather than in the stream.",
+      "These are not choices here: a menu or a disc's text subtitles live on the disc rather than in the stream, and superimposed text is listed here only where the recording's own map does not say that is what it is.",
     "tracks.substreamNote":
       "A Blu-ray's lossless sound carries an AC-3 core folded into the same PID, for players that cannot decode the rest. Two streams cannot be written back onto one PID, so the track itself (the TrueHD) is written and the core folded inside it is left out.",
     "tracks.tablesNote":
@@ -3041,6 +3060,22 @@ const CATALOG = {
       "ranges were closed up and the sound after each runs that much early. Written as .mka, or with the sound " +
       "re-encoded, the file keeps them.",
     "engine.noSoundKept": "note: there is no sound in the ranges kept; {path} holds none",
+    "engine.damagedFilled":
+      "note: {n} damaged frame(s) of the cut's sound were left out of {path}; silence is in their place.",
+    "engine.soundLateEarly":
+      "note: the sound starts {secs}s after the pictures, and no silence can be put before it in {path}, so it " +
+      "runs that much early. Written as .wav, the file keeps the time.",
+    "engine.soundLateStamped":
+      "note: the sound starts {secs}s after the pictures, and no silence can be put before it in {path}: its first " +
+      "frame is stamped that late, which a player may skip. Written as .wav, the file keeps the time.",
+    "engine.turnFlip": " + flip",
+    "engine.turnLost":
+      "note: the recording's pictures are shown rotated ({turn}), and {path} has no way to say so: it shows them as " +
+      "they are stored, without the rotation. Written as .mp4, .mov or .mkv, the file keeps it.",
+    "engine.soundAhead":
+      "note: {lead}the recording's pictures begin at {first}. Its sound is written from there too, as in an output " +
+      "with pictures, and the sound before that is left out",
+    "engine.damagedLeft": "note: {n} damaged frame(s) of the cut's sound were left out of {path}.",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
       "for it), so no picture can be found to start a cut from. Remux it to .m2ts first, letting ffmpeg make " +
@@ -3286,6 +3321,41 @@ const ENGINE = [
     /^note: there is no sound in the ranges kept; ([\s\S]*) holds none$/,
     "engine.noSoundKept",
     (m) => ({ path: m[1] }),
+  ],
+  // The filled one first: the other would take "x; silence is in their
+  // place" for the file's name.
+  [
+    /^note: (\d+) damaged frame\(s\) of the cut's sound were left out of ([\s\S]*); silence is in their place\.$/,
+    "engine.damagedFilled",
+    (m) => ({ n: m[1], path: m[2] }),
+  ],
+  [
+    /^note: (\d+) damaged frame\(s\) of the cut's sound were left out of ([\s\S]*)\.$/,
+    "engine.damagedLeft",
+    (m) => ({ n: m[1], path: m[2] }),
+  ],
+  [
+    /^note: the recording's pictures are shown rotated \((\d+°(?: \+ flip)?)\), and ([\s\S]*) has no way to say so: it shows them as they are stored, without the rotation\. Written as \.mp4, \.mov or \.mkv, the file keeps it\.$/,
+    "engine.turnLost",
+    (m) => ({ turn: m[1].replace(" + flip", t("engine.turnFlip")), path: m[2] }),
+  ],
+  [
+    /^note: the sound starts (\d+\.\d+)s after the pictures, and no silence can be put before it in ([\s\S]*), so it runs that much early\. Written as \.wav, the file keeps the time\.$/,
+    "engine.soundLateEarly",
+    (m) => ({ secs: m[1], path: m[2] }),
+  ],
+  [
+    /^note: the sound starts (\d+\.\d+)s after the pictures, and no silence can be put before it in ([\s\S]*): its first frame is stamped that late, which a player may skip\. Written as \.wav, the file keeps the time\.$/,
+    "engine.soundLateStamped",
+    (m) => ({ secs: m[1], path: m[2] }),
+  ],
+  [
+    /^(?:"([\s\S]*)": )?note: the recording's pictures begin at ([\d:.]+), so the sound of range ([\d:.]+)-([\d:.]+) is written from there, as a cut with pictures has it; the sound before it is left out$/,
+    "engine.soundAhead",
+    (m) => ({
+      lead: m[1] === undefined ? "" : t("engine.picturesSpanLead", { clip: m[1] }),
+      first: m[2],
+    }),
   ],
 ];
 

@@ -1349,7 +1349,10 @@ impl Volume {
     /// directory somewhere of their own, which is not this one.
     fn protected(&self) -> bool {
         match self {
-            Volume::Dir { dir, .. } => dir
+            // Where the directory really is, for one named `.` or `..` (the
+            // disc of a clip typed in its own folder): the path alone says
+            // the folder above either is the one the program runs in.
+            Volume::Dir { dir, .. } => named_folder(dir)
                 .parent()
                 .is_some_and(|root| at_name(root, "AACS").is_dir()),
             Volume::Image { image, prefix, .. } => {
@@ -3547,6 +3550,9 @@ mod tests {
         assert!(!encrypted(&clip));
         std::fs::create_dir_all(root.join("AACS/AACS_av")).unwrap();
         assert!(encrypted(&clip));
+        // The same clip typed inside its own folder: the disc is then `..`.
+        let inside = root.join("BDAV/STREAM/..");
+        assert!(Volume::open(&inside).unwrap().protected());
         // The tools that decrypt a disc by moving its streams out put the
         // directory somewhere of their own, and that is not this one.
         let _ = std::fs::remove_dir_all(root.join("AACS"));

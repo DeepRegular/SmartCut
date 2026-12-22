@@ -795,11 +795,24 @@ pub fn refine_boundaries(src: &crate::Source, blocks: &mut [Block], window: f64,
         if b.start > 0.0 {
             b.start = crate::thumbs::cut_near(src, b.start, window, floor).unwrap_or(b.start);
         }
-        if b.end < src.duration {
+        if !at_the_end(b.end, src.duration) {
             b.end = crate::thumbs::cut_near(src, b.end, window, floor).unwrap_or(b.end);
         }
         b.end = b.end.max(b.start);
     }
+}
+
+/// Whether a block runs to the end of the recording, which is not a cut
+/// either: it is where the file stops.
+///
+/// To a hair, not to the bit. On a recording whose joined clock holds a
+/// dropped stretch the end was taken off that clock and put back on
+/// ([`crate::logo::unfolded`]), and comes back a rounding short of the length
+/// about one time in sixteen: read as a boundary, it was moved on to whatever
+/// change of picture stood in the last half second, and the rest of the
+/// break was kept as programme.
+fn at_the_end(t: f64, duration: f64) -> bool {
+    t >= duration - 1e-6
 }
 
 /// How close to either end of the recording still counts as its edge.
@@ -1235,6 +1248,26 @@ pub fn blocks_from_resets(resets: &[f64], duration: f64) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tail block read on the folded clock is still the end of the
+    /// recording when it is put back, whatever the rounding did to it.
+    #[test]
+    fn a_tail_block_put_back_on_the_joined_clock_ends_the_recording() {
+        let mut short = 0;
+        for k in 0..2000u32 {
+            let tick = |n: u32| f64::from(n) / 90000.0;
+            let from = tick(135_000_000 + k * 7919);
+            let to = from + tick(1_350_000 + k * 3001);
+            let duration = to + tick(150_000_000 + k * 6007);
+            let out = resets_over(&[(from, to)], &[duration - 5.0], duration);
+            assert_eq!(out.len(), 1);
+            short += usize::from(out[0].end < duration);
+            assert!(at_the_end(out[0].end, duration));
+        }
+        // The case the hair is for does arise.
+        assert!(short > 0);
+        assert!(!at_the_end(1799.9, 1800.0));
+    }
 
     /// A break the overlap cut in two, marked at every junction, is one block
     /// that runs over the stretch no cut keeps to the last mark of the later

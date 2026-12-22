@@ -1706,8 +1706,11 @@ pub(crate) fn video_attributes(v: &crate::VideoInfo) -> Vec<u8> {
         (481..=576, true) => 2,
         (481..=576, false) => 7,
         (577..=720, _) => 5,
-        (721..=1080, true) => 4,
-        (721..=1080, false) => 6,
+        // And 1088, which is 1080 coded in whole macroblocks by an encoder
+        // that wrote no cropping -- an older phone's camera. Past 1080 it was
+        // named 2160p.
+        (721..=1088, true) => 4,
+        (721..=1088, false) => 6,
         _ => 8,
     };
     // The rates a Blu-ray names. A broadcast is 29.97 or 59.94; film on a

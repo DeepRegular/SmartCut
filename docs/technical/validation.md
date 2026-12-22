@@ -441,7 +441,8 @@ These only surfaced on real material:
 - **One video track only**, and in the Python reference implementation one audio track
   only. The Rust engine reads every sound track the recording carries and writes them
   all, and carries these subtitles across when writing a `.ts`: the ARIB
-  caption stream a broadcast sends, the crawl it sends beside it, the TTML a 4K
+  caption stream a broadcast sends, the crawl it sends beside it (placed by
+  the pictures around it, since its packets carry no time), the TTML a 4K
   broadcast sends instead, and the PGS a disc draws (see
   [audio](audio.md#multi-audio-broadcasts),
   [broadcast workflow compatibility](broadcast-ts.md) and

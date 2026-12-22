@@ -862,6 +862,9 @@ struct CaptionCtx {
     offset: f64,
     /// See [`CaptionTrack::ttml`].
     ttml: bool,
+    /// Whether this is an ARIB crawl, whose packets carry no times: see
+    /// [`crate::crawl`].
+    crawl: bool,
     base: f64,
     /// The whole kept range, which is what a TTML document's times are
     /// clipped to -- a caption may straddle either end of one, and what it
@@ -1583,6 +1586,8 @@ struct CaptionTrack {
     /// shows when that reel's own first statement comes: what comes before
     /// it is carried, the rest is not. See [`take_caption`].
     yielded: Vec<(f64, ff::Packet)>,
+    /// On a crawl, what it has left on screen. See [`crate::crawl`].
+    crawl: Option<crate::crawl::Shown>,
 }
 
 /// The subtitles going beside the cut, gathered as it is written.
@@ -2893,6 +2898,9 @@ impl Writer {
         packet.set_dts(Some(pts));
         packet.set_duration(0);
         packet.set_position(-1);
+        if let Some(shown) = self.captions[track].crawl.as_mut() {
+            shown.wrote(&packet);
+        }
         self.write(packet, None)??;
         let t = &mut self.captions[track];
         t.written += 1;
@@ -5143,7 +5151,9 @@ fn read_caption_before(
     let mut up: std::collections::BTreeMap<u8, (f64, ff::Packet)> = Default::default();
     let mut management: Option<(f64, ff::Packet)> = None;
     let mut past_stop = crate::index::PastStop::default();
-    for (stream, packet) in ictx.read_packets() {
+    let pictures = crate::input::main_pictures(&ictx).map_or(usize::MAX, |s| s.index());
+    let crawl = if caption.crawl { vec![caption.in_index] } else { Vec::new() };
+    for (stream, packet) in crate::crawl::Timed::new(ictx.read_packets(), pictures, crawl) {
         if stream.index() != caption.in_index {
             // Past one picture whose time alone is damage: see
             // [`crate::index::PastStop`].
@@ -5154,8 +5164,8 @@ fn read_caption_before(
             }
             continue;
         }
-        // Timed as [`take_caption`] times it; one with no time (a crawl's)
-        // is not carried there either.
+        // Timed as [`take_caption`] times it; one with no time is not
+        // carried there either.
         let Some(pts) = packet.pts() else { continue };
         let mut t = pts as f64 * caption.in_tb - src.start_time;
         if let Some((at, shift, _, stops)) = overlapped {
@@ -5214,6 +5224,9 @@ fn read_caption_before(
             .then(|| crate::caption::waited(data, until - t))
             .flatten()
             .map(|bytes| {
+                if caption.crawl {
+                    return crate::crawl::with_data(&packet, &bytes);
+                }
                 let mut p = ff::Packet::copy(&bytes);
                 p.set_pts(packet.pts());
                 p.set_flags(packet.flags());
@@ -5241,7 +5254,11 @@ fn read_caption_before(
         }
     }
     if carried.is_empty() {
-        return Ok((Vec::new(), sent));
+        // A crawl's management data goes in with no line up as well: it is
+        // all most recordings' crawls send, and what a receiver has to have
+        // before the first statement.
+        let alone = management.filter(|_| caption.crawl).map(|(_, p)| p);
+        return Ok((alone.into_iter().collect(), sent));
     }
     carried.sort_by(|a, b| a.0.total_cmp(&b.0));
     if let Some(m) = management {
@@ -5638,6 +5655,11 @@ fn segment_streams(ictx: &crate::input::Demux, ctx: &SegmentCtx, ist: usize) -> 
     keep
 }
 
+/// The crawls among a segment's caption tracks, for [`crate::crawl::Timed`].
+fn segment_crawls(ctx: &SegmentCtx) -> Vec<usize> {
+    ctx.captions.iter().filter(|c| c.crawl).map(|c| c.in_index).collect()
+}
+
 /// Which of a segment's graphics tracks the read starts out done with.
 ///
 /// A DVD's subtitles converted on their way into the cut are written on a
@@ -5694,6 +5716,11 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
     let index = ist.index();
     let params = ist.parameters();
     let in_tb = ist.time_base();
+    // Where the cut's first picture sits, which is what the file is laid
+    // beside where its sound starts late (see [`es_late`]).
+    let pictures = crate::input::main_pictures(&ictx)
+        .filter(|s| s.start_time() != ff::ffi::AV_NOPTS_VALUE)
+        .map(|s| s.start_time() as f64 * f64::from(s.time_base()));
     // The track's own shape, for the silence laid in its holes (see
     // [`es_silence`]); FF_PROFILE_AAC_HE and _HE_V2 get none.
     // SAFETY: the parameters belong to a stream of the open context.
@@ -5759,9 +5786,23 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
     // terrestrial broadcast: 0.26 s early by the third range). Laid as the
     // encoder's silent frames, as `--sound-only` lays them in a bare stream
     // (see [`crate::sound`]'s `Gap`). A file with stamps keeps the gap.
-    let bare = octx.format().flags().contains(ff::format::Flags::NO_TIMESTAMPS) && !he;
+    //
+    // **As many as bring the file up to the frame after the hole**, not as
+    // many as the hole is long (`filed`, see [`es_owed`]).
+    //
+    // **And the time before its first frame**, where the sound starts after
+    // the cut's first picture ([`es_late`]): the file opened on that frame,
+    // and all of it ran early by that much, with nothing said. As the head of
+    // a sound-only file is laid ([`crate::sound`]'s `LateStart`), and said in
+    // the same words where no silence can be made.
+    let clockless = octx.format().flags().contains(ff::format::Flags::NO_TIMESTAMPS);
+    let bare = clockless && !he;
+    let mut early = 0.0f64;
     let mut silence: std::collections::HashMap<(u16, u32), Option<Vec<u8>>> = Default::default();
     let mut reached: Option<f64> = None;
+    // Where the bare file itself has got to on the same clock: its first
+    // frame's stamp, and the length of everything written since.
+    let mut filed = 0.0f64;
     let (mut tried_on, mut tried_frame) = (if bare { try_on() } else { None }, ff::frame::Audio::empty());
     // Broken frames left out: before silence laid in their place, before a
     // frame whose hole is closed up instead, and those not yet followed by
@@ -5777,11 +5818,18 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
         }
         let tb = f64::from(in_tb);
         let at = packet.pts().map(|p| p as f64 * tb);
+        if clockless && he && written == 0 {
+            early = es_late(at, pictures, 2048.0 / f64::from(rate.max(1))).unwrap_or(0.0);
+        }
         if bare {
             // The shape the next frame says it is in, else the track's.
             let adts = packet.data().and_then(crate::adts::AdtsFormat::parse);
+            // A frame of several raw data blocks (ADTS allows four): libav
+            // counts it as one block long, so its stamps say nothing of a
+            // hole. Written as it is.
+            let several = adts.and(packet.data()).is_some_and(|d| d[6] & 0x03 != 0);
             let shape = match adts {
-                Some(f) if f.profile != 1 => None,
+                Some(f) if f.profile != 1 || several => None,
                 Some(f) => es_shape(f),
                 None if named_layout => u16::try_from(channels).ok().zip(u32::try_from(rate).ok()),
                 None => None,
@@ -5791,6 +5839,11 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
             // MP4 or Matroska cut keeps a hole as the length of the frame
             // before it.
             let dur = secs;
+            // Counted from the picture, not from the first frame.
+            if reached.is_none() && es_late(at, pictures, secs).is_some() {
+                reached = pictures;
+                filed = pictures.unwrap_or(0.0);
+            }
             // **And a frame that is broken**: one whose header is gone or
             // whose stated length is not its own, or that will not decode
             // (the frame a lost transport packet was in, which the cut
@@ -5799,7 +5852,7 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
             // good frames away, or drops it, and every frame after it came
             // early by that (21 ms each). Left out, as `--sound-only` leaves
             // it, so the frame after it finds the hole and silence is laid
-            // there. Not the file's first frame.
+            // there. Not the file's first frame, unless it comes late.
             // A track whose frames carry their own ADTS headers (a
             // transport stream's): one with a stated configuration has
             // its headers made by the muxer.
@@ -5824,6 +5877,12 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
                     broken = dec.send_packet(&packet).is_err() || dec.receive_frame(&mut tried_frame).is_err();
                     if broken {
                         tried_on = try_on();
+                    } else {
+                        // Emptied: a damaged frame that decodes all the same
+                        // can leave its rest inside, and the whole frame
+                        // after it was refused for that and left out. So was
+                        // every third frame of several blocks.
+                        dec.flush();
                     }
                 }
                 if broken {
@@ -5839,7 +5898,7 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
                     Some(end) if t - end > dur / 2.0 + 1e-3 => t - end,
                     _ => 0.0,
                 };
-                let count = (hole / secs).round() as usize;
+                let count = if hole > 0.0 { es_owed(t, filed, secs) } else { 0 };
                 let made = match shape.filter(|_| count > 0) {
                     Some(shape) => silence.entry(shape).or_insert_with(|| es_silence(shape.0, shape.1)).as_ref(),
                     None => None,
@@ -5849,7 +5908,7 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
                     for n in 0..count {
                         let mut quiet = ff::Packet::copy(&bytes);
                         quiet.set_flags(ff::packet::Flags::KEY);
-                        let stamp = ((end + n as f64 * secs) / tb).round() as i64;
+                        let stamp = ((end + hole * n as f64 / count as f64) / tb).round() as i64;
                         quiet.set_pts(Some(stamp));
                         quiet.set_dts(Some(stamp));
                         quiet.set_duration((secs / tb).round() as i64);
@@ -5862,7 +5921,20 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
                         crate::say!("  sound hole of {hole:.4}s at {end:.4}s laid as {count} frame(s) of silence");
                     }
                 }
+                // What was written, and no more: a hole no silence could be
+                // made for (a false header names no shape) is still owed, and
+                // the next one that can be filled makes it up, once.
+                // Except at the head, where the file is said to run early.
+                if written == 0 && !laid {
+                    early = hole;
+                }
+                filed = match reached {
+                    Some(_) if !several && (laid || written > 0) => filed + (if laid { count } else { 0 } + 1) as f64 * secs,
+                    _ => t + dur,
+                };
                 reached = Some(t + dur);
+            } else {
+                filed += secs;
             }
             if laid {
                 filled += std::mem::take(&mut pending);
@@ -5889,6 +5961,12 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
         written += 1;
     }
     octx.write_trailer()?;
+    if early > 0.0 {
+        crate::say!(
+            "note: the sound starts {early:.3}s after the pictures, and no silence can be put before \
+             it in {output}, so it runs that much early. Written as .wav, the file keeps the time."
+        );
+    }
     // Said as it is: no silence where none could be made (a 2.1 or quad
     // track's hole, see [`es_shape`]) or where no frame came after them.
     if filled > 0 {
@@ -5919,6 +5997,33 @@ fn asc_channel_config(config: &[u8]) -> Option<u8> {
     }
     at += 4;
     take(at, 4).and_then(|c| u8::try_from(c).ok())
+}
+
+/// How many frames of silence, `secs` long each, a file with no clock is owed
+/// before a frame stamped `at`, where the sound in it has got to `filed`: as
+/// many as leave it within half a frame.
+///
+/// Asked only where the stamps show a hole. Not the hole's own length: a range
+/// opens on the frame nearest its place, up to half a frame off either way, so
+/// the stamps step by up to a frame at an ordinary join. Every step over half
+/// a frame was laid as a frame of silence, and on a clean broadcast cut into
+/// 20 ranges they added up to 71 ms. The file is within half a frame of the
+/// stamps there, and owes nothing. A millisecond is let go, for a container
+/// that counts in them.
+fn es_owed(at: f64, filed: f64, secs: f64) -> usize {
+    ((at - filed - 1e-3) / secs).round().max(0.0) as usize
+}
+
+/// How long after the cut's first picture (`pictures`) its first frame of
+/// sound starts (`at`), where that is time the file has to be given: more than
+/// one whole frame of `secs`.
+///
+/// Not the half a frame that asks inside the file: a cut opens on no frame
+/// before its first picture, so an ordinary one's first frame starts anywhere
+/// up to a frame after it.
+fn es_late(at: Option<f64>, pictures: Option<f64>, secs: f64) -> Option<f64> {
+    let late = at? - pictures?;
+    (late > secs + 1e-3).then_some(late)
 }
 
 /// The channels and rate an LC frame's ADTS header names, where it names
@@ -6010,6 +6115,45 @@ mod es_silence_tests {
             dec.receive_frame(&mut out).unwrap();
             assert_eq!((out.samples(), out.rate(), out.channels()), (1024, rate, channels));
         }
+    }
+
+    /// A join that steps over half a frame owes no silence while the file is
+    /// within half a frame of its stamps; lost frames are owed whole, once.
+    #[test]
+    fn silence_is_owed_by_where_the_file_is() {
+        let f = 1024.0 / 48000.0;
+        // 0.7 of a frame's step at a join, the file 0.3 ahead before it.
+        assert_eq!(super::es_owed(10.0 + 0.4 * f, 10.0, f), 0);
+        // Half a frame behind, on a clock of milliseconds.
+        assert_eq!(super::es_owed(10.0 + 0.5 * f + 0.0009, 10.0, f), 0);
+        // One and three frames lost, wherever in its half a frame it is.
+        for off in [-0.4, 0.0, 0.4] {
+            assert_eq!(super::es_owed(10.0 + (1.0 + off) * f, 10.0, f), 1);
+            assert_eq!(super::es_owed(10.0 + (3.0 + off) * f, 10.0, f), 3);
+        }
+        // Ahead of the stamps: nothing.
+        assert_eq!(super::es_owed(10.0, 10.0 + 5.0 * f, f), 0);
+        // Ordinary joins, stepping up to 0.9 of a frame and back: never one.
+        let mut filed = 0.0;
+        for n in 0..400 {
+            let off = [0.45, -0.45, 0.3, -0.3, 0.0][n % 5];
+            assert_eq!(super::es_owed(filed + off * f, filed, f), 0, "join {n}");
+            filed += 10.0 * f;
+        }
+    }
+
+    /// Up to a frame after the first picture is where an ordinary cut's sound
+    /// opens; past it the time is given, to within half a frame.
+    #[test]
+    fn a_late_head_is_counted_from_the_first_picture() {
+        let f = 1024.0 / 48000.0;
+        for (at, late) in [(1.4, false), (1.4 + 0.9 * f, false), (1.4 + f + 0.0009, false), (1.3, false), (1.4 + 1.1 * f, true), (2.4, true)] {
+            assert_eq!(super::es_late(Some(at), Some(1.4), f).is_some(), late, "{at}");
+        }
+        assert_eq!(super::es_late(Some(2.4), None, f), None);
+        assert_eq!(super::es_late(None, Some(1.4), f), None);
+        assert_eq!(super::es_owed(2.4, 1.4, f), 47);
+        assert_eq!(super::es_owed(1.4 + 1.1 * f, 1.4, f), 1);
     }
 
     /// The channel configuration of an MP4 or Matroska track's
@@ -7106,7 +7250,7 @@ mod conformed;
 mod hevc_ids;
 use conformed::conform_segment;
 // The seam window scales a reel into the master the way the cut does.
-pub(crate) use conformed::{convert_matrices, far_slack, matrices};
+pub(crate) use conformed::{afresh_secs, convert_matrices, far_slack, matrices};
 
 /// Where a picture read at `t` really belongs, when its time is damage
 /// rather than the recording's: `None` where it is the recording's.
@@ -7548,7 +7692,8 @@ fn copy_segment(
     // See [`crate::input::LateFrames`].
     let mut late = crate::input::LateFrames::new(&ictx, ctx.audio.len());
     // One picture behind the read: see [`poc_seam::Pairs`].
-    let mut packets = poc_seam::Paired::new(ictx.read_packets(), ist_index, order.is_some());
+    let timed = crate::crawl::Timed::new(ictx.read_packets(), ist_index, segment_crawls(ctx));
+    let mut packets = poc_seam::Paired::new(timed, ist_index, order.is_some());
     // Read ahead of the copy, to judge a picture whose time may be damage:
     // see [`stray_place`]. Empty but for that.
     let mut ahead = std::collections::VecDeque::new();
@@ -8227,7 +8372,7 @@ fn copy_segment(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
-    packets.inner().finished()?;
+    packets.inner().inner().finished()?;
     if !started {
         // **Two things look the same here and only one of them is a seek.**
         // Either the read landed past the entry point, which a larger margin
@@ -11814,6 +11959,23 @@ fn open_encoder_as(
         // probe to read back; version 0 recordings are left as they were.
         eopts.set("level", "1");
     }
+    // DNxHR's flavour is told to the encoder by its own option, which
+    // overrides the profile above: unset, it looked for a DNxHD of that size
+    // and rate, and every transition or reel written afresh in a DNxHR
+    // recording stopped at a bare "cannot open encoder: Invalid argument".
+    if params.id() == ff::codec::Id::DNXHD {
+        let profile = unsafe { (*params.as_ptr()).profile };
+        if profile > 0 {
+            eopts.set("profile", &profile.to_string());
+        } else {
+            // A fifth over what was measured: see [`default_bit_rate`].
+            let measured = v.bit_rate.unwrap_or(plain_bit_rate as f64 / 1.2);
+            let ten = unsafe { (*params.as_ptr()).format } == ff::ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE as i32;
+            if let Some(rate) = dnxhd_rate(v.width, v.height, v.interlaced(), ten, measured) {
+                enc.set_bit_rate(rate);
+            }
+        }
+    }
     // QuickTime Animation in 256 colours or greys decodes to a palette,
     // which its encoder does not write: said as such, rather than as the
     // bare "Invalid argument" the open gives.
@@ -11854,6 +12016,66 @@ fn open_encoder_as(
         hevc_ids: (params.id() == ff::codec::Id::HEVC)
             .then(|| hevc_ids::Renumber::new(signalling.hevc_ids)),
     })
+}
+
+/// The rate a DNxHD recording's flavour is known by, for its encoder: every
+/// picture of one is the same size, libavcodec's encoder tells the flavours
+/// apart by that rate alone, and it takes none in between. Told what was
+/// measured and a fifth more, as for any other codec, it refused to open.
+/// The nearest of those it has for a picture of this shape; `None` where it
+/// has none near, and the encoder says so itself.
+///
+/// In 10 bit (`ten`) it knows the 29.97p flavours of 1080 and 720 lines --
+/// 220x and 110x, those of an American camera -- only by the rates the same
+/// size of picture comes to at 25.
+fn dnxhd_rate(width: u32, height: u32, interlaced: bool, ten: bool, measured: f64) -> Option<usize> {
+    let known: &[u32] = match (width, height, interlaced) {
+        (1920, 1080, false) => &[36, 45, 75, 90, 115, 120, 145, 175, 185, 220, 240, 290, 365, 440],
+        (1920, 1080, true) => &[120, 145, 185, 220],
+        (1440, 1080, false) => &[63, 84, 100, 110],
+        (1440, 1080, true) => &[80, 90, 100, 110, 120, 145],
+        (1280, 720, false) => &[60, 75, 90, 110, 120, 145, 180, 220],
+        (960, 720, false) => &[42, 60, 75, 115],
+        _ => return None,
+    };
+    let off = |rate: u32| (f64::from(rate) * 1e6 - measured).abs();
+    let near = known.iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+    let named = match (ten, interlaced, height, near) {
+        (true, false, 1080, 220) => 185,
+        (true, false, 720, 110) => 90,
+        _ => near,
+    };
+    (off(near) < measured * 0.1).then_some(named as usize * 1_000_000)
+}
+
+#[cfg(test)]
+mod dnxhd_rate_tests {
+    use super::dnxhd_rate;
+
+    /// The rates are those the flavours really run at: 606208 bytes a
+    /// picture at 25 a second is the flavour called 120.
+    #[test]
+    fn a_dnxhd_rate_is_the_flavours_own() {
+        let of = |w, h, i, bytes: f64, fps: f64| dnxhd_rate(w, h, i, false, bytes * 8.0 * fps).map(|r| r / 1_000_000);
+        let ntsc = 30_000.0 / 1001.0;
+        assert_eq!(of(1920, 1080, false, 606_208.0, 25.0), Some(120));
+        assert_eq!(of(1920, 1080, false, 917_504.0, 24_000.0 / 1001.0), Some(175));
+        assert_eq!(of(1920, 1080, false, 188_416.0, ntsc), Some(45));
+        assert_eq!(of(1920, 1080, true, 606_208.0, ntsc), Some(145));
+        assert_eq!(of(1280, 720, false, 458_752.0, ntsc), Some(110));
+        assert_eq!(of(1280, 720, false, 303_104.0, 50.0), Some(120));
+        assert_eq!(of(1280, 720, false, 458_752.0, 50.0), Some(180));
+        assert_eq!(of(1440, 1080, false, 417_792.0, ntsc), Some(100));
+        assert_eq!(of(960, 720, false, 212_992.0, 24_000.0 / 1001.0), Some(42));
+        // 10 bit, at 29.97: by the rate of the same pictures at 25.
+        let ten = |w, h, bytes: f64, fps: f64| dnxhd_rate(w, h, false, true, bytes * 8.0 * fps).map(|r| r / 1_000_000);
+        assert_eq!(ten(1920, 1080, 917_504.0, ntsc), Some(185));
+        assert_eq!(ten(1920, 1080, 917_504.0, 2.0 * ntsc), Some(440));
+        assert_eq!(ten(1280, 720, 458_752.0, ntsc), Some(90));
+        // No flavour there: the encoder is left to say so.
+        assert_eq!(dnxhd_rate(1280, 720, false, false, 4e6), None);
+        assert_eq!(dnxhd_rate(640, 360, false, false, 60e6), None);
+    }
 }
 
 /// How finely the output timeline is divided where a recording needs it.
@@ -12804,6 +13026,10 @@ fn reencode_segment(
     let mut shown_any = false;
     // Packets libavcodec would not take. See where they are counted.
     let mut damaged = 0usize;
+    // Those of them from the segment's start on. The read begins a few GOPs
+    // ahead, and one damaged there was said to be missing from every segment
+    // that read past it.
+    let mut missing = 0usize;
     // Whether the decoder has taken a key picture of this read yet.
     let mut keyed = false;
     // Whether the decoder reads H.264 in start codes, whose key pictures
@@ -13160,7 +13386,8 @@ fn reencode_segment(
     // See [`crate::input::LateFrames`].
     let mut late = crate::input::LateFrames::new(&ictx, ctx.audio.len());
     // One picture behind the read: see [`poc_seam::Pairs`].
-    let mut packets = poc_seam::Paired::new(ictx.read_packets(), ist_index, order.is_some());
+    let timed = crate::crawl::Timed::new(ictx.read_packets(), ist_index, segment_crawls(ctx));
+    let mut packets = poc_seam::Paired::new(timed, ist_index, order.is_some());
     // See [`stray_place`], and where the copy asks it.
     let mut ahead = std::collections::VecDeque::new();
     let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
@@ -13521,9 +13748,11 @@ fn reencode_segment(
         }
         if decoder.send_packet(&packet).is_err() {
             let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
-            if keyed || at.is_none_or(|t| t >= seg.start - tol) {
+            let own = at.is_none_or(|t| t >= seg.start - tol);
+            if keyed || own {
                 damaged += 1;
             }
+            missing += usize::from(own);
             continue;
         }
         keyed |= packet.is_key();
@@ -13536,7 +13765,7 @@ fn reencode_segment(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
-    packets.inner().finished()?;
+    packets.inner().inner().finished()?;
     if !drained {
         decoder.send_eof()?;
         feed!();
@@ -13632,9 +13861,9 @@ fn reencode_segment(
             seg.end
         );
     }
-    if damaged > 0 {
+    if missing > 0 {
         crate::say!(
-            "note: {damaged} packet(s) between {:.3}s and {:.3}s are damaged and could not be \
+            "note: {missing} packet(s) between {:.3}s and {:.3}s are damaged and could not be \
              decoded, so the pictures they carried are missing from the {} written there. \
              What the cut copies is untouched by this.",
             seg.start, seg.end, span.pictures,
@@ -15880,6 +16109,36 @@ fn reel_carousels(
     out
 }
 
+/// Whether a muxer writes down how the pictures are turned to be shown (a
+/// track matrix, Matroska's projection). libavformat's others say nothing.
+fn states_a_turn(muxer: &str) -> bool {
+    matches!(muxer, "mov" | "mp4" | "ipod" | "3gp" | "3g2" | "psp" | "ismv" | "f4v" | "matroska" | "webm")
+}
+
+/// Whether a codec's pictures are always coded in the order they are shown,
+/// by libavcodec's own description of it.
+fn never_reorders(id: ff::codec::Id) -> bool {
+    // SAFETY: the descriptors are static; one not found is null.
+    unsafe {
+        let d = ff::ffi::avcodec_descriptor_get(id.into());
+        !d.is_null() && (*d).props & ff::ffi::AV_CODEC_PROP_REORDER == 0
+    }
+}
+
+#[cfg(test)]
+mod never_reorders_tests {
+    #[test]
+    fn only_codecs_without_b_pictures() {
+        use ffmpeg_next::codec::Id::*;
+        for id in [THEORA, FFV1, UTVIDEO, HUFFYUV, DVVIDEO, PRORES, DNXHD, MJPEG, VP8, VP9, AV1] {
+            assert!(super::never_reorders(id), "{id:?}");
+        }
+        for id in [MPEG1VIDEO, MPEG2VIDEO, MPEG4, H264, HEVC, VC1, WMV3] {
+            assert!(!super::never_reorders(id), "{id:?}");
+        }
+    }
+}
+
 pub fn cut(src: &Source, plans: &[RangePlan], output: &str, opts: &CutOptions) -> Result<()> {
     cut_with_progress(src, plans, output, opts, None)
 }
@@ -16466,6 +16725,117 @@ fn ranges_with_transitions(
         .collect()
 }
 
+/// What the overlapping crossing after each reel comes to, for a file of the
+/// join's sound alone ([`crate::sound`]): where the sound of the clip after
+/// it opens, on that clip's own clock, and how much longer the crossing runs
+/// than the stretch of its range it was cut from. `None` where nothing
+/// overlaps.
+///
+/// **The crossing is whole frames of the master from a picture on**, up to a
+/// frame more than the seconds asked for, and the clip after it opens on the
+/// picture after its last. Taken as the seconds asked for, nine one-second
+/// dissolves between 29.97 recordings put the end of a sound-only file
+/// 124 ms ahead of the cut's own sound.
+///
+/// On every master: one whose pictures vary counts its crossings off too
+/// ([`conformed::crossing_step`]), and one of stills shows a whole slide for
+/// a dissolve of a second. A clip written afresh before the crossing is on
+/// the master's frames up to it as well, its body counted with it.
+pub(crate) fn crossed_sound(reels: &[Reel], master: usize, opts: &CutOptions) -> Vec<Option<(f64, f64)>> {
+    let none = vec![None; reels.len()];
+    let Some(shape) = reels.get(master).map(|r| r.src) else { return none };
+    if !reels.iter().any(|r| r.after.kind.overlaps()) {
+        return none;
+    }
+    let fits: Vec<crate::conform::Fit> = reels
+        .iter()
+        .enumerate()
+        .map(|(n, r)| match n == master {
+            true => crate::conform::Fit::as_is(shape.audios.len()),
+            false => crate::conform::fit(shape, r.src),
+        })
+        .collect();
+    let step = conformed::crossing_step(&shape.video);
+    let plans = ranges_with_transitions(reels, master, &fits, opts);
+    // How much longer than itself a segment comes out.
+    let over = |n: usize, seg: &Segment| {
+        let src = reels[n].src;
+        let crossing = matches!(seg.retouch, Some(crate::plan::Retouch::Cross { .. }));
+        let secs = conformed::afresh_secs(src, shape, seg.start, seg.end)
+            .or_else(|| crossing.then(|| conformed::instants(src, step, seg.start, seg.end) as f64 * step))
+            .filter(|_| crossing || fits[n].video);
+        secs.map_or(0.0, |s| s - (seg.end - seg.start))
+    };
+    let crossed = |n: usize| {
+        let segs = &plans[n].last()?.segments;
+        let next = plans.get(n + 1)?.first()?;
+        if !matches!(segs.last()?.retouch, Some(crate::plan::Retouch::Cross { .. })) {
+            return None;
+        }
+        // **At that range's end where the crossing has shown all of it**: a
+        // whole slide of 5 s is past the end of a range of two, and the cut
+        // goes on with the clip's next range.
+        let opens = match next.segments.is_empty() {
+            true => next.t_in.max(next.t_out),
+            false => sound_span(reels[n + 1].src, next, fits[n + 1].video).0,
+        };
+        Some((opens, segs.iter().map(|s| over(n, s)).sum()))
+    };
+    (0..reels.len()).map(crossed).collect()
+}
+
+/// How long the cut runs over each reel's first range and its last, where a
+/// transition touches it, in a join whose master is a slide show at a
+/// constant rate: for a file of the join's sound alone ([`crate::sound`]).
+/// Empty on any other master, and `None` where that range is as long as it
+/// always is.
+///
+/// Every stretch a transition makes of a range is a stretch of its own
+/// there, half a slide at the least (see [`conformed::afresh_secs`]), so
+/// the range counted in one go came out short of the cut: a clip faded into
+/// a slide show of 5 s a picture had all the sound after it 2.5 s early. And
+/// a crossing after a clip the one before it has shown all of goes back for
+/// the clip's last second: a clip of 1 to 5 s between two dissolves was laid
+/// whole, up to 3 s that the cut has nothing of.
+pub(crate) fn stills_secs(reels: &[Reel], master: usize, opts: &CutOptions) -> Vec<(Option<f64>, Option<f64>)> {
+    let Some(shape) = reels.get(master).map(|r| r.src) else { return Vec::new() };
+    if !comes_as_stills(&shape.video)
+        || conformed::own_instants(&shape.video)
+        || reels.iter().all(|r| r.after.kind == crate::transition::Crossing::None)
+    {
+        return Vec::new();
+    }
+    let fits: Vec<crate::conform::Fit> = reels
+        .iter()
+        .enumerate()
+        .map(|(n, r)| match n == master {
+            true => crate::conform::Fit::as_is(shape.audios.len()),
+            false => crate::conform::fit(shape, r.src),
+        })
+        .collect();
+    let plans = ranges_with_transitions(reels, master, &fits, opts);
+    let secs = |n: usize, plan: &RangePlan| -> Option<f64> {
+        let crossing = |s: &Segment| matches!(s.retouch, Some(crate::plan::Retouch::Cross { .. }));
+        // A reel of the master's own shape is copied up to its crossing, and
+        // its fades keep its own pictures.
+        let touched = plan.segments.iter().any(|s| crossing(s) || (fits[n].video && s.retouch.is_some()));
+        touched.then(|| {
+            let of = |s: &Segment| {
+                (crossing(s) || fits[n].video)
+                    .then(|| conformed::afresh_secs(reels[n].src, shape, s.start, s.end))
+                    .flatten()
+                    .unwrap_or(s.end - s.start)
+            };
+            plan.segments.iter().map(of).sum()
+        })
+    };
+    plans
+        .iter()
+        .enumerate()
+        .map(|(n, p)| (p.first().and_then(|p| secs(n, p)), p.last().and_then(|p| secs(n, p))))
+        .collect()
+}
+
 /// Re-encode the head of a joined H.264 recording that opens its copy on a
 /// picture that restarts nothing.
 ///
@@ -16962,6 +17332,12 @@ pub fn join_with_progress(
     crate::input::refuse_url_output(output)?;
     for reel in reels {
         reel.src.input.refuse_as_output(output)?;
+        // A recording read as no time long has nothing planned in it, and was
+        // left out of the join whole without a word (see [`crate::index`]'s
+        // `covers`). No open gives one now; this is for the one that would.
+        if reels.len() > 1 && reel.src.duration <= 0.0 {
+            bail!("{}: its length could not be read, so it cannot be joined", reel.src.path);
+        }
         // The still laid over a crossing is read only once that crossing is
         // written, by which time the output has been created over it.
         if let Some(image) = reel.after.overlay.as_deref() {
@@ -19032,6 +19408,9 @@ fn cut_into(
             written: 0,
             last_out: None,
             yielded: Vec::new(),
+            crawl: (info.kind == crate::TextKind::Superimpose
+                && info.format == crate::TextFormat::Arib)
+                .then(Default::default),
         })
         .collect();
 
@@ -19258,10 +19637,18 @@ fn cut_into(
         // copied in after a master that reorders less had its B pictures
         // arrive after pictures shown later than them, and each was dropped
         // as though the recording were damaged.
+        //
+        // Into VC-1, only a reel that is copied in: one written afresh comes
+        // from the encoder here, which writes no B pictures, and Matroska
+        // stamps VC-1 with its decode times alone. An H.264 recording with a
+        // B pyramid joined onto a VC-1 disc's put every picture of the `.mkv`
+        // 63 ms further ahead of its sound than the disc's own cut has it.
         depth: opts.reorder_depth.unwrap_or(
             reels
                 .iter()
-                .map(|r| r.src.video.has_b_frames.max(0) as i64)
+                .zip(&fits)
+                .filter(|(_, fit)| !(fit.video && matches!(src.video.codec.as_str(), "vc1" | "wmv3")))
+                .map(|(r, _)| r.src.video.has_b_frames.max(0) as i64)
                 .chain(std::iter::once(src.video.has_b_frames.max(0) as i64))
                 .max()
                 .unwrap_or(0),
@@ -19310,9 +19697,16 @@ fn cut_into(
     // argument" at its third picture. Into a `.mkv` the same depth kept
     // [`Writer::queue`] from taking libtheora's empty repeats into the
     // picture before, and they were dropped: a reel ending on a 1.5 s still
-    // joined after a Theora master ended 0.47 s short. Every output whose
-    // pictures are not Theora keeps the depth above.
-    if writer.octx.stream(0).is_some_and(|s| s.parameters().id() == ff::codec::Id::THEORA) {
+    // joined after a Theora master ended 0.47 s short.
+    //
+    // **And so is every codec that never reorders** (FFV1, Ut Video, HuffYUV,
+    // DV, ProRes, VP9, ...), for the same reason. Matroska writes the ones it
+    // knows by a fourcc only (`V_MS/VFW/FOURCC`: those first four) by their
+    // decode time and not their display: an FFV1 or DV recording with an H.264
+    // one with B pictures joined on had every picture in the `.mkv` stamped
+    // three frames ahead of its sound, 120 ms at 25 fps, from end to end.
+    // Every other output keeps the depth above.
+    if writer.octx.stream(0).is_some_and(|s| never_reorders(s.parameters().id())) {
         writer.depth = 0;
     }
 
@@ -19593,6 +19987,7 @@ fn cut_into(
                     in_tb: info.time_base,
                     offset: 0.0,
                     ttml: true,
+                    crawl: false,
                     base: info.base,
                     range: (theirs, next_plan.t_out),
                     yields_from: f64::INFINITY,
@@ -19623,6 +20018,7 @@ fn cut_into(
                     in_tb: info.time_base,
                     offset: target_start - picture_in,
                     ttml: t.ttml,
+                    crawl: t.crawl.is_some(),
                     base: info.base,
                     range: (plan.t_in, ttml_until[track]),
                     // Only where the next reel has a line of its own to put
@@ -19718,13 +20114,30 @@ fn cut_into(
                     says
                 })
                 .map_or(f64::INFINITY, |(at, _)| *at);
-            let held = std::mem::take(&mut writer.captions[caption.track].yielded);
-            let mut all: Vec<(f64, ff::Packet)> =
-                held.into_iter().filter(|(t, _)| *t < first).collect();
+            let track = &mut writer.captions[caption.track];
+            let held = std::mem::take(&mut track.yielded);
+            let mut all: Vec<(f64, ff::Packet)> = match &track.crawl {
+                None => held.into_iter().filter(|(t, _)| *t < first).collect(),
+                // A crawl has no next statement to wait for, so what the
+                // range before left up comes down here, and what the reel
+                // before sent in the crossing is not put up. See
+                // [`crate::crawl`].
+                Some(shown) => shown.clears().into_iter().map(|p| (at, p)).collect(),
+            };
             all.extend(out);
             all.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (t, packet) in all {
                 writer.push_caption(caption.track, packet, t)?;
+            }
+        }
+        // And a crawl's line, where this reel has no crawl to follow it.
+        for track in 0..writer.captions.len() {
+            if caption_ctx.iter().any(|c| c.track == track) {
+                continue;
+            }
+            let clears = writer.captions[track].crawl.as_ref().map_or(Vec::new(), |s| s.clears());
+            for packet in clears {
+                writer.push_caption(track, packet, target_start)?;
             }
         }
         // Held for a reel that turned out to have nothing to replace it with.
@@ -20114,6 +20527,34 @@ fn cut_into(
     }
     writer.flush()?;
     writer.octx.write_trailer()?;
+    // How the pictures are turned is said by the container or not at all:
+    // an upright phone clip cut into a `.ts` played on its side with no word.
+    if src.video.shape.turn != Default::default() && !states_a_turn(writer.octx.format().name()) {
+        let line = format!(
+            "note: the recording's pictures are shown rotated ({}), and {output} has no way to say \
+             so: it shows them as they are stored, without the rotation. Written as .mp4, .mov or \
+             .mkv, the file keeps it.",
+            src.video.shape.turn
+        );
+        crate::say!("{line}");
+        if let Some(Ok(mut notes)) = opts.notes.as_deref().map(|n| n.lock()) {
+            notes.push(line);
+        }
+    }
+    // Declared before the cut, and counted there as carried.
+    for (info, t) in captions.iter().zip(&writer.captions) {
+        if t.written == 0 {
+            crate::say!(
+                "note: the {} stream on 0x{:x} sends nothing in the ranges kept, so the \
+                 output's is empty",
+                match info.kind {
+                    crate::TextKind::Caption => "caption",
+                    crate::TextKind::Superimpose => "superimposed text",
+                },
+                info.pid,
+            );
+        }
+    }
     if let Some(shrink) = &writer.shrink {
         shrink.say();
     }

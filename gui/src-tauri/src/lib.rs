@@ -2599,6 +2599,15 @@ async fn open_editor(title: String, app: tauri::AppHandle) -> Result<bool, Strin
     // recording before the window is even shown -- counted after, the last
     // editor's going could take that for its own and let it go.
     let mine = EDITORS_BUILT.fetch_add(1, Ordering::SeqCst) + 1;
+    // Up from here, not from once it is shown: the list's cross pressed while
+    // it was being built was answered as if there were no editor, the list
+    // closed alone, and the editor came up with nowhere to hand its OK to.
+    // Said again once it is built: the label of the editor before this one is
+    // let go of a moment before its `Destroyed` is heard below, which takes
+    // the flag down, and the build is made on that same thread after it. And
+    // the hold let go of here, before the page is there to ask for one.
+    app.state::<EditorUp>().0.store(true, Ordering::SeqCst);
+    EDITOR_HOLDS.store(false, Ordering::SeqCst);
     let window = WebviewWindowBuilder::new(&app, EDITOR, WebviewUrl::App("editor.html".into()))
         .title(title)
         .inner_size(1240.0, 860.0)
@@ -2615,7 +2624,11 @@ async fn open_editor(title: String, app: tauri::AppHandle) -> Result<bool, Strin
         // that is sized after it is up opens and then jumps. See [`geometry`].
         .visible(false)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            app.state::<EditorUp>().0.store(false, Ordering::SeqCst);
+            e.to_string()
+        })?;
+    app.state::<EditorUp>().0.store(true, Ordering::SeqCst);
     // Centred again where there is nothing remembered, because the builder
     // centred a window of the default size and what is there now may be half
     // a screen wider. A window put back where it was left is left there.
@@ -2623,7 +2636,6 @@ async fn open_editor(title: String, app: tauri::AppHandle) -> Result<bool, Strin
         let _ = window.center();
     }
     let _ = window.show();
-    app.state::<EditorUp>().0.store(true, Ordering::SeqCst);
     geometry::watch(&window, EDITOR);
     // The list has to know the editor has gone, whichever way it went -- OK,
     // キャンセル, or the title bar's cross. Said from here rather than from the
@@ -2639,7 +2651,6 @@ async fn open_editor(title: String, app: tauri::AppHandle) -> Result<bool, Strin
     // Reported from Windows as music coming from nowhere, and it was this.
     // `CloseRequested` as well as `Destroyed`, so the sound stops as the
     // window goes rather than after it.
-    EDITOR_HOLDS.store(false, Ordering::SeqCst);
     let teller = app.clone();
     window.on_window_event(move |event| {
         // The title bar's cross while the page has asked for it to wait
@@ -2839,6 +2850,9 @@ async fn open_cross(title: String, app: tauri::AppHandle) -> Result<(), String> 
         let _ = w.set_focus();
         return Ok(());
     }
+    // Up from before the build and again after it, as [`open_editor`] has it:
+    // the list's cross asks this too.
+    app.state::<CrossUp>().0.store(true, Ordering::SeqCst);
     let window = WebviewWindowBuilder::new(&app, CROSS, WebviewUrl::App("cross.html".into()))
         .title(title)
         .inner_size(1060.0, 800.0)
@@ -2849,12 +2863,15 @@ async fn open_cross(title: String, app: tauri::AppHandle) -> Result<(), String> 
         .center()
         .visible(false)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            app.state::<CrossUp>().0.store(false, Ordering::SeqCst);
+            e.to_string()
+        })?;
+    app.state::<CrossUp>().0.store(true, Ordering::SeqCst);
     if !geometry::restore(&window, CROSS) && !window.is_maximized().unwrap_or(false) {
         let _ = window.center();
     }
     let _ = window.show();
-    app.state::<CrossUp>().0.store(true, Ordering::SeqCst);
     geometry::watch(&window, CROSS);
     // Whichever way it went -- OK, キャンセル, or the cross on the title bar --
     // the list has to know, and **playback has to be told**: the two threads
@@ -6538,6 +6555,18 @@ fn past_the_pictures(src: &Source, ranges: &[(f64, f64)], heard: bool) -> Vec<St
     smartcut_core::ranges_past_the_pictures(&unheard, ranges)
 }
 
+/// [`smartcut_core::sound_ahead_left_out`] of the first of `ranges`, as the
+/// window asks for them: its timeline begins at the first access point
+/// ([`ClipInfo::first_point`]), so a recording whose head nobody cut is asked
+/// for from there and not from the file's start. Handed over as it stood, the
+/// line was never said: no range of the window's reaches before the pictures.
+fn sound_ahead(src: &Source, ranges: &[(f64, f64)]) -> Option<String> {
+    let &(from, to) = ranges.first()?;
+    let head = src.points.first()?.time;
+    let from = if (from - head).abs() < 1e-3 { 0.0 } else { from };
+    smartcut_core::sound_ahead_left_out(src, (from, to))
+}
+
 /// Which of a recording's streams to leave out, from the two ways of naming
 /// one.
 ///
@@ -7059,7 +7088,7 @@ async fn export(
         let dropped = streams_to_drop(&src, drop_streams, drop_pids.clone());
         let heard = src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
         let notes = std::sync::Arc::new(Mutex::new(if sound_only {
-            Vec::new()
+            sound_ahead(&src, &ranges).into_iter().collect()
         } else {
             past_the_pictures(&src, &ranges, heard)
         }));
@@ -7757,9 +7786,7 @@ async fn export_joined(
         // all of it switched off there is none in any recording's stretch.
         let dropped = streams_to_drop(reels[master].src, by_index, by_pid.clone());
         let heard = reels[master].src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
-        let notes = std::sync::Arc::new(Mutex::new(if sound_only {
-            Vec::new()
-        } else {
+        let notes = std::sync::Arc::new(Mutex::new({
             sources
                 .iter()
                 .zip(&clips)
@@ -7772,7 +7799,12 @@ async fn export_joined(
                         .clone()
                         .filter(|n| !n.trim().is_empty())
                         .unwrap_or_else(|| clip_name(&clip.path));
-                    past_the_pictures(src, &clip.ranges, heard)
+                    let lines: Vec<String> = if sound_only {
+                        sound_ahead(src, &clip.ranges).into_iter().collect()
+                    } else {
+                        past_the_pictures(src, &clip.ranges, heard)
+                    };
+                    lines
                         .into_iter()
                         .map(move |line| format!("\"{name}\": {line}"))
                 })

@@ -508,7 +508,15 @@ chosen. Then:
 | zip | `.update\` in the folder | on the way out: each file renamed aside first (Windows renames a running `.exe`, it does not overwrite one) |
 | installer | the app's cache folder | on 再起動して更新 only, run as `/P /R /UPDATE`: passive, then starts the program again |
 
-What was renamed aside is removed by the next start. The installer closes every
+Files just unpacked sit in memory for up to half a minute, while a rename reaches the
+disk within seconds. So the unpacked release is written out to the disk (`on_disk`: one
+`syncfs`, or each file in turn where that fails) before the update is offered as ready,
+and a power cut around the swap cannot leave a folder of empty files. The last step of
+the download can take a while for it on a busy disk.
+
+What was renamed aside is removed by the next start, off the thread that puts the
+window up, and only once the new folder is on the disk: a release up to 0.9.17 swapped
+it in without waiting. The installer closes every
 SmartCut of the user without asking in passive mode, so it is not started while the
 batch tool or another window is open.
 

@@ -1388,12 +1388,24 @@ moved onto them first, as the cut with pictures moves its sound
 pictures and the sound-only writer in seconds, and its later heads could open
 a frame apart. The first range's own head keeps its own rule (below).
 
-A hole in the track is never taken for drift. Where a range's own sound starts
-late (the recording's sound begins after its pictures, or the track breaks off
-at the range's head) or breaks off inside the range, the missing stretch is
-left out of the count, so the next range does not open early on sound the cut
-removed. Sound laid end to end cannot hold the hole, so the rest of the file
-sits that much earlier than the cut with pictures, which keeps it as silence.
+A hole in the track is never taken for drift. Where the track breaks off, the
+missing stretch is not counted as sound the file is owed, so the next range does not
+open early on sound the cut removed. The hole itself is kept, as the cut with
+pictures keeps it (`Gap`): as a gap in the times where the file has a clock, as
+frames of silence in a bare `.aac`, `.ac3`, `.eac3`, `.mp2` or `.mp3`, and as silent
+samples in sound that is re-encoded. Where none of these is possible (copied Opus,
+Vorbis or FLAC in a file of its own, HE-AAC in an `.aac`) it is closed up, the rest of the file
+sits that much earlier, and a note gives the total.
+
+**Sound that begins after the pictures has silence laid before it**
+(`LateStart`), so the file lines up with the cut from its first second; until
+0.9.17 a copied file opened on its first frame and ran early throughout. Here it is
+frames of silence even where the file has a clock, because players start a file of
+sound alone at its first frame and pass over a gap before it. No such frame can be
+made of FLAC, ALAC, Vorbis, DTS, TrueHD, LATM, HE-AAC, AAC that names its channels
+in a PCE, Opus of more than two channels, or E-AC-3 in an `.mp4`. There the first frame is
+stamped that late where the file has a clock, and a note says so either way.
+
 Where the sound's own times step back (seen about a second before some
 recorder seams), the frames that repeat earlier sound are skipped, as the cut
 with pictures drops them.
@@ -1414,7 +1426,9 @@ recording's own, and the whole of a sound-only file whose first range ran from
 the head played that much late against the cut's sound, every range of it:
 0.91 s on a terrestrial recording kept as `--keep 0-10 --keep 60-70`, 1.25 s
 on a BD-RE title. It now starts
-where the cut starts it, as every other range does.
+where the cut starts it, as every other range does. Where that leaves out more
+than two seconds (a recorded call whose camera came on late), the run says so
+(`sound_ahead_left_out`).
 
 **A recording joined on starts on its first picture.** As at the head of the
 file: joined on, the cut with pictures starts that recording on its first

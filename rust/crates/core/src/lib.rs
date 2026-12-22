@@ -22,6 +22,7 @@ pub mod blend;
 pub mod carousel;
 pub mod carry;
 pub mod caption;
+mod crawl;
 pub mod cm;
 pub mod conform;
 pub mod crossview;
@@ -280,6 +281,9 @@ pub struct PictureShape {
     pub matrix: i32,
     /// `AVColorRange`: 0 unspecified, 1 studio (16..235), 2 full (0..255).
     pub range: i32,
+    /// How the container says the pictures are turned to be shown (a phone
+    /// held upright stores them on their side). See [`blend::Turn`].
+    pub turn: blend::Turn,
 }
 
 impl PictureShape {
@@ -623,10 +627,14 @@ pub struct SubpictureInfo {
 
 /// A stream the recording carries that a cut cannot take with it.
 ///
-/// Superimposed crawls and the data broadcast sit on their own PIDs, and
-/// neither can be moved onto a new timeline: the demuxer hands over the
-/// crawls with no presentation time at all, and the data broadcast is a
-/// carousel of sections rather than a stream of timed packets.
+/// The data broadcast sits on PIDs of its own and is a carousel of sections
+/// rather than a stream of timed packets, so nothing here can move it onto a
+/// new timeline (a `.ts` is given it another way: [`crate::carousel`]).
+///
+/// A crawl is here only where nothing says it is one. Its packets carry no
+/// time either, and one that is known for a crawl is among
+/// [`Source::captions`] and carried by the pictures it was sent beside: see
+/// [`crate::crawl`].
 ///
 /// A `"substream"` is the third kind and the odd one: a piece the demuxer
 /// split out of a track that *is* being carried. See [`one_track_per_pid`].
@@ -648,7 +656,8 @@ pub struct DroppedStream {
     /// format, whose typeface is on the disc. `"data"` is a transport stream's,
     /// which may be a data broadcast; `"data stream"` is any other
     /// container's -- a camera's timecode or metadata track, a DVD's
-    /// navigation packets -- which never is, or a transport stream's private
+    /// navigation packets -- which never is, or a transport stream's that its
+    /// map names as something else (KLV, SCTE-35, timed ID3), or its private
     /// data of no stated kind outside an ARIB broadcast (where it is
     /// `"superimpose"`). A name rather than a sentence,
     /// because the window says this in the language it is set to and the
@@ -2513,6 +2522,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
                 transfer: raw_enum(std::ptr::addr_of!((*p).color_trc)),
                 matrix: raw_enum(std::ptr::addr_of!((*p).color_space)),
                 range: raw_enum(std::ptr::addr_of!((*p).color_range)),
+                turn: blend::Turn::stated(&params),
             },
             extra,
         )
@@ -3012,11 +3022,23 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
                 // this is a timecode or metadata track, and it is named so:
                 // called "data", a .mov's timecode was listed as a data
                 // broadcast the output settings would answer for.
-                (ff::media::Type::Unknown, _) | (ff::media::Type::Data, _) => Some(DroppedStream {
-                    pid: s.id(),
-                    stream_index: s.index(),
-                    what: if on_a_ts { "data" } else { "data stream" },
-                }),
+                //
+                // Nor on a transport stream, where the map names it as
+                // anything but DSM-CC sections, the one kind [`cut`] carries
+                // as a data broadcast: a drone's KLV, SCTE-35, timed ID3 were
+                // listed as a carousel going into a .ts that held none of
+                // them. One the map does not name is still asked about there.
+                (ff::media::Type::Unknown, _) | (ff::media::Type::Data, _) => {
+                    let other = streams
+                        .iter()
+                        .find(|e| i32::from(e.pid) == s.id())
+                        .is_some_and(|e| e.stream_type != carousel::DSMCC_SECTIONS);
+                    Some(DroppedStream {
+                        pid: s.id(),
+                        stream_index: s.index(),
+                        what: if on_a_ts && !other { "data" } else { "data stream" },
+                    })
+                }
                 // A second picture track, as an .mp4 or .mkv with two video
                 // tracks has. The cut writes the one it chose and nothing
                 // else, and this said nothing about it
@@ -3599,6 +3621,50 @@ pub fn chosen_pictures_span(src: &Source) -> Option<(f64, f64)> {
     Some((first, end))
 }
 
+/// A time as the notes below write it.
+fn hms(t: f64) -> String {
+    let ms = (t.max(0.0) * 1000.0).round() as i64;
+    format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
+}
+
+/// What to say of a file of sound alone whose `range`, the first of its
+/// recording, opens well ahead of the recording's first picture: the sound is
+/// written from that picture, as the cut with pictures has it
+/// (`primed_from` and `joined_lead` in [`crate::sound`]). Every
+/// broadcast sends up to a second and a bit of sound first, which is not worth
+/// a line; a recorded call whose camera came on after five minutes lost those
+/// five without one. `None` for a range that ends before the first picture,
+/// whose sound is kept. Handed to the window too, which reads it back as it
+/// does the one below.
+pub fn sound_ahead_left_out(src: &Source, range: (f64, f64)) -> Option<String> {
+    const WORTH_A_LINE: f64 = 2.0;
+    let first = src.points.first()?.time;
+    let (from, to) = range;
+    if first - from <= WORTH_A_LINE || first >= to {
+        return None;
+    }
+    // Only where there is sound to leave out: a recording that begins in the
+    // middle of a long GOP and whose sound starts late as well was said to
+    // have lost some.
+    let starts = |ictx: &input::Demux| {
+        let opens = |a: &AudioInfo| {
+            let at = ictx.stream(a.stream_index)?.start_time();
+            (at != ff::ffi::AV_NOPTS_VALUE).then_some(at as f64 * a.time_base - src.start_time)
+        };
+        src.audios.iter().filter_map(opens).reduce(f64::min)
+    };
+    let sound = input::demux(&src.input.url).ok().as_ref().and_then(starts);
+    sound.is_none_or(|at| first - at > WORTH_A_LINE).then(|| {
+        format!(
+            "note: the recording's pictures begin at {}, so the sound of range {}-{} is written \
+             from there, as a cut with pictures has it; the sound before it is left out",
+            hms(first),
+            hms(from),
+            hms(to)
+        )
+    })
+}
+
 /// What to say of `ranges` that reach outside [`chosen_pictures_span`]: one
 /// line for each, naming what it keeps. Empty where the pictures cut run
 /// the whole file, or are not the larger of two tracks. Said by the CLI and handed to
@@ -3611,10 +3677,6 @@ pub fn ranges_past_the_pictures(src: &Source, ranges: &[(f64, f64)]) -> Vec<Stri
     // file with seconds of sound after the pictures is an ordinary one); a
     // frame's too little for a clock a container rounds to the millisecond.
     const SLACK: f64 = 0.5;
-    let hms = |t: f64| {
-        let ms = (t.max(0.0) * 1000.0).round() as i64;
-        format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
-    };
     ranges
         .iter()
         .filter_map(|&(start, end)| {

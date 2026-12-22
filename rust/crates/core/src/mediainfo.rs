@@ -405,10 +405,17 @@ fn level(id: ff::codec::Id, level: c_int) -> String {
             let tenths = i64::from(level) * 10 / 30;
             format!("{}.{}", tenths / 10, tenths % 10)
         }
+        // AV1 counts its levels from 2.0, four minor steps to the major one:
+        // 4.0 is 8 (AV1 specification, A.3). 31 is its "no level".
+        Id::AV1 if (0..24).contains(&level) => format!("{}.{}", 2 + level / 4, level % 4),
+        // An MP4's `vpcC` writes 4.1 as 41.
+        Id::VP9 if (10..100).contains(&level) => format!("{}.{}", level / 10, level % 10),
+        // 2 and 5 are the 4:2:2 profile's own numbers for High and Main, as
+        // an XDCAM HD422 recording states them.
         Id::MPEG2VIDEO => match level {
-            4 => "High".into(),
+            2 | 4 => "High".into(),
             6 => "High 1440".into(),
-            8 => "Main".into(),
+            5 | 8 => "Main".into(),
             10 => "Low".into(),
             n => n.to_string(),
         },
@@ -545,6 +552,12 @@ mod tests {
         assert_eq!(level(Id::VVC, 67), "4.1");
         assert_eq!(level(Id::VVC, 80), "5.0");
         assert_eq!(level(Id::MPEG2VIDEO, 4), "High");
+        assert_eq!(level(Id::MPEG2VIDEO, 2), "High");
+        assert_eq!(level(Id::MPEG2VIDEO, 5), "Main");
+        assert_eq!(level(Id::AV1, 8), "4.0");
+        assert_eq!(level(Id::AV1, 13), "5.1");
+        assert_eq!(level(Id::AV1, 31), "31");
+        assert_eq!(level(Id::VP9, 41), "4.1");
     }
 
     #[test]

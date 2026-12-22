@@ -1200,9 +1200,9 @@ impl IndexSource for ContainerIndex {
                  pictures, averaging below the declared rate); --index scan or auto reads them"
             );
         }
-        // How long the recording is, by the container's own reckoning. Only
-        // used to ask whether the table below covers it, so a container that
-        // will not say how long it is simply asks nothing.
+        // How long the recording is, by the container's own reckoning, to ask
+        // whether the table below covers it. One that will not say has no
+        // table that can be shown to: see [`covers`].
         let duration = unsafe {
             let d = (*ictx.as_ptr()).duration;
             (d != ff::ffi::AV_NOPTS_VALUE)
@@ -1501,13 +1501,28 @@ pub fn table_shift(
 ///
 /// The floors are for the short recording, whose entry points sit in the
 /// first seconds because that is where the recording is.
+///
+/// **Where the container states no length, no table is taken.** A Matroska
+/// or WebM written live -- a browser's recorder, a streaming muxer -- has
+/// neither a `Duration` nor cues, and where its sound begins more than a GOP
+/// after its pictures the probe reads on past two or three key pictures
+/// looking for it. Those passed for a table, evenly spaced and with no end to
+/// be short of, and nothing else said how long the recording was: it opened
+/// as 0 s long, and joined to another it was left out whole without a word.
+/// The walk finds the entry points and the length both.
 fn covers(times: &[f64], duration: Option<f64>) -> Result<()> {
     let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
         return Ok(());
     };
+    let Some(duration) = duration else {
+        bail!(
+            "the container does not say how long the recording is, so its seek table ({first:.1}s \
+             to {last:.1}s) cannot be shown to cover it"
+        );
+    };
     let gaps: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
     let widest = gaps.iter().copied().fold(0.0, f64::max);
-    let allowed = (duration.unwrap_or(last - first) / 10.0).max(30.0);
+    let allowed = (duration / 10.0).max(30.0);
     if widest > allowed {
         bail!(
             "the container's seek table leaves {widest:.1}s with no entry point in it -- it is \
@@ -1538,14 +1553,12 @@ fn covers(times: &[f64], duration: Option<f64>) -> Result<()> {
     // the first half second was re-encoded to its end where four GOPs could
     // have been copied. Declining costs the walk, which on anything this
     // short is nothing.
-    if let Some(duration) = duration {
-        let spacing = crate::thumbs::median_gap(&gaps).unwrap_or(0.0);
-        if duration - last > (spacing * 3.0).max(10.0_f64.min(duration / 2.0)) {
-            bail!(
-                "the container's seek table stops at {last:.1}s of {duration:.1}s -- it is \
-                 what the probe read, not a table the container kept"
-            );
-        }
+    let spacing = crate::thumbs::median_gap(&gaps).unwrap_or(0.0);
+    if duration - last > (spacing * 3.0).max(10.0_f64.min(duration / 2.0)) {
+        bail!(
+            "the container's seek table stops at {last:.1}s of {duration:.1}s -- it is \
+             what the probe read, not a table the container kept"
+        );
     }
     Ok(())
 }
@@ -3298,14 +3311,14 @@ mod tests {
         assert!(e.contains("no entry point in it"), "{e}");
     }
 
-    /// The same probe on a container that would not say how long it is: the
-    /// hole is measured against the table's own reach instead, and is just
-    /// as wide.
+    /// A container that would not say how long it is: what the probe passed
+    /// of a live-written Matroska (a key picture a second, the sound 2.5 s
+    /// late) is evenly spaced and has no end to be short of.
     #[test]
-    fn the_hole_is_a_hole_whether_or_not_the_length_is_known() {
-        let mut times = every(0.467, 5.0, 0.5005);
-        times.push(5110.572);
-        assert!(covers(&times, None).is_err());
+    fn no_table_is_taken_where_the_length_is_not_known() {
+        let e = covers(&[0.0, 1.0, 2.0], None).unwrap_err().to_string();
+        assert!(e.contains("how long"), "{e}");
+        assert!(covers(&every(0.0, 600.0, 5.0), None).is_err());
     }
 
     /// And without it: the table simply stops where the probe stopped.

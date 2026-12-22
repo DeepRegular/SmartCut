@@ -203,11 +203,13 @@ class App:
     def cut(self, a, b):
         """IN at output picture `a`, OUT at `b`, Del. Returns the picture
         count after, having checked the cut took out b - a + 1 pictures."""
-        before = self.state()["frames"]
         self.goto(a)
         self.s.keys("i")
         self.goto(b)
         self.s.keys("o")
+        # Not before the marks: the walk landing among them can count one
+        # picture more than the container's length did.
+        before = self.state()["frames"]
         self.s.keys("Delete")
         want = before - (b - a + 1)
         wait_for(f"the cut {a}-{b} ({before} -> {want} pictures)",

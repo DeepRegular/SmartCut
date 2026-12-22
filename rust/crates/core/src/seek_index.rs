@@ -352,6 +352,11 @@ fn as_opened(spec: &str) -> Option<Option<Identity>> {
 pub enum Unfit {
     /// It holds no access point.
     Empty,
+    /// It says the recording is no time long, which no recording is: made by
+    /// 0.9.17 or before of a Matroska or WebM written live, which states no
+    /// length, from the few key pictures the open had passed
+    /// ([`index::ContainerIndex`] takes no such table now).
+    Length,
     /// It was made from another recording than `recording` -- or from that
     /// one as it was then, still being written -- of `len` bytes.
     Another { recording: String, len: u64 },
@@ -376,6 +381,11 @@ impl std::fmt::Display for Unfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unfit::Empty => write!(f, "the seek index holds no access points"),
+            Unfit::Length => write!(
+                f,
+                "the seek index holds no length (it was made by SmartCut 0.9.17 or earlier from \
+                 a recording that does not say how long it is)"
+            ),
             Unfit::Another { recording, len } => write!(
                 f,
                 "the seek index was made from another recording than {recording} (it was made \
@@ -418,6 +428,12 @@ impl index::IndexSource for SeekIndex {
     fn build(&self, input: index::IndexInput) -> Result<index::Index> {
         if self.points.is_empty() {
             return Err(Unfit::Empty.into());
+        }
+        // **One of no length.** Believed, the recording went on opening as
+        // 0 s long, with nothing in it to cut. A walk's length is its last
+        // picture's end, so an index made again always has one.
+        if self.end.is_some_and(|end| end <= 0.0) {
+            return Err(Unfit::Length.into());
         }
         opened(input.path);
         // **An index made from another recording is refused.** `--seek-index`

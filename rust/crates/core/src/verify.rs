@@ -428,7 +428,7 @@ impl Report {
                     format!(" ({:.3}s of it past the source's last picture)", s.over)
                 } else if s.over >= 0.0005 {
                     // A file of sound alone: past the last picture, or in
-                    // front of the first (see [`Held::lead`]).
+                    // front of the first (`lead_told` in [`check_placed`]).
                     format!(" ({:.3}s of it outside the source's pictures)", s.over)
                 } else {
                     String::new()
@@ -1723,7 +1723,21 @@ pub fn check_placed(
 
     // What the pictures and each track should come to, from the sources'
     // own packets where every one of them could be read.
-    let held: Option<Vec<Held>> = measured.into_iter().collect::<Option<Vec<_>>>().filter(|h| !h.is_empty());
+    let mut held: Option<Vec<Held>> = measured.into_iter().collect::<Option<Vec<_>>>().filter(|h| !h.is_empty());
+    // **A last recording written afresh in the master's shape** whose sound
+    // outlasts its pictures: the cut holds its last picture to the end of the
+    // sound, where a copied one stops on it and the sound runs on. A join
+    // ending on 10 s of 120 fps pictures under 14 s of sound was called
+    // "18.418s of pictures, 14.371s in the source MISMATCH" with every
+    // picture and all of the sound in place. Which recording the others were
+    // written to is not told here; the output's own length says whether the
+    // picture was held.
+    if let Some(h) = held.as_mut().filter(|_| report.pictures && !shaped_alike) {
+        let drawn = h.iter().map(|h| h.pictures - h.ahead).sum::<f64>() - crossed(heard, after);
+        if let Some(l) = h.last_mut().filter(|l| held_on(report.seconds, drawn, l.outlasted)) {
+            l.hold_on();
+        }
+    }
     if let Some(held) = &held {
         let pictures = held.iter().map(|h| h.pictures).sum::<f64>() - crossed(heard, after);
         let ranges: usize = held.iter().map(|h| h.ranges).sum();
@@ -1818,6 +1832,30 @@ pub fn check_placed(
             _ => 0.0,
         };
         let unheld = if unheld > SOUND_SLACK { unheld } else { 0.0 };
+        // **A file of sound alone keeps sound in front of a recording's first
+        // entry point** (see [`Held::lead`]), each recording of a join its
+        // own: as long as the pictures after it and that. Allowed for as
+        // sound it may run on with, a second lost anywhere in the file passed
+        // wherever a second or more was kept there. It holds one track, in
+        // the first place; where which of a recording's tracks that is cannot
+        // be told, it is held to the least any of them keeps there. Allowed
+        // the whole of those stretches (`lead_told`): a re-encoded file
+        // (`.wav`) lays silence where a track starts part-way into one.
+        // See [`in_front`].
+        let (mut lead_told, mut late) = (0.0, 0.0);
+        if let (false, Some(held)) = (with_pictures, &held) {
+            let at = places.and_then(|p| p.first().copied()).unwrap_or(0);
+            let told: Vec<bool> = heard.iter().map(|p| places.is_some() || written >= p.src.audios.len()).collect();
+            let (kept, room) = in_front(held, &told, at);
+            report.seconds += kept;
+            lead_told = room;
+            // And the silence it is given where its sound starts late.
+            if told.iter().all(|&t| t) {
+                if let Some(gap) = sounds.iter().find(|s| s.2 > 0).and_then(|s| silence_first(output, s.0)) {
+                    late = (late_start(held, at) - gap).max(0.0);
+                }
+            }
+        }
         report.sounds = sounds
             .iter()
             .enumerate()
@@ -1844,13 +1882,19 @@ pub fn check_placed(
                 // this place holds none of it.
                 if let Some(held) = &held {
                     let pictures: f64 = held.iter().map(|h| h.pictures).sum();
+                    // With what it lacks in front of a first entry point,
+                    // which the output starts after (see
+                    // [`Held::ahead_lacks`]).
                     let sound: f64 = heard
                         .iter()
                         .zip(held)
                         .map(|(p, h)| {
                             let n = p.src.audios.len();
+                            let with = |(x, lacks): (&f64, &f64)| x + lacks;
                             if places.is_some() || written >= n {
-                                return h.sound.get(at).copied().unwrap_or(0.0);
+                                // A piece with no track in this place keeps
+                                // none of it, and none ahead either.
+                                return h.sound.iter().zip(&h.ahead_lacks).nth(at).map_or(h.ahead, with);
                             }
                             // Which of the recording's tracks this is cannot
                             // be told from its place (one was left out and
@@ -1859,11 +1903,11 @@ pub fn check_placed(
                             let room = n.saturating_sub(written);
                             h.sound
                                 .iter()
+                                .zip(&h.ahead_lacks)
                                 .skip(order)
                                 .take(room + 1)
-                                .copied()
-                                .min_by(|x, y| (x - s.3).abs().total_cmp(&(y - s.3).abs()))
-                                .unwrap_or(0.0)
+                                .min_by(|x, y| (x.0 - s.3).abs().total_cmp(&(y.0 - s.3).abs()))
+                                .map_or(h.ahead, with)
                         })
                         .sum();
                     // What the last piece's recording runs on for past its
@@ -1879,35 +1923,9 @@ pub fn check_placed(
                     // [`Sound::step`]. Only where the output's tracks can be
                     // told for the recordings' own.
                     let own = |p: &Piece| places.is_some() || written >= p.src.audios.len();
-                    // **A file of sound alone keeps the sound of a range
-                    // wholly in front of the first picture** (see
-                    // [`Held::lead`]), and is held to the pictures: a
-                    // recording whose pictures begin 12 s after its sound,
-                    // cut `--sound-only --keep 3-10 --keep 15-30`, was called
-                    // OFF. (A range from the head that has pictures in it
-                    // starts on the first one, as the cut does.)
-                    let over = over
-                        + if with_pictures {
-                            unheld
-                        } else {
-                            heard.first().zip(held.first()).map_or(0.0, |(p, h)| {
-                                if own(p) {
-                                    h.lead.get(at).copied().unwrap_or(0.0)
-                                } else {
-                                    // Which of them it is cannot be told: the
-                                    // most any of those it can be keeps, as
-                                    // for [`Held::over`] above.
-                                    h.lead
-                                        .iter()
-                                        .skip(order)
-                                        .take(p.src.audios.len().saturating_sub(written) + 1)
-                                        .copied()
-                                        .fold(0.0, f64::max)
-                                }
-                            })
-                        };
+                    let over = over + if with_pictures { unheld } else { lead_told };
                     let slack = STEP_SLACK.max(1.5 * frames.get(k).copied().unwrap_or(0.0)).max(longest.get(k).copied().unwrap_or(0.0));
-                    let short = (pictures - sound).max(0.0);
+                    let short = (pictures - sound - late).max(0.0);
                     let timed = rising.get(k).is_some_and(|r| r.0);
                     let head = heard.first().zip(held.first()).filter(|(p, _)| timed && own(p)).and_then(|(_, h)| {
                         let (lo, hi) = h.head.get(at).copied().flatten()?;
@@ -1953,7 +1971,7 @@ pub fn check_placed(
                         measured,
                         over,
                         step,
-                        short: (pictures - sound).max(0.0),
+                        short,
                         past: match (s.4, pictures_end) {
                             (Some(e), Some(p)) => (e - p).max(0.0),
                             _ => 0.0,
@@ -2056,6 +2074,9 @@ struct Held {
     /// the recording's sound outlasts its pictures and the range keeps some
     /// of what it runs on for: see [`Sound::over`].
     over: Vec<f64>,
+    /// How far the last range runs on past the recording's last picture,
+    /// where [`Held::over`] is asked. See [`Held::hold_on`].
+    outlasted: f64,
     /// Where each track's sound begins against the first picture of the
     /// first range that holds one: the earliest the cut may lay it (sound
     /// from where the range opens, ahead of a picture that comes later) and
@@ -2071,11 +2092,119 @@ struct Held {
     /// ([`crate::plan`]). Nor does the file of sound alone, which starts
     /// the range on that entry point too (`primed_from` in [`crate::sound`]).
     ahead: f64,
-    /// Seconds of each track in ranges wholly in front of the recording's
-    /// first picture: what the file of sound alone keeps there and the cut
-    /// with pictures leaves out. A range from the head with pictures in it
-    /// keeps nothing in front of them (`primed_from`), and adds nothing here.
+    /// Seconds of each track the file of sound alone keeps in front of the
+    /// recording's first entry point, where the cut with pictures keeps
+    /// nothing: in a range wholly in front of it, and in any but the first
+    /// that runs up to it. The first range, where it reaches the entry point,
+    /// starts on it (`primed_from`), and adds nothing here.
     lead: Vec<f64>,
+    /// How long those stretches are, sound in them or not.
+    lead_room: f64,
+    /// Seconds of [`Held::ahead`] each track has no sound for: not the
+    /// output's to run short by, which starts after them.
+    ahead_lacks: Vec<f64>,
+    /// Seconds of the pictures, from the first entry point on, before each
+    /// track's first sound in the ranges, and whether there is any. See
+    /// [`late_start`].
+    late: Vec<(f64, bool)>,
+}
+
+impl Held {
+    /// The last picture held on over what the range runs past it: pictures'
+    /// time, and the sound there theirs.
+    fn hold_on(&mut self) {
+        let on = std::mem::take(&mut self.outlasted);
+        self.pictures += on;
+        for (sound, over) in self.sound.iter_mut().zip(&mut self.over) {
+            *sound += std::mem::take(over);
+        }
+        for tail in self.tail.iter_mut().flatten() {
+            *tail -= on;
+        }
+    }
+}
+
+/// Whether an output `seconds` long, of recordings whose pictures run
+/// `drawn`, holds the last of them `outlasted` seconds longer.
+fn held_on(seconds: f64, drawn: f64, outlasted: f64) -> bool {
+    outlasted > 0.0 && (seconds - drawn - outlasted).abs() < (seconds - drawn).abs()
+}
+
+/// What a file of sound alone keeps in front of the recordings' first entry
+/// points, of the track in place `at` ([`Held::lead`]), and how much longer
+/// those stretches are. `told`: whether a piece's tracks can be told by
+/// place; where not, the least any of them keeps.
+fn in_front(held: &[Held], told: &[bool], at: usize) -> (f64, f64) {
+    let (mut kept, mut room) = (0.0, 0.0);
+    for (h, &told) in held.iter().zip(told) {
+        let own = if told { h.lead.get(at).copied() } else { h.lead.iter().copied().reduce(f64::min) };
+        let Some(own) = own else { continue };
+        kept += own;
+        room += (h.lead_room - own).max(0.0);
+    }
+    (kept, room)
+}
+
+/// The part of a range `a`..`b` that a file of sound alone keeps in front of
+/// the first entry point, `entered`. `first`: the recording's first range.
+/// See [`Held::lead`].
+fn front_of(a: f64, b: f64, first: bool, entered: f64) -> Option<(f64, f64)> {
+    (a < entered && (!first || b <= entered)).then(|| (a, b.min(entered)))
+}
+
+/// **The silence a file of sound alone opens with**, where the sound of the
+/// track in place `at` starts after the pictures (`LateStart` in
+/// [`crate::sound`]): expected of it, not allowed it, so a file missing it
+/// is short. Up to the first piece that holds any sound; nothing where none
+/// does, and the file is empty. A piece whose recording has no such track is
+/// left out of the file, and owes nothing.
+fn late_start(held: &[Held], at: usize) -> f64 {
+    let mut sum = 0.0;
+    for &(secs, began) in held.iter().filter_map(|h| h.late.get(at)) {
+        sum += secs;
+        if began {
+            return sum;
+        }
+    }
+    0.0
+}
+
+/// Whether the output's track is of a kind given that silence: see
+/// [`crate::sound::lays_silence_first`]. AAC framed as ADTS is asked by its
+/// first frame, whose header says how its channels are named. And how long
+/// after that frame the next one waits: an MP4 keeps a dropout as the length
+/// of the frame before it, and a range that opens inside one opens on that
+/// frame, the time after it kept by the clock and no silence laid.
+fn silence_first(output: &str, index: usize) -> Option<f64> {
+    let mut ictx = crate::input::demux(output).ok()?;
+    let mp4 = ictx.format().name().split(',').any(|n| n == "mp4");
+    let par = ictx.stream(index)?.parameters();
+    if !crate::sound::lays_silence_first(mp4, &par) {
+        return None;
+    }
+    let aac = par.id() == ff::codec::Id::AAC;
+    let tb = f64::from(ictx.stream(index)?.time_base());
+    let mut lengths = crate::sound::Lengths::new(Some(par));
+    let mut packets = ictx.read_packets().filter(|(s, _)| s.index() == index).map(|(_, p)| p);
+    let first = packets.next()?;
+    let header = first.data().and_then(crate::adts::AdtsFormat::parse);
+    if aac && header.is_some_and(|h| h.profile != 1 || h.channel_config == 0) {
+        return None;
+    }
+    let waits = packets.next().and_then(|next| {
+        let apart = (next.pts()? - first.pts()?) as f64 * tb;
+        Some((apart - lengths.own(&first)?).max(0.0))
+    });
+    Some(waits.unwrap_or(0.0))
+}
+
+/// How long `spans` leave empty at the head of `[from, to)`, and whether
+/// they hold any of it.
+fn empty_first(spans: &[(f64, f64)], from: f64, to: f64) -> (f64, bool) {
+    match spans.iter().filter(|s| s.1 > from && s.0 < to).map(|s| s.0.max(from)).reduce(f64::min) {
+        Some(at) => (at - from, true),
+        None => ((to - from).max(0.0), false),
+    }
 }
 
 /// **Where the source side's read of a range stops**, for [`check_placed`]:
@@ -2374,10 +2503,14 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         sound: vec![0.0; tracks.len()],
         ranges: 0,
         over: vec![0.0; tracks.len()],
+        outlasted: 0.0,
         head: vec![None; tracks.len()],
         tail: vec![None; tracks.len()],
         ahead: 0.0,
         lead: vec![0.0; tracks.len()],
+        lead_room: 0.0,
+        ahead_lacks: vec![0.0; tracks.len()],
+        late: vec![(0.0, false); tracks.len()],
     };
     // Where the first entry point is: see [`Held::ahead`].
     let entered = src.points.first().map_or(0.0, |q| q.time);
@@ -2684,6 +2817,28 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
             }
             None => f64::INFINITY,
         };
+        // **What a file of sound alone keeps in front of the first entry
+        // point** (see [`Held::lead`]): read by the track's own clock
+        // (`by_track` in [`crate::sound`]), a recording whose pictures begin
+        // 12 s after its sound, cut `--sound-only --keep 3-10 --keep 15-30`,
+        // has the 7 s of the first range, which were called "21.973s against
+        // 15.014s OFF". All of it but in the first range where that reaches
+        // the entry point, which `primed_from` starts there.
+        //
+        // **Asked of the entry point, not of the first picture**: a recording
+        // that begins in the middle of a long GOP has seconds of pictures
+        // nothing decodes, left out of what the file is held to
+        // ([`Held::ahead`]), and `--sound-only --keep 0-3 --keep 10-20` of one
+        // whose first entry point came at 4.1 s was called "13.013s against
+        // 10.000s OFF".
+        if let Some((from, to)) = front_of(a, b, r == 0, entered) {
+            held.lead_room += to - from;
+            for (k, spans) in sound.iter_mut().enumerate() {
+                let lead = covered(spans, from, to);
+                held.lead[k] += lead;
+                held.late[k].1 |= lead > 0.0;
+            }
+        }
         let inside: Vec<usize> = (0..shown.len()).filter(|&i| shown[i].0 >= lo && shown[i].0 < hi).collect();
         let mut times: Vec<f64> = inside.iter().map(|&i| shown[i].0).collect();
         // **The picture already up where the range opens** is written there
@@ -2714,18 +2869,6 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 if last && Some(r) == final_range && to_the_end {
                     for (k, spans) in sound.iter_mut().enumerate() {
                         held.over[k] = covered(spans, a, reach);
-                    }
-                }
-                // **A range wholly in front of the first picture** keeps its
-                // sound in a file of sound alone (see [`Held::lead`]): read by
-                // the track's own clock (`by_track` in [`crate::sound`]), a
-                // recording whose pictures begin 12 s after its sound, cut
-                // `--sound-only --keep 3-10 --keep 15-30`, has the 7 s of the
-                // first range, which were called "21.973s against 15.014s
-                // OFF". The cut with pictures leaves such a range out.
-                if before.is_none() && a < entered {
-                    for (k, spans) in sound.iter_mut().enumerate() {
-                        held.lead[k] += covered(spans, a, b.min(entered));
                     }
                 }
                 continue;
@@ -2769,6 +2912,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 for (k, spans) in sound.iter_mut().enumerate() {
                     held.over[k] = covered(spans, end, reach);
                 }
+                held.outlasted = reach - end;
             } else {
                 end = reach;
                 // Held as one picture up until the next clip's first, which
@@ -2797,11 +2941,19 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
             times.push(end);
         }
         held.pictures += end - first;
-        held.ahead += (entered.min(end) - first).max(0.0);
+        let ahead = (entered.min(end) - first).max(0.0);
+        held.ahead += ahead;
         held.last_held = (end - last_at - least).max(0.0);
         held.holes += holes(&times, fd);
         for (k, spans) in sound.iter_mut().enumerate() {
             held.sound[k] += covered(spans, first, end);
+            if ahead > 0.0 {
+                held.ahead_lacks[k] += (ahead - covered(spans, first, first + ahead)).max(0.0);
+            }
+            if !held.late[k].1 {
+                let (secs, began) = empty_first(spans, first + ahead, end);
+                held.late[k] = (held.late[k].0 + secs, began);
+            }
         }
         // Where the sound begins and ends against the pictures, for
         // [`Sound::step`]: the first range's head, the last range's tail.
@@ -3690,7 +3842,9 @@ fn frame_rate(ictx: &crate::input::Demux, video: Option<usize>, fallback: f64) -
 
 #[cfg(test)]
 mod tests {
-    use super::{covered, gap_step, hole_in, holes, Kept, Report, Sound, Stops};
+    use super::{
+        covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, Held, Kept, Report, Sound, Stops,
+    };
 
     /// What [`Stops`] hands on of pictures read at `times`, and the place it
     /// stopped at (`times.len()` where the read ran out).
@@ -3960,6 +4114,80 @@ mod tests {
         // A last picture a transport stream gives no length to.
         let ts = Report { kept: Some(Kept { from: 8.333, to: 10.55, ..kept }), ..report(8.333, 0.0) };
         assert!(ts.pictures_ok());
+    }
+
+    fn held_of(lead: f64, lead_room: f64, late: (f64, bool)) -> Held {
+        Held {
+            pictures: 0.0,
+            last_held: 0.0,
+            holes: 0.0,
+            sound: vec![0.0],
+            ranges: 0,
+            over: vec![0.0],
+            outlasted: 0.0,
+            head: vec![None],
+            tail: vec![None],
+            ahead: 0.0,
+            lead: vec![lead],
+            lead_room,
+            ahead_lacks: vec![0.0],
+            late: vec![late],
+        }
+    }
+
+    /// `--sound-only --keep 0-3 --keep 10-20` of a recording whose first
+    /// entry point comes at 4.125 s keeps the first range's sound; a first
+    /// range that reaches the entry point keeps nothing ahead of it, and a
+    /// later one what it has.
+    #[test]
+    fn what_sound_alone_keeps_ahead_of_the_entry_point() {
+        assert_eq!(front_of(0.0, 3.0, true, 4.125), Some((0.0, 3.0)));
+        assert_eq!(front_of(0.0, 20.0, true, 4.125), None);
+        assert_eq!(front_of(3.0, 20.0, false, 4.125), Some((3.0, 4.125)));
+        assert_eq!(front_of(5.0, 20.0, false, 4.125), None);
+    }
+
+    /// The lead is part of the length expected, not slack a lost second
+    /// passes in; the silence a re-encoded file may lay there is slack.
+    #[test]
+    fn the_lead_is_expected_and_its_silence_allowed() {
+        let held = [held_of(7.0, 7.0, (0.0, true)), held_of(0.5, 2.0, (0.0, true))];
+        assert_eq!(in_front(&held, &[true, true], 0), (7.5, 1.5));
+        // A piece with no track in that place keeps none.
+        assert_eq!(in_front(&held, &[true, true], 1), (0.0, 0.0));
+        // Which track it is not told: the least of them.
+        let mut two = held_of(7.0, 7.0, (0.0, true));
+        two.lead.push(3.0);
+        assert_eq!(in_front(&[two], &[false], 0), (3.0, 4.0));
+    }
+
+    /// What a track lacks ahead of the entry point does not count, and what
+    /// it lacks after it is silence the file opens with.
+    #[test]
+    fn a_late_start_is_expected() {
+        assert_eq!(empty_first(&[(3.5, 20.0)], 4.125, 20.0), (0.0, true));
+        assert_eq!(empty_first(&[(6.0, 7.0), (4.5, 5.0)], 4.125, 20.0), (0.375, true));
+        assert_eq!(empty_first(&[(30.0, 40.0)], 0.0, 2.0), (2.0, false));
+        let none = held_of(0.0, 0.0, (2.0, false));
+        assert_eq!(late_start(&[none], 0), 0.0);
+        let held = [held_of(0.0, 0.0, (2.0, false)), held_of(0.0, 0.0, (0.5, true)), held_of(0.0, 0.0, (9.0, true))];
+        assert_eq!(late_start(&held, 0), 2.5);
+        assert_eq!(late_start(&held, 1), 0.0);
+    }
+
+    /// A joined recording written afresh is held on its last picture to the
+    /// end of its sound; one copied is not, and neither is a short output.
+    #[test]
+    fn a_last_picture_held_over_the_sound_is_expected() {
+        assert!(held_on(18.418, 14.371, 4.0));
+        assert!(!held_on(14.4, 14.371, 4.0));
+        assert!(!held_on(12.0, 14.371, 4.0));
+        assert!(!held_on(14.5, 14.371, 0.0));
+        let mut held = held_of(0.0, 0.0, (0.0, true));
+        (held.pictures, held.sound, held.over) = (10.0, vec![10.0], vec![3.5]);
+        (held.outlasted, held.tail) = (4.0, vec![Some(4.0)]);
+        held.hold_on();
+        assert_eq!((held.pictures, held.sound[0], held.over[0], held.tail[0]), (14.0, 13.5, 0.0, Some(0.0)));
     }
 
     /// Time with no picture is what a gap runs past a frame, and only past

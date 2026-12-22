@@ -465,7 +465,8 @@ impl Reader {
                 // nothing -- would otherwise be read to the end of the
                 // recording looking for a packet to end on. An entry point
                 // every half second is a clock to stop against, and costs
-                // the demuxer nothing to hand over.
+                // the demuxer nothing to hand over. Every picture for a crawl,
+                // which is timed by them: see below.
                 let pictures = video;
                 for stream in c.streams() {
                     // A crawl and a 4K recording's subtitles arrive as data
@@ -478,6 +479,7 @@ impl Reader {
                     ) && ours(&stream);
                     let discard = match () {
                         _ if mine => continue,
+                        _ if stream.index() == pictures && kind == Kind::Superimpose => continue,
                         _ if stream.index() == pictures => ff::Discard::NonKey,
                         _ => ff::Discard::All,
                     };
@@ -563,9 +565,6 @@ impl Reader {
             Vec::new()
         };
         let mut units: Vec<u8> = Vec::new();
-        // The last picture's time, for a packet that carries none: see the
-        // crawl below.
-        let mut clock: Option<f64> = None;
         // One entry point passed over as damage. See where the pictures stop
         // the read.
         let mut past_stop = crate::index::PastStop::default();
@@ -586,7 +585,20 @@ impl Reader {
         // -- the one the playhead was first put down in -- passed every
         // unit over as nobody's and showed none, and only a window read
         // after that one found them.
-        for (stream, packet) in ictx.read_packets() {
+        //
+        // A crawl is sent asynchronously -- a PES packet with no header and
+        // so no time. A receiver puts it up as it arrives, so it is given the
+        // time of the picture it was sent behind, as the cut gives it: see
+        // [`crate::crawl::Timed`]. Timed here by the last entry point handed
+        // over, a line went up as much as a GOP early, and one sent inside a
+        // recording's first picture, where a cut that opens on a line has it,
+        // was not shown.
+        let crawl = if kind == Kind::Superimpose {
+            ictx.streams().filter(|s| ours(s)).map(|s| s.index()).collect()
+        } else {
+            Vec::new()
+        };
+        for (stream, packet) in crate::crawl::Timed::new(ictx.read_packets(), video, crawl) {
             let (tb, medium) = (f64::from(stream.time_base()), stream.parameters().medium());
             let mine = ours(&stream)
                 && matches!(
@@ -622,7 +634,10 @@ impl Reader {
                         // ended at 30 s, and every subtitle after it was left
                         // up or missing for the rest of the window. One that
                         // states no decode time does not stop it at all.
-                        let decoded = if packet.is_key() {
+                        // Nor does the key picture of a crawl's window by
+                        // when it is shown: what is sent behind it is timed
+                        // by when it is decoded.
+                        let decoded = if packet.is_key() && kind != Kind::Superimpose {
                             Some(t)
                         } else {
                             packet.dts().map(|d| d as f64 * tb - start_time)
@@ -633,27 +648,11 @@ impl Reader {
                             // the cut's look-backs stop by): stopped there, a
                             // window read across a damaged key of a broadcast
                             // showed none of the captions after it, which the
-                            // cut carries where they are. Passed over once,
-                            // not as the clock.
+                            // cut carries where they are. Passed over once.
                             if past_stop.ends(d, past, d > past) {
                                 break;
                             }
-                            // Nor is the picture before it the clock until
-                            // one in the window comes: where the time is real
-                            // -- a recording paused, a picture held -- a crawl
-                            // sent after it was timed by the last picture
-                            // before the hold, up to the hold's length early,
-                            // where the read stopped before it up to 0.9.0.
-                            if d > past {
-                                clock = None;
-                                continue;
-                            }
                         }
-                        // Shown past the window, decoded inside it: no clock.
-                        if t > past {
-                            continue;
-                        }
-                        clock = Some(t);
                     }
                 }
                 continue;
@@ -705,20 +704,8 @@ impl Reader {
                 }
                 continue;
             }
-            let at = match packet.pts() {
-                Some(pts) => pts as f64 * tb - start_time,
-                // A crawl is sent asynchronously -- a PES packet with no
-                // header and so no time -- and every one of them was passed
-                // over here, so the crawl track never showed anything. A
-                // receiver puts it up as it arrives, so it is timed by the
-                // last picture read before it: within a second or so, which
-                // for a crawl is near enough.
-                None if kind == Kind::Superimpose => match clock {
-                    Some(t) => t,
-                    None => continue,
-                },
-                None => continue,
-            };
+            let Some(pts) = packet.pts() else { continue };
+            let at = pts as f64 * tb - start_time;
             if at > to {
                 break;
             }

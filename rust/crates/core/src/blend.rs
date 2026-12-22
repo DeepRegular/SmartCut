@@ -775,7 +775,7 @@ pub fn read_laid(
     want: ff::format::Pixel,
     full: bool,
 ) -> Result<Laid> {
-    read_laid_in(path, width, height, want, full, None)
+    read_laid_in(path, width, height, want, full, None, Turn::default())
 }
 
 /// Whether `path` is an image [`read_laid`] can lay over a transition: it
@@ -827,6 +827,10 @@ fn laid_picture(path: &str) -> Result<ff::frame::Video> {
 /// -- in the output and in the window that sets it alike. Told the frames'
 /// matrix, the image is what it was. A standard-definition master's is
 /// BT.601 already, and there nothing changes.
+///
+/// `file` is how the file's pictures are turned to be shown: a title laid
+/// over two clips a phone took upright, whose pictures are stored on their
+/// side, was laid on its side with them. It is stored as they are.
 pub fn read_laid_in(
     path: &str,
     width: u32,
@@ -834,6 +838,7 @@ pub fn read_laid_in(
     want: ff::format::Pixel,
     full: bool,
     matrix: Option<i32>,
+    file: Turn,
 ) -> Result<Laid> {
     // A format no blend can be made in is refused as the blend would refuse
     // it, before a scaler is asked for it: a palette master's transition
@@ -851,7 +856,7 @@ pub fn read_laid_in(
     // image does.
     // The palette lookup below makes a new frame with no side data, so the
     // orientation is read off the decoded picture first.
-    let turn = turn_of(&frame);
+    let turn = turn_of(&frame).unwrap_or_default().within(file);
     let palette = unsafe {
         let d = ff::ffi::av_pix_fmt_desc_get(frame.format().into());
         !d.is_null() && (*d).flags & (ff::ffi::AV_PIX_FMT_FLAG_PAL as u64) != 0
@@ -968,19 +973,113 @@ pub fn read_laid_in(
 /// How a picture is turned to stand as it is shown: shown `(x, y)` is
 /// stored `(a, b)` -- `(y, x)` where `swap` -- each read from the far edge
 /// where `flip_x` / `flip_y`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Turn {
+///
+/// The default is a picture shown as it is stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Turn {
     swap: bool,
     flip_x: bool,
     flip_y: bool,
+}
+
+impl Turn {
+    /// The turn a stream's record states for all of its pictures: an MP4's
+    /// or QuickTime's track matrix, a Matroska's projection roll. None
+    /// stated, or not a quarter turn, is the default.
+    pub(crate) fn stated(params: &ff::codec::Parameters) -> Turn {
+        unsafe {
+            let p = params.as_ptr();
+            let side = ff::ffi::av_packet_side_data_get(
+                (*p).coded_side_data,
+                (*p).nb_coded_side_data,
+                ff::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+            );
+            if side.is_null() || (*side).data.is_null() {
+                return Turn::default();
+            }
+            turn_by(std::slice::from_raw_parts((*side).data, (*side).size)).unwrap_or_default()
+        }
+    }
+
+    /// What a picture turned `self` has done to it to be stored in a file
+    /// that is shown turned `file`: shown there, it stands as it did.
+    /// `None` where the two agree.
+    pub(crate) fn within(self, file: Turn) -> Option<Turn> {
+        let swap = self.swap != file.swap;
+        let (fx, fy) = if swap { (file.flip_y, file.flip_x) } else { (file.flip_x, file.flip_y) };
+        let turn = Turn { swap, flip_x: self.flip_x != fx, flip_y: self.flip_y != fy };
+        (turn != Turn::default()).then_some(turn)
+    }
+
+    /// The crossing to make in the stored pictures of a file turned `self`
+    /// for `kind` to be what is seen: a wipe from the left over clips stored
+    /// on their side came in from the bottom.
+    pub(crate) fn stored(self, kind: crate::transition::Crossing) -> crate::transition::Crossing {
+        use crate::transition::Crossing;
+        // The stored side a shown side is read from: see [`Turn`].
+        let side = |side: Side| {
+            let (across, far) = match side {
+                Side::Left => (true, false),
+                Side::Right => (true, true),
+                Side::Top => (false, false),
+                Side::Bottom => (false, true),
+            };
+            let across = across != self.swap;
+            match (across, far != if across { self.flip_x } else { self.flip_y }) {
+                (true, false) => Side::Left,
+                (true, true) => Side::Right,
+                (false, false) => Side::Top,
+                (false, true) => Side::Bottom,
+            }
+        };
+        match kind {
+            Crossing::Wipe(s) => Crossing::Wipe(side(s)),
+            Crossing::Slide(s) => Crossing::Slide(side(s)),
+            other => other,
+        }
+    }
+
+    /// `n` quarter turns clockwise.
+    #[cfg(test)]
+    pub(crate) fn quarter(n: u32) -> Turn {
+        let t = |swap, flip_x, flip_y| Turn { swap, flip_x, flip_y };
+        match n % 4 {
+            0 => Turn::default(),
+            1 => t(true, false, true),
+            2 => t(false, true, true),
+            _ => t(true, true, false),
+        }
+    }
+}
+
+/// Degrees clockwise, as a camera and MediaInfo count them, and `+ flip`
+/// after them for a picture that is mirrored left to right before it is
+/// turned.
+impl std::fmt::Display for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match (self.swap, self.flip_x, self.flip_y) {
+            (false, false, false) => "0°",
+            (true, false, true) => "90°",
+            (false, true, true) => "180°",
+            (true, true, false) => "270°",
+            (false, true, false) => "0° + flip",
+            (true, true, true) => "90° + flip",
+            (false, false, true) => "180° + flip",
+            (true, false, false) => "270° + flip",
+        })
+    }
 }
 
 /// The turn `frame`'s display matrix asks for, read as ffmpeg's autorotate
 /// reads it (`get_rotation` and the transpose / flip it picks); `None` for
 /// none, and for an angle that is not a quarter turn.
 fn turn_of(frame: &ff::frame::Video) -> Option<Turn> {
-    let side = frame.side_data(ff::frame::side_data::Type::DisplayMatrix)?;
-    let bytes = side.data();
+    turn_by(frame.side_data(ff::frame::side_data::Type::DisplayMatrix)?.data())
+}
+
+/// ...and the matrix itself, nine native 32-bit numbers, wherever it was
+/// stated.
+fn turn_by(bytes: &[u8]) -> Option<Turn> {
     if bytes.len() < 36 {
         return None;
     }
@@ -1072,6 +1171,102 @@ fn turned(frame: &ff::frame::Video, turn: Turn) -> Result<ff::frame::Video> {
     Ok(out)
 }
 
+/// A reel's picture turned to stand upright in a file of the master's turn
+/// ([`Turn::within`]), for the scaler that brings it to the master's size.
+///
+/// **On its side, it is given bars rather than stretched.** An upright phone
+/// clip and a sideways one are 9:16 and 16:9: filled into the master's frame
+/// as a reel of another size is, everybody in it came out over three times as
+/// wide as they are. `shown` is the shape of the master's stored frame,
+/// width over height with its pixel aspect in it; black is laid either side
+/// until the picture has it. A half turn or a mirror leaves the shape as it
+/// was and lays none.
+pub(crate) fn stood(frame: &ff::frame::Video, turn: Turn, shown: f64) -> Result<ff::frame::Video> {
+    let mut out = turned(frame, turn)?;
+    let sar = unsafe { (*frame.as_ptr()).sample_aspect_ratio };
+    let sar = if sar.num > 0 && sar.den > 0 { sar } else { ff::ffi::AVRational { num: 1, den: 1 } };
+    if turn.swap && shown.is_finite() && shown > 0.0 {
+        let (w, h) = (out.width(), out.height());
+        // Turned, the picture's pixels are as wide as they were high.
+        let want = shown * f64::from(sar.num) / f64::from(sar.den);
+        let have = f64::from(w) / f64::from(h.max(1));
+        // Held to eight times the picture: no two real shapes are further.
+        let to = |n: f64, least: u32| (n.round() as u32).clamp(least, least.saturating_mul(8));
+        let (cw, ch) = if have < want {
+            (to(f64::from(h) * want, w), h)
+        } else {
+            (w, to(f64::from(w) / want, h))
+        };
+        if (cw, ch) != (w, h) {
+            out = on_black(&out, cw, ch);
+        }
+    }
+    unsafe {
+        let (o, f) = (out.as_mut_ptr(), frame.as_ptr());
+        (*o).pts = (*f).pts;
+        (*o).sample_aspect_ratio =
+            if turn.swap { ff::ffi::AVRational { num: sar.den, den: sar.num } } else { (*f).sample_aspect_ratio };
+        // An unstated matrix is read by the size the picture was stored at,
+        // which the turn and the bars have just changed.
+        let space = crate::raw_enum(std::ptr::addr_of!((*f).colorspace));
+        if space == ff::ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED as i32 && out_is_yuv(&out) {
+            if let Some(read) = crate::conform::read_matrix(space, frame.width(), frame.height()) {
+                crate::set_raw_enum(std::ptr::addr_of_mut!((*out.as_mut_ptr()).colorspace), read);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn out_is_yuv(frame: &ff::frame::Video) -> bool {
+    use ff::format::Pixel;
+    !matches!(frame.format(), Pixel::RGBA | Pixel::RGBA64LE)
+}
+
+/// `frame`, in one of the formats [`turned`] writes, in the middle of a black
+/// one `w` by `h`.
+fn on_black(frame: &ff::frame::Video, w: u32, h: u32) -> ff::frame::Video {
+    use ff::format::Pixel;
+    let mut out = ff::frame::Video::new(frame.format(), w, h);
+    let deep = matches!(frame.format(), Pixel::RGBA64LE | Pixel::YUVA444P16LE | Pixel::YUV444P16LE);
+    let packed = !out_is_yuv(frame);
+    let depth = if deep { 2 } else { 1 };
+    let bpp = if packed { 4 * depth } else { depth };
+    let (left, top) = (((w - frame.width()) / 2) as usize, ((h - frame.height()) / 2) as usize);
+    let (fw, fh) = (frame.width() as usize, frame.height() as usize);
+    let luma: u8 = if full_range_frame(frame) { 0 } else { 16 };
+    for p in 0..out.planes() {
+        // One pixel of black: the high byte of each number is the second.
+        let mut black = [0u8; 8];
+        if packed {
+            black[3 * depth..4 * depth].fill(0xff);
+        } else {
+            match p {
+                0 => black[depth - 1] = luma,
+                1 | 2 => black[depth - 1] = 128,
+                _ => black[..depth].fill(0xff),
+            }
+        }
+        let (from, to) = (frame.stride(p), out.stride(p));
+        let src = frame.data(p);
+        let dst = out.data_mut(p);
+        for y in 0..h as usize {
+            let row = &mut dst[y * to..y * to + w as usize * bpp];
+            for px in row.chunks_exact_mut(bpp) {
+                px.copy_from_slice(&black[..bpp]);
+            }
+            if let Some(sy) = y.checked_sub(top).filter(|&sy| sy < fh) {
+                row[left * bpp..(left + fw) * bpp].copy_from_slice(&src[sy * from..sy * from + fw * bpp]);
+            }
+        }
+    }
+    out.set_color_range(frame.color_range());
+    unsafe {
+        (*out.as_mut_ptr()).colorspace = (*frame.as_ptr()).colorspace;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1289,98 @@ mod tests {
 
     fn sample(f: &ff::frame::Video, nth: usize, x: usize, y: usize) -> u8 {
         f.data(nth)[y * f.stride(nth) + x]
+    }
+
+    /// A wipe made in the stored pictures of a turned file, shown turned, is
+    /// the wipe that was asked for: all eight turns, every side.
+    #[test]
+    fn a_wipe_in_a_turned_file_comes_from_the_side_asked_for() {
+        use crate::transition::Crossing;
+        crate::init().unwrap();
+        let grey = |level: u8| {
+            let mut f = ff::frame::Video::new(ff::format::Pixel::YUV444P, 8, 8);
+            for p in 0..3 {
+                f.data_mut(p).fill(if p == 0 { level } else { 128 });
+            }
+            f
+        };
+        let (old, new) = (grey(20), grey(200));
+        let wiped = |kind: Crossing| {
+            let Crossing::Wipe(side) = kind else { panic!("not a wipe") };
+            let mut out = ff::frame::Video::new(ff::format::Pixel::YUV444P, 8, 8);
+            wipe(&old, &new, &mut out, side, 0.25, false).unwrap();
+            out
+        };
+        for n in 0..8 {
+            let file = Turn { swap: n & 1 != 0, flip_x: n & 2 != 0, flip_y: n & 4 != 0 };
+            for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                let want = wiped(Crossing::Wipe(side));
+                let got = turned(&wiped(file.stored(Crossing::Wipe(side))), file).unwrap();
+                for (y, x) in (0..8).flat_map(|y| (0..8).map(move |x| (y, x))) {
+                    assert_eq!(sample(&got, 0, x, y), sample(&want, 0, x, y), "{file} {side:?} at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(Turn::quarter(1).stored(Crossing::Dissolve), Crossing::Dissolve);
+    }
+
+    /// A reel turned into a file of another turn and shown as that file is
+    /// shown stands as it does on its own, for all eight turns against all
+    /// eight.
+    #[test]
+    fn a_turned_reel_stands_in_a_turned_file() {
+        crate::init().unwrap();
+        let mut f = ff::frame::Video::new(ff::format::Pixel::YUV444P, 6, 4);
+        for p in 0..3 {
+            let stride = f.stride(p);
+            let data = f.data_mut(p);
+            for y in 0..4 {
+                for x in 0..6 {
+                    data[y * stride + x] = (40 + 30 * p + 6 * y + x) as u8;
+                }
+            }
+        }
+        let bytes = |f: &ff::frame::Video| {
+            let (w, h) = (f.width() as usize, f.height() as usize);
+            let all: Vec<u8> = (0..3)
+                .flat_map(|p| (0..h).flat_map(move |y| (0..w).map(move |x| (p, x, y))))
+                .map(|(p, x, y)| sample(f, p, x, y))
+                .collect();
+            (w, h, all)
+        };
+        let all = (0..8).map(|n| Turn { swap: n & 1 != 0, flip_x: n & 2 != 0, flip_y: n & 4 != 0 });
+        for reel in all.clone() {
+            for file in all.clone() {
+                let stored = match reel.within(file) {
+                    Some(t) => turned(&f, t).unwrap(),
+                    None => f.clone(),
+                };
+                assert_eq!(
+                    bytes(&turned(&stored, file).unwrap()),
+                    bytes(&turned(&f, reel).unwrap()),
+                    "{reel} in {file}"
+                );
+            }
+        }
+        assert_eq!(Turn::quarter(1).within(Turn::quarter(1)), None);
+        assert_eq!(Turn::quarter(3).within(Turn::quarter(1)), Some(Turn::quarter(2)));
+    }
+
+    /// An upright picture in a sideways frame has studio black either side
+    /// and keeps its own shape; a half turn has none.
+    #[test]
+    fn an_upright_picture_is_given_bars() {
+        crate::init().unwrap();
+        let f = frame([200, 90, 150]);
+        let out = stood(&f, Turn::quarter(1), 2.0).unwrap();
+        assert_eq!((out.width(), out.height()), (32, 16));
+        assert_eq!(sample(&out, 0, 11, 8), 16);
+        assert_eq!(sample(&out, 1, 11, 8), 128);
+        assert_eq!(sample(&out, 0, 12, 8), 200);
+        assert_eq!(sample(&out, 1, 19, 8), 90);
+        assert_eq!(sample(&out, 0, 20, 8), 16);
+        let out = stood(&f, Turn::quarter(2), 2.0).unwrap();
+        assert_eq!((out.width(), out.height()), (16, 8));
     }
 
     /// Black is studio black, not nought: the pictures around a fade were

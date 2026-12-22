@@ -76,19 +76,20 @@ where there is one. The release notes link here rather than listing these.
   a few seconds after its last picture. Cutting the file alone is right.
 - Sound-only output to `.opus`, `.ogg` or `.caf`, or FLAC copied to `.flac`, of a
   range that opens inside a dropout in the sound: these formats cannot hold
-  silence, so the range's head does not line up with the cut. A dropout stored
+  silence, so the range's head does not line up with the cut. (Mono or stereo Opus
+  does line up in the file's first range, which gets silence in front.) A dropout stored
   as one long packet in an `.mp4` plays up to about 0.5 s of sound the cut
   removed, then falls back into step. A dropout stored as a gap in the
   timestamps (an OBS-style `.mkv`) makes everything from that range on run
   early by the length of the dropout. Copied Opus or Vorbis in `.ogg` or `.opus`
   has the same trouble with a dropout anywhere inside a range: it is closed up,
-  the sound after it runs that much early, and the run says how much in a note.
-  `.m4a`, `.mka` or `.wav` output lines up, except where a dropout longer than
-  about 0.5 s reaches the end of a range: re-encoded sound-only output closes
-  that one up as well, so the ranges after it run early by its length, and by
-  no more (a shorter dropout at the end of a later range still lines up). A
-  first range with no sound at all, longer than about 0.5 s, is left out the
-  same way.
+  the sound after it runs that much early, and the run says how much in a note,
+  except for a dropout that reaches the end of a range.
+  `.m4a`, `.mka` or `.wav` output lines up.
+- In a join shaped like a slide show (one still every few seconds at a constant
+  rate), a range of the slide show itself that starts or ends partway through a
+  still, with a fade beside it, puts the sound of a sound-only file up to a few
+  seconds off from there on. The output with pictures is right.
 - Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
   show partly broken in players that decode with FFmpeg 7.1 on several threads,
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is
@@ -134,6 +135,7 @@ where there is one. The release notes link here rather than listing these.
 - An `.mpg` holding two H.264 encodes spliced together: `--verify` calls a
   correct cut of a range in the second one MISMATCH, and previews and stills
   there can repeat a picture for a few frames. The cut itself is right.
+- In a join shaped like a slide show, `--verify` can call a correct output OFF.
 
 ## Discs
 

@@ -97,7 +97,9 @@ export function size(bytes) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let n = bytes;
   let at = 0;
-  while (n >= 1024 && at < units.length - 1) {
+  // Up a unit where the one decimal would round to 1024 as well: a file a
+  // hair under a gibibyte read "1024.0 MiB".
+  while (n >= (at ? 1023.95 : 1024) && at < units.length - 1) {
     n /= 1024;
     at += 1;
   }

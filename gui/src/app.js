@@ -495,6 +495,18 @@ let cutBefore;
 /// and so does what キャンセル puts back. Emptied when the window goes.
 const leftVisits = new Map();
 
+/// The row whose ✂ is still waiting on the editor's stage (`editor-cutting`),
+/// or null. A run started or a list put down in that wait took the row
+/// without the cut, which then landed in the editor and the list: the output
+/// kept the pictures the window showed cut.
+let cutPendingId = null;
+
+/// The row taken out of the list whose window is still up for its last ✂
+/// (`remove`), or null. Its visit is kept in `leftVisits` meanwhile: put back
+/// by 削除を元に戻す and opened again, it is that visit going on (`edit`), and
+/// with another row opened the ✂ still lands on it (`editor-state`).
+let closingOn = null;
+
 /// Whether an editor window is being built right now.
 ///
 /// Every `editor-closed` that lands while it is is about the window before
@@ -565,6 +577,15 @@ async function edit(clip) {
   // the row pressed again at once -- was built afresh as a new visit while
   // this kept the old one's mark, and キャンセル there took back what OK had
   // handed over.
+  //
+  // Nor a row taken out and put back while the window waited on its ✂
+  // (`closingOn`): the window never left it.
+  if (closingOn === clip && editing === null && leftVisits.has(clip.id)) {
+    const visit = leftVisits.get(clip.id);
+    ({ before, editedBefore, seenBefore, owedBack, cutFrom: cutBefore } = visit);
+    if (visit.playsOwed) clip.playsOwed = true;
+    editing = clip;
+  }
   const again = clip === editing;
   const arrived = () => {
     before = clip.edit ? JSON.parse(JSON.stringify(clip.edit)) : null;
@@ -782,6 +803,7 @@ if (listen) {
     // window's going was passed over (`editor-closed`, a row opened in the
     // moment it closed) nothing else lets go of it.
     cutPendingId = null;
+    paintButtons();
     tellEditor(true);
   });
 
@@ -1124,7 +1146,18 @@ if (listen) {
     // And onto that visit's, for the row on screen while the next row's open
     // has yet to come up: a detection landing then went with the visit's
     // edits on Escape+破棄.
-    if (landed && (clip === editing || visit)) {
+    //
+    // And the row asked for again while the next row's open still hung: that
+    // press began a visit from the row's last report, and this one, of the
+    // recording as it stood on screen before the press (`shown`), carries a ✂
+    // that landed since. The window comes up on the row with it as what it
+    // arrived with, so it is what キャンセル goes back to; left at the press,
+    // Escape asked nothing and took the cut away.
+    if (shown && clip === editing) {
+      before = JSON.parse(JSON.stringify(state));
+      editedBefore = clip.edited;
+      seenBefore = clip.seen;
+    } else if (landed && (clip === editing || visit)) {
       const now = JSON.parse(JSON.stringify(state));
       const was = clip === editing ? before : visit.before;
       let next = was;
@@ -1187,6 +1220,11 @@ if (listen) {
     // the cut to the old end put back met a `seen` past it (`sawMore`) and
     // was not run on.
     clip.seen = seen;
+    // Nor the end the visit's last cut left held for the list's walk
+    // (`cutFromBack`): saved before that walk, the row was written with it
+    // over a cut ending elsewhere. The one the visit took off the row is
+    // handed back after this.
+    clip.cutFrom = undefined;
     // And the playlist's cuts, owed again where they were when the visit
     // began; see `leftVisits`.
     if (plays) clip.playsOwed = true;
@@ -1215,6 +1253,8 @@ if (listen) {
   listen("editor-cutting", (ev) => {
     const { id, pending } = ev.payload || {};
     cutPendingId = pending && Number.isFinite(id) ? id : null;
+    // 分割, which is not offered for that row meanwhile (`divisible`).
+    paintButtons();
   });
 
   // OK pressed: what it handed over (the `editor-state` sent just before
@@ -2291,6 +2331,8 @@ async function runIndex(clip) {
       lastCutOn(clip, from, clip.info.duration, clip.seen);
     }
     if (Number.isFinite(had)) lastCutOn(clip, had, clip.info.duration, clip.seen);
+    // And what a visit of the row puts back, and the end it holds.
+    visitOn(clip, had, clip.info.duration);
     // A row read again because its file changed (grown, replaced in place):
     // a detection it already has is of the file as it was -- the commercials
     // and flat stretches of the old length only, or of another recording.
@@ -2553,6 +2595,19 @@ async function walkAgain(clip) {
   const now = clip.info ? clip.info.duration : NaN;
   if (!e || !Array.isArray(e.cuts)) return true;
   if (!Number.isFinite(was) || !Number.isFinite(now) || now <= was + 1e-6) return true;
+  if (!lastCutOn(clip, was, now, clip.seen)) return true;
+  paintRow(clip);
+  paintTotals();
+  return true;
+}
+
+/// What a visit holds of a row read again longer (`now`, `was` before it):
+/// the edit it puts back, and the end it runs the last cut on from. Done by
+/// the read itself (`runIndex`), whichever way it was asked for: a row taken
+/// out and put back in its re-read (`walkAgain`) is read by the lane, and
+/// キャンセル then put back a cut to the old end that nothing ran on.
+function visitOn(clip, was, now) {
+  if (!Number.isFinite(was) || !Number.isFinite(now) || now <= was + 1e-6) return;
   // A row the window is on (a run started with it up, `restamp`) or has
   // left: what キャンセル puts back is on the old length too, and its cut to
   // that end runs on with the row's. Left, キャンセル put back a cut to the
@@ -2575,10 +2630,6 @@ async function walkAgain(clip) {
   if (clip === editing) {
     if (!Number.isFinite(cutBefore)) cutBefore = was;
   } else if (visit && !Number.isFinite(visit.cutFrom)) visit.cutFrom = was;
-  if (!lastCutOn(clip, was, now, clip.seen)) return true;
-  paintRow(clip);
-  paintTotals();
-  return true;
 }
 
 /// A row's last cut, where it reaches `was` (the end the row had when it was
@@ -2711,8 +2762,8 @@ function heldOn(clip) {
 /// walked by the list yet (`seen`) -- where the last cut ends there, else
 /// nothing: a row written as before.
 function cutEndOf(c) {
-  if (Number.isFinite(c.cutFrom)) return c.cutFrom;
-  if (!c.edit || !Array.isArray(c.edit.cuts) || !c.edit.cuts.length) return undefined;
+  const from = Number.isFinite(c.cutFrom) ? c.cutFrom : undefined;
+  if (!c.edit || !Array.isArray(c.edit.cuts) || !c.edit.cuts.length) return from;
   // The list's length, where it has read the row. Not read yet -- a row out
   // of a project opened in the editor before the list's walk -- the
   // editor's alone answers: left out, a project saved then lost the cut's
@@ -2720,6 +2771,16 @@ function cutEndOf(c) {
   const len = c.info ? c.info.duration : NaN;
   const last = c.edit.cuts.reduce((m, r) => Math.max(m, Number(r.b) || 0), 0);
   const half = halfPictureOf(c);
+  const disc = /\.iso[\\/]|@\d+-\d+$/i.test(c.path);
+  // The end it came back with, not where a window that saw the recording
+  // longer (`seen`) has answered since: its walk ran the cut on to its own
+  // end, on a row whose `cutFrom` was handed back before that report came
+  // (taken out of the list, or its window's next open given up). Written as
+  // the old end still, the project opened again found the cut nowhere near
+  // it and did not run it on, and the tail written since went into the
+  // output.
+  const passed = from !== undefined && Number.isFinite(c.seen) && c.seen > from + half && !disc;
+  if (from !== undefined && !passed) return from;
   // Not where the window saw the recording longer (`seen`): it ran a cut to
   // the list's end on to its own as it opened, so one still ending there is
   // a cut made there, which `lastCutOn` keeps (`sawMore`). Written as
@@ -2727,8 +2788,7 @@ function cutEndOf(c) {
   // the end when opened again, over the grown part the window showed kept.
   // Not a title read out of an image or a disc's playlist, whose two
   // readings can stand a field apart (`seenOn`) and which nobody writes to.
-  const sawMore =
-    Number.isFinite(len) && Number.isFinite(c.seen) && c.seen > len + half && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path);
+  const sawMore = Number.isFinite(len) && Number.isFinite(c.seen) && c.seen > len + half && !disc;
   if (Number.isFinite(len) && len > 0 && Math.abs(last - len) <= half && !sawMore) return len;
   if (Number.isFinite(c.seen) && c.seen > 0 && !(c.seen <= len) && Math.abs(last - c.seen) <= half) return c.seen;
   return undefined;
@@ -4293,7 +4353,17 @@ el("droptarget").addEventListener("dblclick", (ev) => {
 /// run. Everything the recording itself answers for -- its index, its length,
 /// what a commercial detection found in it -- is the same file's answer and
 /// comes along, so a duplicate costs no pass over the disc.
-function duplicate(sources) {
+async function duplicate(sources) {
+  // Nor without a ✂ the editor is still waiting to make on one of them
+  // (`cutPendingId`): the copy was made of the edit before it, and nothing
+  // brought the cut to it afterwards. Waited for, which is a moment, and no
+  // longer than a save waits (`putProject`): the editor gives such a cut up
+  // after ten seconds.
+  if (sources.some((c) => c.id === cutPendingId)) {
+    const until = Date.now() + 11000;
+    await cutLandedNow(() => Date.now() > until);
+    sources = sources.filter((c) => clips.includes(c));
+  }
   const made = [];
   // Not a row whose edit is still on the outline's clock, waiting for its
   // walk to land in the editor (`walkOwedRow`): the walk landing moves the
@@ -4384,7 +4454,11 @@ function copyRow(src) {
 /// Nor one the window still waits on while the list has moved on to another
 /// row (`walkOwedRow`): its cuts are on the outline's clock until the walk
 /// lands there, and every part would have been given them (see `duplicate`).
-const divisible = (c) => c.state === "ready" && c !== editing && !c.walkOwed;
+/// Nor one whose ✂ the window still waits on (`cutPendingId`, a row switch
+/// waiting for it): the parts went without that cut, and the first part
+/// opened again in the wait was the window's visit of the whole row
+/// (`editor-stay`), whose report made it the whole recording again.
+const divisible = (c) => c.state === "ready" && c !== editing && !c.walkOwed && c.id !== cutPendingId;
 
 /// The last way a row was divided, so that a folder of recordings is
 /// divided alike without the box being filled in each time.
@@ -4746,8 +4820,9 @@ async function undivide(taken) {
   // Nor one the window still waits on while the list has moved on to
   // another row (`walkOwedRow`): its report as the walk lands comes after,
   // and on the first part it was taken as that row's edit -- the part's
-  // cuts over the edit put back, the row the first part again.
-  if ((editing && all.includes(editing)) || all.some((c) => c.walkOwed)) {
+  // cuts over the edit put back, the row the first part again. Nor one
+  // whose ✂ it waits on, for the same reason (`divisible`).
+  if ((editing && all.includes(editing)) || all.some((c) => c.walkOwed || c.id === cutPendingId)) {
     removed.push(taken);
     sayNote("list.undivideEditing");
     return;
@@ -4775,6 +4850,9 @@ async function undivide(taken) {
     // longer timeline (`sawMore` in `lastCutOn`), and the grown tail was
     // written under it.
     m.clip.seen = m.seen;
+    // Nor the end part 1's visit left on it for the list's walk
+    // (`cutFromBack`): a project saved now wrote that as this edit's end.
+    m.clip.cutFrom = undefined;
     m.clip.reencode = m.reencode;
     m.clip.posterSig = null;
     // Its last cut, where it ran to the end the row had when it was divided
@@ -4866,6 +4944,7 @@ async function remove(doomed, { undoable = true } = {}) {
       c.edit = visit.before;
       c.edited = visit.editedBefore;
       c.seen = visit.seenBefore;
+      c.cutFrom = undefined;
       // And the end the visit took off it (`cutFrom`: a saved cut to the
       // end), handed back as for the row on screen (`cutFromBack(leaving)`
       // below): left with the visit, the row came back from 削除を元に戻す
@@ -5023,10 +5102,31 @@ async function remove(doomed, { undoable = true } = {}) {
       await edit(stay);
       cutFromBack(leaving, from, true);
     } else {
+      const visit = { before, editedBefore, seenBefore, owedBack, playsOwed: !!leaving.playsOwed, cutFrom: from };
       editing = null;
       before = null;
       cutFromBack(leaving, from, true);
-      await invoke("close_editor");
+      // A ✂ on it still asking the stage (`editor-cutting`) lands first, onto
+      // the row 削除を元に戻す holds (`editor-state`): the window closed at
+      // once, the row came back without that Del. Within the bound a save
+      // gives it, the lanes going on meanwhile, and not where the walk is
+      // owed, whose cuts the question above has said are given up.
+      if (undoable && cutPendingId === leaving.id && !leaving.walkOwed) {
+        leftVisits.set(leaving.id, visit);
+        closingOn = leaving;
+        pump();
+        const until = Date.now() + 11000;
+        const was = leaving.edit;
+        await cutLandedNow(() => Date.now() > until);
+        if (closingOn === leaving) closingOn = null;
+        // The end it was saved with, judged by the edit that landed.
+        if (leaving.edit !== was && leaving !== editing) {
+          leaving.cutFrom = undefined;
+          cutFromBack(leaving, from, true);
+        }
+      }
+      // Unless a row was opened in it during that wait.
+      if (editing === null) await invoke("close_editor");
     }
   }
   pump();
@@ -10901,8 +11001,16 @@ async function writeJoined(list) {
 
 async function runExport() {
   if (exporting || starting) return;
+  // Before the button is painted (`startExport` clears it as well): after a
+  // run stopped, 出力中止 came up greyed, and stayed so while this one waited
+  // on a ✂ (`cutLandedNow`), with nothing left to press.
+  abort = false;
   starting = true;
   paintExportButton();
+  // What the state line says, for a 中止 that comes before anything is
+  // written: no summary follows to replace 中止します, which stood there
+  // over a run that had already turned back.
+  const said = el("out-state").textContent;
   try {
     await startExport();
   } catch (e) {
@@ -10925,6 +11033,7 @@ async function runExport() {
   } finally {
     starting = false;
     runOrder = null;
+    if (abort && el("out-state").textContent === t("out.aborting")) el("out-state").textContent = said;
     paintExportButton();
   }
 }
@@ -10969,6 +11078,30 @@ function imageIsRead(image) {
   );
 }
 
+/// A run's wait on a ✂ (`cutLandedNow`), said on the state line once it is a
+/// second long: which row it waits for, and that 出力中止 ends it. The line is
+/// put back as it was, unless something else -- 中止します -- is on it by then.
+async function cutLandedSaid(stop) {
+  const line = el("out-state");
+  const was = line.textContent;
+  const since = Date.now();
+  let said = was;
+  const say = (text) => {
+    if (text !== said && line.textContent === said) line.textContent = said = text;
+  };
+  try {
+    await cutLandedNow(() => {
+      if (stop()) return true;
+      if (Date.now() - since < 1000) return false;
+      const clip = byId(cutPendingId);
+      say(clip ? t("out.cutOwed", { name: clipLabel(clip) }) : was);
+      return false;
+    });
+  } finally {
+    say(was);
+  }
+}
+
 async function startExport() {
   // Cleared first, before any of the ways this can decline to start: a stop
   // left over from the run before -- a batch job stopped from its row --
@@ -10980,7 +11113,11 @@ async function startExport() {
   // makes it, so what the list holds is already what is on screen in there.
   // Except a ✂ still waiting on its stage (`cutLandedNow`), for as long as
   // 中止 is not pressed.
-  await cutLandedNow(() => abort);
+  await cutLandedSaid(() => abort);
+  // 中止 in that wait, before there was a read for it to stop (`rereading`):
+  // gone on from here, the run waited out a row being read again after its
+  // visit (`rechecks`), minutes on a share, with the button greyed.
+  if (abort) return;
   // Except a row's length, where its recording changed under it: read again
   // after a visit (`recheckLength`), which the run waits for.
   rereading = true;
@@ -11280,10 +11417,18 @@ async function startExport() {
   // from the other side: the disc pass is skipped -- a disc holds
   // recordings, and joining is the one thing it cannot do -- and the
   // summary, the bar and the folder are the run's either way.
-  if (joining() && list.length > 1) {
+  //
+  // A ✂ made since the run began, still waiting on the stage: waited for
+  // here as at the start (`cutLandedNow`), and at each row's turn below.
+  if (joining() && list.length > 1 && list.some((c) => c.id === cutPendingId)) await cutLandedSaid(() => abort);
+  if (abort) list.forEach((c) => (c.out = { state: "skipped", progress: 0, note: t("out.skipped") }));
+  else if (joining() && list.length > 1) {
     done = (await writeJoined(list)) ? list.length : 0;
   } else
   for (const [i, clip] of list.entries()) {
+    // A row opened while the one before it was written, its ✂ still waiting
+    // on the stage: written whole, it said 完了, and the cut landed after.
+    if (clip.id === cutPendingId) await cutLandedSaid(() => abort || clip.id !== cutPendingId);
     if (abort) {
       clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
       continue;
@@ -12548,12 +12693,6 @@ async function walkOwedNow(among = clips) {
   return walkOwedRow(among);
 }
 
-/// The row whose ✂ is still waiting on the editor's stage (`editor-cutting`),
-/// or null. A run started or a list put down in that wait took the row
-/// without the cut, which then landed in the editor and the list: the output
-/// kept the pictures the window showed cut.
-let cutPendingId = null;
-
 /// Until that ✂ has landed -- or the window has gone, or `stop` says so.
 /// A run waits as OK in the editor waits for it, until it lands or 中止 is
 /// pressed: the 10 s `cutLanded` in main.js gives is only how long a row
@@ -12576,7 +12715,11 @@ async function cutLandedNow(stop = () => false) {
     if (cutPendingId === null || !invoke || Date.now() - asked < 1000) continue;
     asked = Date.now();
     const was = cutPendingId;
-    if (!(await invoke("editor_up").catch(() => true)) && cutPendingId === was) cutPendingId = null;
+    if (!(await invoke("editor_up").catch(() => true)) && cutPendingId === was) {
+      cutPendingId = null;
+      // 分割, greyed for that row (`divisible`).
+      paintButtons();
+    }
   }
 }
 
@@ -12695,6 +12838,9 @@ async function saveProject(rename = false) {
   return writeProject(to);
 }
 
+/// Whether `askReplace` is waiting on a ✂.
+let replaceWaits = false;
+
 /// Whether it is all right to put the current list down.
 ///
 /// Only over work that is not on disc. A project opened, looked at and
@@ -12711,6 +12857,25 @@ async function askReplace(title = t("project.replaceTitle"), body = t("project.r
   if (exporting || starting) {
     sayNote("project.busyWriting");
     return false;
+  }
+  // Nor before a ✂ in the editor has landed (`cutLandedNow`): the list read
+  // as saved until it did, and was put down without the question, the cut
+  // going with the window. Within the bound a save gives it. Once for two
+  // presses in that wait, which put the question up twice; and not over a run
+  // started in it, which has taken this list by now.
+  if (cutPendingId !== null) {
+    if (replaceWaits) return false;
+    replaceWaits = true;
+    const until = Date.now() + 11000;
+    try {
+      await cutLandedNow(() => Date.now() > until);
+    } finally {
+      replaceWaits = false;
+    }
+    if (exporting || starting) {
+      sayNote("project.busyWriting");
+      return false;
+    }
   }
   if (!dirty()) return true;
   return dialog.ask(body, { title, kind: "warning" });

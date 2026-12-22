@@ -1795,11 +1795,24 @@ impl Reencoder {
     /// last still holds back (see `spill`), none of which is written until
     /// the next window opens. Not what has come out of the encoder, which
     /// holds a frame or two back.
+    ///
+    /// **And a packet still held to see what follows it** (`ahead` in
+    /// `take`), which the next window takes, with the silence before it,
+    /// before it is aligned. One frame back after a dropout of more than half
+    /// a second, right at a range's end, is held there: uncounted, the
+    /// dropout looked like a track that had run out, and the caller moved
+    /// every range after the next that much early, over sound already laid.
     pub fn laid_secs(&self) -> f64 {
         let out = f64::from(self.out_rate.max(1));
         let rate = f64::from(self.sample_rate.max(1));
+        let held = self
+            .ahead
+            .as_ref()
+            .and_then(|h| Some((self.stamped_at(&h.packet, &h.audio, h.start_time)?, h.window.1)))
+            .map_or(0, |(first, end)| (end.min(first + self.last_n) - self.next).max(0));
         ((self.fed - self.lead) as f64 + self.ready[0].len() as f64) / out
             + (self.pending[0].len() + self.stage[0].len()) as f64 / rate
+            + held as f64 / rate
     }
 
     /// Move what is waiting at the recording's rate over to the output's.
@@ -5088,5 +5101,56 @@ mod tests {
         for id in [ff::codec::Id::AAC, ff::codec::Id::AC3, ff::codec::Id::OPUS, ff::codec::Id::FLAC] {
             assert_eq!(undeclared_delay(id), 0);
         }
+    }
+
+    /// A frame held back at a window's end, after a dropout, is counted with
+    /// the silence it brings: a caller asking how short the window came out
+    /// is answered with what the next one opens after.
+    #[test]
+    fn a_frame_held_after_a_dropout_is_counted_as_laid() {
+        let mut params = ff::codec::Parameters::new();
+        // SAFETY: the parameters are this test's own.
+        unsafe {
+            let p = &mut *params.as_mut_ptr();
+            p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            p.codec_id = ff::ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE;
+            p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 as i32;
+            p.sample_rate = 48000;
+            ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+        }
+        let audio = AudioInfo {
+            stream_index: 0,
+            pid: 0,
+            language: None,
+            codec: "pcm_s16le".into(),
+            sample_rate: 48000,
+            channels: 1,
+            bits: 16,
+            time_base: 1.0 / 48000.0,
+            bit_rate: None,
+            said: None,
+        };
+        let mut re =
+            Reencoder::new(params, ff::codec::Id::PCM_S16LE, None, &audio, 1, 48000, 0, None).expect("a PCM track");
+        let packet = |at: i64| {
+            let mut p = ff::Packet::copy(&[1u8; 2048]);
+            p.set_pts(Some(at));
+            p.set_duration(1024);
+            p
+        };
+        let window = (0, 48000);
+        for i in 0..10 {
+            re.take(&packet(i * 1024), &audio, 0.0, window, Fades::NONE, None).unwrap();
+        }
+        assert_eq!((re.laid_secs() * 48000.0).round() as i64, 10240);
+        // 0.75 s of nothing, then one frame, which runs past the window.
+        re.take(&packet(47000), &audio, 0.0, window, Fades::NONE, None).unwrap();
+        assert!(re.ahead.is_some());
+        assert_eq!((re.laid_secs() * 48000.0).round() as i64, 48000);
+        // The next window lays it down, and is itself held to its place.
+        let next = (96000, 144000);
+        re.take(&packet(96000), &audio, 0.0, next, Fades::NONE, Some(1.0)).unwrap();
+        assert!(re.ahead.is_none());
+        assert_eq!((re.laid_secs() * 48000.0).round() as i64, 49024);
     }
 }

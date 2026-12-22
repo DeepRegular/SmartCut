@@ -77,6 +77,11 @@ pub enum What {
     /// their numbers mean look like pictures from two different cameras,
     /// because that is what they are.
     Colour,
+    /// How the container says the pictures are turned to be shown: a phone
+    /// held upright and the same phone held sideways store pictures of one
+    /// size, and differ in nothing but this. The file states one turn, the
+    /// master's.
+    Turn,
     /// One of the sound tracks, by position: the master's nth track against
     /// this clip's nth.
     Sound(usize, Sound),
@@ -145,6 +150,7 @@ impl What {
             What::Scan => "scan",
             What::Aspect => "aspect",
             What::Colour => "colour",
+            What::Turn => "turn",
             What::Sound(_, Sound::Codec) => "audioCodec",
             What::Sound(_, Sound::Rate) => "audioRate",
             What::Sound(_, Sound::Channels) => "audioChannels",
@@ -161,6 +167,7 @@ impl What {
             What::Scan => "scan",
             What::Aspect => "pixel aspect",
             What::Colour => "colour",
+            What::Turn => "rotation",
             What::Sound(_, Sound::Codec) => "audio codec",
             What::Sound(_, Sound::Rate) => "sample rate",
             What::Sound(_, Sound::Channels) => "channels",
@@ -300,6 +307,17 @@ fn video_mismatches(master: &VideoInfo, clip: &VideoInfo) -> Vec<Mismatch> {
             aspect(clip.sample_aspect_ratio),
         );
     }
+    // **How the pictures are turned is not in the pictures.** The container
+    // states it once for the whole track, and the output states the
+    // master's: a clip taken upright copied beside one taken sideways, both
+    // stored 1920x1080, played on its side from the join on, with nothing
+    // said. One that states none is not turned, which is what a player makes
+    // of it, so this is not one of the fields silence passes over.
+    say(
+        What::Turn,
+        master.shape.turn.to_string(),
+        clip.shape.turn.to_string(),
+    );
     out
 }
 
@@ -620,6 +638,7 @@ mod tests {
                 transfer: ff::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709 as i32,
                 matrix: ff::ffi::AVColorSpace::AVCOL_SPC_BT709 as i32,
                 range: 0,
+                turn: Default::default(),
             },
             pulldown: false,
             variable_rate: false,
@@ -780,6 +799,25 @@ mod tests {
         theirs.sample_aspect_ratio = 0.0;
         assert!(video_mismatches(&master, &theirs).is_empty());
         assert!(video_mismatches(&theirs, &master).is_empty());
+    }
+
+    /// Two clips off one phone, one held upright and one sideways, are one
+    /// size and one codec and not one shape: the file states one turn. A
+    /// clip turned as the master is, is copied beside it.
+    #[test]
+    fn a_turn_that_differs_is_a_difference() {
+        let upright = crate::blend::Turn::quarter(1);
+        let mut master = video();
+        let mut theirs = video();
+        theirs.shape.turn = upright;
+        for (m, t) in [(&master, &theirs), (&theirs, &master)] {
+            let found = video_mismatches(m, t);
+            assert_eq!(found.iter().map(|m| m.what).collect::<Vec<_>>(), vec![What::Turn]);
+            assert!(fit_of(&found, 1, 1).video);
+        }
+        assert_eq!(video_mismatches(&master, &theirs)[0].describe(), "rotation: 0° vs 90°");
+        master.shape.turn = upright;
+        assert!(video_mismatches(&master, &theirs).is_empty());
     }
 
     /// A scan read one way on one recording and the other way on the next is

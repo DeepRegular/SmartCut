@@ -191,6 +191,93 @@ else
   printf "  FAIL  %-26s %s\n" "big-endian PCM into .wav" "${codec:-no file}"; fail=$((fail+1))
 fi
 
+# Sound that is missing where a range ends, and a range lying in front of the
+# recording's first picture with no sound in it either: re-encoded, the ranges
+# after it are laid where the cut with pictures lays them. The first was
+# closed up (everything after it 1 s early), the second laid as 2 s of silence.
+S="$OUT/h264-whole.ts"
+ffmpeg -v error -y -i "$S" -c copy -copyts -muxdelay 0 -bsf:a "noise=drop='between(pts*tb,9.4,11.6)'" "$OUT/hole.ts"
+ffmpeg -v error -y -i "$S" -c copy -copyts -muxdelay 0 -bsf:v "noise=drop='lt(pts*tb,1.6)'" \
+  -bsf:a "noise=drop='lt(pts*tb,8)'" "$OUT/late.ts"
+for case in "hole 3-9 12-16" "late 0-1 6-10 12-16"; do
+  set -- $case
+  name=$1; shift
+  keep=(); for r in "$@"; do keep+=(--keep "$r"); done
+  rm -f "$OUT/$name.cut.mkv" "$OUT/$name.wav"
+  "$BIN" "$OUT/$name.ts" "${keep[@]}" -o "$OUT/$name.cut.mkv" >/dev/null 2>&1
+  "$BIN" "$OUT/$name.ts" "${keep[@]}" --sound-only -o "$OUT/$name.wav" >/dev/null 2>&1
+  want=$(frames "$OUT/$name.cut.mkv")
+  got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT/$name.wav" 2>/dev/null)
+  if [ "${want:-0}" -gt 200 ] && awk -v w="$want" -v g="${got:-0}" 'BEGIN { d = g - w / 30; exit !(d < 0.06 && d > -0.06) }'; then
+    printf "  ok    %-26s %s s, as the cut\n" "sound only, $name" "$got"; pass=$((pass+1))
+  else
+    printf "  FAIL  %-26s %s s for %s pictures\n" "sound only, $name" "${got:-none}" "${want:-no}"; fail=$((fail+1))
+  fi
+done
+
+# Copied, with a range wholly inside the missing stretch after one that ends in
+# it: the silence of both is kept, not the second's alone (0.7 s early).
+hole=(--keep 3-8.7 --keep 9-9.8 --keep 12-16)
+rm -f "$OUT/hole.cut.mkv" "$OUT/hole.aac.mka"
+"$BIN" "$OUT/hole.ts" "${hole[@]}" -o "$OUT/hole.cut.mkv" >/dev/null 2>&1
+"$BIN" "$OUT/hole.ts" "${hole[@]}" --sound-only -o "$OUT/hole.aac.mka" >/dev/null 2>&1
+want=$(frames "$OUT/hole.cut.mkv")
+got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT/hole.aac.mka" 2>/dev/null)
+if [ "${want:-0}" -gt 200 ] && awk -v w="$want" -v g="${got:-0}" 'BEGIN { d = g - w / 30; exit !(d < 0.06 && d > -0.06) }'; then
+  printf "  ok    %-26s %s s, as the cut\n" "sound only, hole copied" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s s for %s pictures\n" "sound only, hole copied" "${got:-none}" "${want:-no}"; fail=$((fail+1))
+fi
+
+# A clip of two ranges joined with a slide show, the slide show's shape: each
+# range ends on half a slide in the cut, and the file of its sound follows. In
+# whole slides, everything after them was 5 s late.
+ffmpeg -v error -y -f lavfi -i testsrc2=s=320x240:r=1/5:d=20 -f lavfi -i sine=440:r=48000:d=20 \
+  -c:v libx264 -preset ultrafast -g 1 -c:a aac -ac 2 "$OUT/slides.mp4"
+slides=(--keep 1-7.4 --keep 9-11.3 --join "$OUT/slides.mp4" --master 2)
+rm -f "$OUT/slides.cut.mkv" "$OUT/slides.wav"
+"$BIN" "$S" "${slides[@]}" -o "$OUT/slides.cut.mkv" >/dev/null 2>&1
+"$BIN" "$S" "${slides[@]}" --sound-only -o "$OUT/slides.wav" >/dev/null 2>&1
+want=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$OUT/slides.cut.mkv" 2>/dev/null | sort -n | tail -1)
+got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT/slides.wav" 2>/dev/null)
+if awk -v w="${want:-0}" -v g="${got:-0}" 'BEGIN { d = g - w - 5; exit !(w > 20 && d < 0.1 && d > -0.1) }'; then
+  printf "  ok    %-26s %s s, as the cut\n" "sound only, slides" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s s for slides up to %s\n" "sound only, slides" "${got:-none}" "${want:-none}"; fail=$((fail+1))
+fi
+
+# And a clip shorter than a slide, dissolved into after one: the crossing is a
+# whole slide and shows all of it, so nothing of its sound follows.
+ffmpeg -v error -y -i "$S" -t 3 -c copy "$OUT/short.ts"
+short=(--transition dissolve --transition-seconds 1 --join "$OUT/short.ts")
+rm -f "$OUT/short.cut.mkv" "$OUT/short.wav"
+"$BIN" "$OUT/slides.mp4" "${short[@]}" -o "$OUT/short.cut.mkv" >/dev/null 2>&1
+"$BIN" "$OUT/slides.mp4" "${short[@]}" --sound-only -o "$OUT/short.wav" >/dev/null 2>&1
+want=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$OUT/short.cut.mkv" 2>/dev/null | sort -n | tail -1)
+got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT/short.wav" 2>/dev/null)
+if awk -v w="${want:-0}" -v g="${got:-0}" 'BEGIN { d = g - w - 5; exit !(w > 10 && d < 0.1 && d > -0.1) }'; then
+  printf "  ok    %-26s %s s, as the cut\n" "sound only, short clip" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s s for slides up to %s\n" "sound only, short clip" "${got:-none}" "${want:-none}"; fail=$((fail+1))
+fi
+
+# And that clip between two slide shows. The second dissolve goes back for the
+# clip's last second (it was laid whole, 1 s or more too much), and a fade is
+# half a slide of its own (all after it was 2.5 s early).
+for kind in dissolve fade; do
+  between=(--transition "$kind" --transition-seconds 1 --join "$OUT/short.ts" --join "$OUT/slides.mp4")
+  rm -f "$OUT/between.cut.mkv" "$OUT/between.wav"
+  "$BIN" "$OUT/slides.mp4" "${between[@]}" -o "$OUT/between.cut.mkv" >/dev/null 2>&1
+  "$BIN" "$OUT/slides.mp4" "${between[@]}" --sound-only -o "$OUT/between.wav" >/dev/null 2>&1
+  want=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$OUT/between.cut.mkv" 2>/dev/null | sort -n | tail -1)
+  got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT/between.wav" 2>/dev/null)
+  if awk -v w="${want:-0}" -v g="${got:-0}" 'BEGIN { d = g - w - 5; exit !(w > 10 && d < 0.1 && d > -0.1) }'; then
+    printf "  ok    %-26s %s s, as the cut\n" "sound only, $kind twice" "$got"; pass=$((pass+1))
+  else
+    printf "  FAIL  %-26s %s s for slides up to %s\n" "sound only, $kind twice" "${got:-none}" "${want:-none}"; fail=$((fail+1))
+  fi
+done
+
 # --- a cut that keeps nothing ---------------------------------------------
 #
 # Cutting the whole of a recording away is a mistake, not a very short cut,

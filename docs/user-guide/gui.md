@@ -1120,13 +1120,16 @@ program deciding what the recording is for.
   Japanese on both — the language code alone does not tell them apart. So the row
   carries the broadcaster's own word for the track beside the code, `eng 英語` or
   `jpn 音声解説`, wherever the broadcast gave one.
-- **Captions can only be kept when writing a `.ts`.** A line already on screen
+- **A broadcast's captions and crawl can only be kept when writing a `.ts`, a
+  `.m2ts` or a BDAV disc.** A line already on screen
   where a kept range begins is put up again at its first frame, as the preview
   shows it. One still on screen where a range ends is not taken down there.
 - **The crawl is a track of its own, not part of the captions.** It belongs to
   the hour rather than to the programme — an earthquake warning is not a line of
   dialogue — so it is listed and switched separately. A 4K broadcast's subtitles,
   which are XML rather than ARIB characters, are a track of their own too.
+  A crawl still on screen where a range ends is taken down where the next one
+  begins, since the station's next may be hours away.
 - Data broadcasting is not a track this menu switches: it is one standing
   answer, in [the preferences](#output-settings), because it can only go into
   a `.ts`. Left off there, it appears here as `not carried`. For a recording off a disc, a
@@ -1542,6 +1545,14 @@ stopped and started inside a clip, the time no picture is written for (see
 long as the video would be. Up to 0.8.23 that time was written as silence,
 18.9 seconds of it at one seam.
 
+**It keeps time with the video.** Where a recording's pictures begin after its
+sound, as when the camera came on partway through a recorded call, the sound
+starts at the first picture, as it does in a video output. If that leaves out more
+than two seconds, the export screen says so. Where the sound begins after the
+pictures, silence is put in front of it. FLAC, DTS and a few others can hold no
+such silence; the export screen then says how late the sound starts. Choose
+`Linear PCM` as the **Audio codec** for a `.wav`, which always keeps the time.
+
 It belongs to the file output. Switch to the disc tab and the recordings are
 written with their pictures, whatever the container list says; the choice is
 still there when you switch back.
@@ -1702,6 +1713,8 @@ both passes, so it never stands still. A clip written onto a disc is the same.
 While it writes, that same button reads `Stop export`. Pressing it **finishes
 writing the clip currently in progress**, then stops. It never leaves a
 half-written file behind. While it writes, no project can be opened or started.
+A cut you made in the editor that is still being worked out is waited for before its
+recording is written; the state line says so, and `Stop export` ends the wait.
 
 A clip whose output would be the file of another recording in the list is not
 written, and its row says so. It happens when the output folder is another
@@ -1824,7 +1837,10 @@ else is copied at its own size, and says so.
 Nor for a clip that is not the master's shape in a joined run. Every frame of
 it is written afresh, so there are no seams to show: you get the representative
 frame with `Written afresh at the master's shape`, and the line underneath says
-what differs — the frame size, the rate, the codec, and the rest. **Which clips
+what differs — the frame size, the rate, the codec, and the rest. A phone's
+upright clip joined with one filmed sideways is such a clip too: the one that is
+not turned as the master is comes out the way up you see it, between black
+bars. **Which clips
 this will happen to, and what about each of them differs, is on the output
 settings screen before the run**: the count beside the master picker, and a
 line under it for each row that does not match.
@@ -1894,7 +1910,7 @@ effect as you make it.
 
 | Setting | What it does |
 |---|---|
-| **PageUp / PageDown** | What those keys do. Four answers — plain, `Shift`, `Ctrl`, `Shift+Ctrl` — each a number and a unit: **frames**, **seconds**, or **% a second, scrolling**. The first two are amounts, one per press. A percentage is a speed: a share of the fastest scroll here, which is sixty times the recording's own speed. 25 is fifteen times, so a second of holding covers fifteen seconds of the recording, whatever is open. Out of the box: 15 frames, 30 with `Shift`, 25% with `Ctrl` and 50% with both. A step of 0 is a key that does nothing |
+| **PageUp / PageDown** | What those keys do. Four answers — plain, `Shift`, `Ctrl`, `Shift+Ctrl` — each a number and a unit: **frames**, **seconds**, or **% of top scroll speed**. The first two are amounts, one per press. A percentage is a speed: a share of the fastest scroll here, which is sixty times the recording's own speed. 25 is fifteen times, so a second of holding covers fifteen seconds of the recording, whatever is open. Out of the box: 15 frames, 30 with `Shift`, 25% with `Ctrl` and 50% with both. A step of 0 is a key that does nothing |
 | **When more than one is there, read** | Which file is picked up when a recording has more than one of a `.keyframe`, a `.trim.avs` and a `.cm.json` beside it |
 | **Turn a detection into keyframes** | On out of the box. Off, a detection leaves the band and the sentence and nothing else, and ≡ → **Turn the detection into keyframes** places the marks. Where a mark file beside the recording was read, a detection is not marked whatever this says |
 | **Also find the short inserts (a channel's own ident)** | Off out of the box. Some subscription channels drop two to nine seconds of their own animated ident into a programme, where the terrestrial broadcast had its commercials; a break that short is not looked for otherwise. What finds one is the sound — an insert is cut in, so the programme's audio stops for it. **A programme's own full-screen caption card takes the corner just as thoroughly**, and some programmes lay one over silence: measured over twenty episodes of one such programme, about a quarter of what came out was a caption card. Only the cut editor's **Detect commercials** asks this; the clip list's own pass does not |
@@ -2089,7 +2105,7 @@ can quote it straight into a bug report.
 |---|---|
 | **Dropping a file does nothing** | Check the extension is one of `.ts` `.m2ts` `.mts` `.m2t` `.mp4` `.mkv` `.webm` `.mov` `.m4v` `.vob` `.mpg` `.mpeg` `.m2p`. Dropping a folder brings in the supported files inside it |
 | **"`Not connected to \\nas\rec`"** | Open that share in your file manager first. SmartCut does not mount anything itself |
-| **Captions are missing from the output** | Captions can only be kept when writing a `.ts`. Check the container in the output settings |
+| **Captions are missing from the output** | A broadcast's captions can only be kept when writing a `.ts`, a `.m2ts` or a BDAV disc. Check the container in the output settings |
 | **The editor's picture is coarse or slow to appear** | It is still being read. Once the reading finishes the preview is frame-accurate, and once the thumbnails are built the filmstrip fills completely ([Usable from the moment it opens](#usable-from-the-moment-it-opens)). The index is built once only |
 | **I want zero re-encoding** | Select the range and press `Snap to lossless`. If that still does not reach zero, this material cannot put the cut points on key frames |
 | **A run failed, or what it wrote looks wrong** | Press `Open run log` on the output screen and read what that run said. Attach the file to a bug report ([The run log](#the-run-log)) |

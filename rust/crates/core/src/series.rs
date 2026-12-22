@@ -354,7 +354,7 @@ fn without_block(name: &str) -> String {
 ///
 /// * `#3`, `＃03`, `#11-14`, `Season1#16` -- a hash and a digit.
 /// * `第7幕`, `第十九章`, `第08話` -- see [`EPISODE`] for what is a season.
-/// * `42話`, `最終話` -- the same without the `第`.
+/// * `42話`, `最終話` -- the same without the `第`; `全12話`, a whole run.
 /// * `(1)`, `（３２）` -- a number in brackets and nothing else in them, so
 ///   that `(2nd season)` stays.
 /// * `ep．６`, `EPISODE　24`.
@@ -373,6 +373,11 @@ fn before_episode(name: &str) -> String {
 fn episode_at(raw: &[char], folded: &[char], i: usize) -> bool {
     folded[i] == '#' && digit(folded, i + 1)
         || raw[i] == '第' && counted(raw, i + 1)
+        // A whole run sent in one go, `X 全12話一挙放送`: cut at the number
+        // alone, the disc was called `X 全`. Not the end of a word (`完全`).
+        || raw[i] == '全'
+            && (i == 0 || !raw[i - 1].is_alphanumeric())
+            && numbers(raw, i + 1).is_some_and(|n| raw.get(n) == Some(&'話'))
         || (digit(folded, i) || raw[i] == '最')
             && numbers(raw, i).is_some_and(|n| raw.get(n) == Some(&'話'))
         || folded[i] == '(' && bracketed_number(folded, i)
@@ -688,6 +693,8 @@ mod tests {
         assert_eq!(of("・＜アニメギルド＞灯台守の休日 #3"), "灯台守の休日");
         assert_eq!(of("[無][字]灯台守の休日 一挙放送 第13～24話"), "灯台守の休日 一挙放送");
         assert_eq!(of("灯台守の休日　１・２話"), "灯台守の休日");
+        assert_eq!(of("[字]『灯台守の休日』第2期 全12話一挙放送"), "『灯台守の休日』第2期");
+        assert_eq!(of("灯台守の休日 全１２話"), "灯台守の休日");
         assert_eq!(of("灯台守の休日 第1～2期"), "灯台守の休日 第1～2期");
         assert_eq!(of("▼＜アニメギルド＞灯台守の休日"), "灯台守の休日");
         // Brackets in front of the number are the series', behind it the

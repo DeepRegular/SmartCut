@@ -2179,9 +2179,13 @@ async function showFrame(t, keepStep = false) {
   // A move by hand stops a step still looking for the next picture
   // (`stepPicture`); a scrub's own ask, and the asks again for the playhead
   // where it stands (the walk or the pass landing, a language change), do not.
+  // And a scrub still waiting for the one before it to be answered
+  // (`scrubPending`), which is where the hand was sent before this: run after
+  // it, a J went back over the Home pressed since.
   if (!keepStep) {
     stepOwner = null;
     playheadMoves++;
+    scrubPending = null;
   }
   if (playing && t !== playhead) stopPlay();
   // A frame short of the end until the last picture is known, which is then
@@ -2218,7 +2222,7 @@ async function showFrame(t, keepStep = false) {
       const at = srcToOut(shot.time);
       const slack = Math.max(2 * coarseTick(), frame() * 1e-3);
       if (at !== null && join - at > slack && join - at < 0.9 * frame() && Math.abs(at - asked) < join - asked) {
-        playhead = outToSrc(asked);
+        if (scrubPending === null && dragging !== "seek" && !search) playhead = outToSrc(asked);
       } else {
         shot = null;
       }
@@ -2277,12 +2281,23 @@ async function showFrame(t, keepStep = false) {
     // as many words. `pointsArrived` asks again for the frame the pointer is
     // really on, and from there the two agree exactly.
     const exact = walked();
+    // Nor where the playhead has been put somewhere else since and that ask
+    // waits for the one before it (`scrubPending`): this picture is of the
+    // place it left. Taken back there until the waiting ask was made, the
+    // counter read the old place, and an O pressed there after a J marked it
+    // -- the pictures pass landing (`prepare` asks again for the playhead)
+    // while a jump's own read was slow.
+    // Nor under a drag along the timeline or a scroll, which move the
+    // playhead without an ask of their own: the picture of the press, coming
+    // while the hand held still somewhere else, took it back there and letting
+    // go left it there. Both ask again for where they end.
+    const here = scrubPending === null && dragging !== "seek" && !search;
     // Asked for a frame in the last few and answered with one further back:
     // that one is the last picture there is. See `tailSrc`. Where fields
     // repeat the frame holding an instant can begin up to three quarters of a
     // frame before it (`onFrame`), which is not a frame further back.
     const behind = frame() * (src.pulldown ? 0.8 : 0.5);
-    if (exact && tailSrc === null && !stillsOnGrid() && playhead - shot.time > behind &&
+    if (exact && here && tailSrc === null && !stillsOnGrid() && playhead - shot.time > behind &&
         src.duration - playhead < 3 * frame()) {
       tailSrc = shot.time;
       // The frame reel cached before this has cells past the last picture
@@ -2292,7 +2307,7 @@ async function showFrame(t, keepStep = false) {
     // Not back onto a still that began a frame or more before the instant
     // (`stillsOnGrid`): the frame asked for is that still, held.
     const stillHeld = stillsOnGrid() && playhead - shot.time >= frame() * 0.99;
-    if (exact && !stillHeld && srcToOut(shot.time) !== null) playhead = shot.time;
+    if (exact && here && !stillHeld && srcToOut(shot.time) !== null) playhead = shot.time;
     updateReadouts();
     draw();
     el("preview").src = shot.url;
@@ -5227,6 +5242,12 @@ function startPlay() {
     ? outRangeToSrc(round.from, round.b).map((r) => [r.a, r.b])
     : outputRanges();
   const from = round ? outToSrc(round.from) : playhead;
+  // A still on its way, and the step waiting behind it, are for a place this
+  // has left: the one took the playhead back when it came, the other is a
+  // hand on the playhead to `showFrame` and stopped the run. The stop asks
+  // for a picture of its own.
+  previewToken++;
+  scrubPending = null;
   setPlaying(true);
   // Redraw before the first picture arrives: the reel standing there was
   // drawn without a margin, and there is nowhere for it to slide.
@@ -5268,6 +5289,8 @@ function startPlay() {
     if (run !== playRun) return;
     el("status").textContent = tr("editor.playFailed", { e });
     setPlaying(false);
+    // The still put down above, which nothing has replaced.
+    showFrame(playhead, true);
   });
 }
 
@@ -5974,7 +5997,7 @@ async function ontoPicture(which, o, at) {
     jlog(`ontoPicture: ${e}`);
     return;
   }
-  if (src !== was || selGone || endAsking) return;
+  if (src !== was || selGone || endAsking === src) return;
   const p = srcToOut(pic);
   if (p === null) return;
   if (p === o) {
@@ -6010,6 +6033,9 @@ async function selEndExact() {
   const at = exactOut();
   if (at === null) return plain;
   const was = src;
+  // Not of another recording's pictures: see `engineOn`.
+  const others = () => engineOn !== null && engineOn !== was.path;
+  if (others()) return plain;
   const k = keeps.find((r) => at >= r.a - 1e-9 && at <= r.b + 1e-9);
   if (!k) return plain;
   let next;
@@ -6020,6 +6046,7 @@ async function selEndExact() {
     return src === was ? plain : undefined;
   }
   if (src !== was) return undefined;
+  if (others()) return plain;
   const end = k.at + (next === null || next >= k.b ? k.b : next) - k.a;
   return Math.min(Math.max(end, selB), outDur);
 }
@@ -7521,6 +7548,10 @@ function paintSourceInfo() {
 /// and the disc's is the answer when nobody has given one.
 /// Counts opens, so that one overtaken by the next can tell. See `openPath`.
 let openGen = 0;
+/// The recording the engine answers `preview` out of: the last one whose walk
+/// came back (`open_source`), which is the next row's while the row before
+/// it is still on screen. See `selEndExact`.
+let engineOn = null;
 /// The head a first visit's mark files were read on before the walk, while
 /// the walk's answer is still to come; null otherwise. See `recountEarly`.
 let recountHead = null;
@@ -7633,7 +7664,10 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     const exact = invoke("open_source", { path: picked, plays: playsDue ? plays : [] });
     // A failure has to be somebody's, or the promise is unhandled and the
     // window gets a console error instead of a message. Answered again below.
-    exact.catch(() => {});
+    exact.then(
+      () => (engineOn = picked),
+      () => {},
+    );
     const outline = await invoke("open_outline", { path: picked });
     if (overtaken()) return;
     // The disc's choice of tracks, when this is a first visit to a recording
@@ -7651,6 +7685,14 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
       }
       if (overtaken()) return;
     }
+    // A ✂ made on the row on screen while this one was on its way, still
+    // asking the stage: landed first, as a row switch waits for one made
+    // before it was asked for (the `editor-open` handler), and within the
+    // same bound. Replaced under it, the Del was gone.
+    if (cutting && showingLeft()) {
+      await cutsLanded();
+      if (overtaken()) return;
+    }
     // A report of the row on screen still waiting on its debounce (`sync`):
     // sent now, under that row, since from here `captureEdit` sends nothing
     // until this row is up, and a cut made in the last 150 ms of a hang was
@@ -7660,6 +7702,13 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
       syncTimer = null;
       const state = captureEdit();
       if (state && emit) emit("editor-state", state);
+    }
+    // And one that has not landed in that time: it cuts nothing now (`exactEnd`), and OK on this row
+    // must not wait for its answer, as where a row switch gives up on one
+    // (the `editor-open` handler).
+    if (cutting) {
+      cutting = null;
+      cutSaid();
     }
     src = outline;
     replaced = true;
@@ -8583,17 +8632,21 @@ el("snap").addEventListener("click", () => {
 
 /// One ✂ or 範囲外を削除 at a time while `selEndExact` asks the stage, and
 /// none at all if the selection or the cuts moved meanwhile.
-let endAsking = false;
+///
+/// The recording it is asking about (`src`), null where none is: a ✂ still
+/// asking a stage that never answers, on a row since left (`cutsLanded` gives
+/// up on it), kept every ✂ on the row after it from doing anything.
+let endAsking = null;
 async function exactEnd() {
-  if (endAsking) return undefined;
+  if (endAsking !== null && endAsking === src) return undefined;
   const was = [src, selA, selB, cuts];
-  endAsking = true;
+  endAsking = src;
   try {
     const b = await selEndExact();
     const same = [src, selA, selB, cuts].every((v, i) => v === was[i]);
     return same && !selGone ? b : undefined;
   } finally {
-    endAsking = false;
+    if (endAsking === was[0]) endAsking = null;
   }
 }
 
@@ -8616,11 +8669,12 @@ async function exactEnd() {
 /// can reach the last picture -- and `outDur` is past the last picture, not
 /// on it. Read as an end to cut up to, it would take the very frame the mark
 /// is sitting on. The start of the last picture is what the mark meant.
-async function cutSelection(inner) {
-  // Taken before the await below, after which `window.event` is gone and a
-  // Del during a settle was taken for the recording's own marks: no undo
-  // step, and counted as what the row arrived with (`remember`).
-  const hand = !!(window.event && window.event.isTrusted);
+///
+/// `hand` is taken before the await below, after which `window.event` is gone
+/// and a Del during a settle was taken for the recording's own marks: no undo
+/// step, and counted as what the row arrived with (`remember`). Handed in
+/// where the ✂ itself was queued (`askCut`).
+async function cutSelection(inner, hand = byHand()) {
   // A second Del straight after the first. The selection went with the
   // material; what IN and OUT were collapsed onto is the join, and taking
   // that would take the frames after it, which nobody chose.
@@ -8701,55 +8755,66 @@ function whileCutting(p) {
     tellHold();
     // And the list, whose run, batch and saved project would otherwise take
     // the row without the cut (`editor-cutting`, `cutLandedNow` in app.js).
-    if (!cutTold && emit && !leaving) {
-      cutTold = true;
-      emit("editor-cutting", { id: editId, pending: true });
+    // Under the row on screen, which `editId` is not while the next row's
+    // open hangs (`showingLeft`): told of the next one, the list wrote,
+    // copied or divided the row the ✂ is on without it.
+    if (cutTold === null && emit && !leaving) {
+      cutTold = showingLeft() ? shownId : editId;
+      emit("editor-cutting", { id: cutTold, pending: true });
     }
   }
   return p;
 }
 
-/// Whether the list has been told a ✂ is waiting (`whileCutting`).
-let cutTold = false;
+/// The row the list has been told a ✂ is waiting on (`whileCutting`), or
+/// null.
+let cutTold = null;
 /// The ✂ waits are over (landed, dropped or given up on): the list told,
 /// after the report that carries the cut -- sent now rather than after
 /// `sync`'s debounce, which a run started in that moment would not wait for.
 function cutSaid() {
-  if (!cutTold) return;
-  cutTold = false;
+  if (cutTold === null) return;
+  const id = cutTold;
+  cutTold = null;
   if (!emit) return;
+  let first = null;
   if (syncTimer && !leaving) {
     clearTimeout(syncTimer);
     syncTimer = null;
     const state = captureEdit();
-    if (state) emit("editor-state", state);
+    if (state) first = emit("editor-state", state);
   }
-  emit("editor-cutting", { id: editId, pending: false });
+  // Once the report is through: a row taken out of the list took no report
+  // of a ✂ it no longer waited for.
+  emitAfter(first, "editor-cutting", { id, pending: false });
+}
+
+/// Send the list `event` once `first`, the send before it, is through: two
+/// events sent in one breath can arrive the other way round (21 pairs of 150,
+/// measured). `first` may be null, for nothing to wait for.
+function emitAfter(first, event, payload) {
+  const send = () => emit(event, payload);
+  if (first) first.then(send, send);
+  else send();
 }
 
 /// The row a double-click in the list asked for while a row switch waits
-/// on a ✂ (`cutLanded` in the `editor-open` handler): the list is on that
+/// on a ✂ (`cutsLanded` in the `editor-open` handler): the list is on that
 /// row already, as in the walk's wait (`switchAsked`). See `cancelEdit`.
 let cutSwitch = null;
 
-/// Until the ✂ in `cutting` has landed, for a queued 取消 (`historyStep`;
-/// the cross, a row switch and キャンセル use `cutsLanded`) -- within
-/// reason: a stage that never answers (a share that stopped answering)
-/// leaves them to go on without the cut, as they did before, rather than a
-/// cross that does nothing and a row that never comes.
-function cutLanded() {
-  if (!cutting) return Promise.resolve();
-  return Promise.race([cutting.catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
-}
-
-/// `cutLanded` for what leaves the row -- a row switch, the cross, キャンセル
-/// -- which waits for every ✂ and every 取消 / やり直し queued behind it
-/// (`historyStep`), not only the ones in force when it began: a Ctrl+Z
-/// pressed after the next row was double-clicked was chained into a newer
-/// `cutting`, the switch went on as the ✂ landed, and the list was told the
-/// row was settled (`cutSaid`) with the cut the undo was about to take back
-/// -- a batch job or a saved project took it. Within the same 10 s in all.
-/// Not for `historyStep` itself, which is part of the chain it would wait on.
+/// Until the ✂ in `cutting` has landed, for what leaves the row -- a row
+/// switch, the cross, キャンセル -- within reason: a stage that never answers
+/// (a share that stopped answering) leaves them to go on without the cut, as
+/// they did before, rather than a cross that does nothing and a row that
+/// never comes.
+///
+/// Every ✂ and every 取消 / やり直し queued behind it (`historyStep`), not
+/// only the ones in force when it began: a Ctrl+Z pressed after the next row
+/// was double-clicked was chained into a newer `cutting`, the switch went on
+/// as the ✂ landed, and the list was told the row was settled (`cutSaid`)
+/// with the cut the undo was about to take back -- a batch job or a saved
+/// project took it. Within the same 10 s in all.
 async function cutsLanded() {
   const until = Date.now() + 10000;
   while (cutting && Date.now() < until) {
@@ -8761,11 +8826,30 @@ async function cutsLanded() {
   }
 }
 
-el("cut-range").addEventListener("click", () => whileCutting(cutSelection(false)));
-el("cut-outside").addEventListener("click", () => whileCutting(cutOutside()));
-async function cutOutside() {
-  // As `cutSelection`: before the await.
-  const hand = !!(window.event && window.event.isTrusted);
+/// Whether an input event is what is running now.
+const byHand = () => !!(window.event && window.event.isTrusted);
+
+/// How many 取消 / やり直し are queued behind a ✂ (`historyStep`).
+let stepsQueued = 0;
+
+/// ✂ or 範囲外を削除 (`run`). At once, except behind a 取消 or やり直し that is
+/// itself waiting on a ✂ (`historyStep`): then after it, on the selection it
+/// puts back. Taken at once there, it found the first ✂ still asking and
+/// did nothing (`exactEnd`): Del, Ctrl+Z, Del and OK on a phone recording
+/// closed without the cut.
+function askCut(run) {
+  const hand = byHand();
+  if (!stepsQueued || !cutting) {
+    whileCutting(run(hand));
+    return;
+  }
+  const was = src;
+  whileCutting(cutting.catch(() => {}).then(() => (src === was && !leaving ? run(hand) : undefined)));
+}
+
+el("cut-range").addEventListener("click", () => askCut((hand) => cutSelection(false, hand)));
+el("cut-outside").addEventListener("click", () => askCut((hand) => cutOutside(hand)));
+async function cutOutside(hand = byHand()) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
@@ -8796,6 +8880,10 @@ async function cutOutside() {
 /// it is taken: the cut landing replaces `undone`. Waited for in its turn
 /// by OK, the cross and a row switch (`whileCutting`), which would
 /// otherwise hand over the cut it is about to take back.
+///
+/// For as long as the ✂ takes, as OK waits for it. Given up on after 10 s,
+/// the step was the edit before the cut all the same -- three presses took
+/// back the cut before it -- and the ✂ then dropped itself.
 function historyStep(back) {
   const go = () => (back ? stepHistory(past, undone) : stepHistory(undone, past));
   if (!cutting) {
@@ -8803,8 +8891,10 @@ function historyStep(back) {
     return;
   }
   const was = src;
+  stepsQueued += 1;
   whileCutting(
-    cutLanded().then(() => {
+    cutting.catch(() => {}).then(() => {
+      stepsQueued -= 1;
       if (src === was && !leaving) go();
     }),
   );
@@ -9055,7 +9145,7 @@ window.addEventListener("keydown", (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key === "Delete") {
     ev.preventDefault();
     if (playing) stopPlay();
-    cutSelection(true);
+    askCut((hand) => cutSelection(true, hand));
     return;
   }
   // The mark files: H writes one, L reads one, and the modifier picks which
@@ -9193,7 +9283,7 @@ window.addEventListener("keydown", (ev) => {
   }
   if (ev.key === "Delete") {
     ev.preventDefault();
-    whileCutting(cutSelection(false));
+    askCut((hand) => cutSelection(false, hand));
     return;
   }
   if (ev.key === "Insert") {
@@ -10412,9 +10502,15 @@ el("editor-ok").addEventListener("click", async () => {
     const asked = opensAsked;
     const was = editId;
     const gen = openGen;
-    await cutting.catch(() => {});
+    // And what was queued behind it since (`historyStep`): a Ctrl+Z pressed
+    // while OK waited was left behind as the ✂ landed, and the window
+    // closed on the cut it was taking back. Not a ✂ on another row, come up
+    // in that wait.
+    for (let now = cutting; now; now = editId === was && openGen === gen ? cutting : null) {
+      await now.catch(() => {});
+    }
     // Another row double-clicked in that wait, come up once the open gave up
-    // on the stage (`cutLanded`, 10 s): the row somebody now wants, as below
+    // on the stage (`cutsLanded`, 10 s): the row somebody now wants, as below
     // (`editId !== about`). Taken for the row OK was about, it was handed
     // over and the window shut on it. And any open begun in that wait, the
     // same row asked for again after another among them: an open that no
@@ -10479,8 +10575,7 @@ el("editor-ok").addEventListener("click", async () => {
   // on, still owing its files (`filesDue`), which its next visit reads.
   const state = captureEdit(swapping && shownId !== null && shownId === about);
   if (state && emit) {
-    emit("editor-state", state);
-    emit("editor-ok", { id: state.id });
+    emitAfter(emit("editor-state", state), "editor-ok", { id: state.id });
   }
   // A moment for that to cross before the window goes. The list can send a
   // row in that moment -- the same one pressed again, or another -- and the
@@ -10523,10 +10618,11 @@ function cancelEdit(shown = showingLeft() ? shownId : null) {
   // not editing and nothing was put back -- the cut dropped here was written.
   // The same in a ✂'s wait (`cutSwitch`).
   const pend = walkWait && switchAsked !== null ? switchAsked : cutSwitch;
+  let back = null;
   if (emit && pend !== null && editId !== null && editId !== pend) {
-    emit("editor-back", { id: editId, failed: pend });
+    back = emit("editor-back", { id: editId, failed: pend });
   }
-  if (emit) emit("editor-cancel", { id: editId, shown });
+  if (emit) emitAfter(back, "editor-cancel", { id: editId, shown });
   setTimeout(() => invoke("close_editor"), 80);
 }
 
@@ -10621,12 +10717,17 @@ if (listen) {
     clearTimeout(syncTimer);
     syncTimer = null;
     const state = captureEdit();
-    if (state && emit) emit("editor-state", state);
+    // Through before the window is told to go (`emitAfter`), but the cross
+    // is answered even where it never is.
+    if (state && emit) {
+      const sent = emit("editor-state", state).catch(() => {});
+      await Promise.race([sent, new Promise((r) => setTimeout(r, 1000))]);
+    }
     invoke("close_editor");
   });
   hear("editor-open", async (ev) => {
-    const { id, path, name, side, saved, chapters, dropPids, plays } = ev.payload;
-    let { cm } = ev.payload;
+    const { id, path, name, side, chapters, dropPids, plays } = ev.payload;
+    let { cm, saved } = ev.payload;
     const asked = ++opensAsked;
     // A row sent while the window waits to close after OK: somebody wants
     // to edit, so it stays. On the row OK was pressed on, what OK handed over
@@ -10692,13 +10793,15 @@ if (listen) {
     // picture ends (`cutting`): this open replaced the recording under it,
     // and the cut was dropped -- a Del on a phone recording, then another
     // row double-clicked, left without it. Waited for as OK waits (within
-    // reason: `cutLanded`); a row asked for after this one in that wait is
+    // reason: `cutsLanded`); a row asked for after this one in that wait is
     // the one wanted.
     if (arriving && cutting) {
       cutSwitch = id;
       await cutsLanded();
-      if (cutSwitch === id) cutSwitch = null;
+      // One asked for since holds `cutSwitch` itself now -- the same row
+      // sent again (a detection landing on it) among them, still waiting.
       if (asked !== opensAsked) return;
+      cutSwitch = null;
       // キャンセル taken in that wait has thrown the visit away and said so
       // to the list (`cancelEdit`); the window is going.
       if (leaving) return;
@@ -10709,6 +10812,16 @@ if (listen) {
       // OK pressed on the row being left holds on to it by itself.
       cutting = null;
       cutSaid();
+      // The row on screen itself, asked for again while another's open hung
+      // (`showingLeft`): what the list sent with it is from before that ✂,
+      // and put up in its place the cut was gone from the row.
+      if (showingLeft() && shownId === id) {
+        const now = captureEdit();
+        if (now) {
+          const { shown: _shown, walkOwed: _owed, seen: _seen, outlineEnd: _end, ...edit } = now;
+          saved = edit;
+        }
+      }
       if (okClosing !== null) {
         if (!ev.payload.pressed) return;
         clearTimeout(okTimer);

@@ -589,6 +589,11 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
         return Err(failed(e.to_string()));
     }
     drop(out);
+    // The same wait for the disk as in `prepare`, and for an AppImage the last
+    // moment before it replaces the program.
+    if STOP.load(Ordering::SeqCst) {
+        return Err(failed(tr!("中止しました", "Stopped").into()));
+    }
     if done != found.size {
         return Err(failed(trf!(
             "ダウンロードしたファイルの大きさが違います（{} / {} バイト）",
@@ -673,6 +678,20 @@ fn prepare(k: &Kind, dir: &Path, file: &Path) -> Result<PathBuf, String> {
                     Err("the archive is not a SmartCut folder".to_string())
                 }
             });
+            // On the disk before it can be put in place: what was only just
+            // written is in memory for half a minute, while the renames of
+            // the swap, and the removal of the old folder at the next start,
+            // reach the disk in seconds. A power cut in between would leave a
+            // SmartCut of empty files and no old one.
+            let checked = checked.and_then(|top| on_disk(&[&unpacking]).map(|()| top).map_err(|e| e.to_string()));
+            // 中止 pressed since the last byte came: the disk can take a
+            // while, and the update was then "ready" all the same.
+            let checked = checked.and_then(|top| {
+                if STOP.load(Ordering::SeqCst) {
+                    return Err(tr!("中止しました", "Stopped").into());
+                }
+                Ok(top)
+            });
             let top = match checked {
                 Ok(top) => top,
                 Err(e) => {
@@ -751,7 +770,16 @@ fn unpack_tar(file: &Path, into: &Path) -> Result<(), String> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(f));
     archive.set_preserve_permissions(true);
     // `unpack` refuses an entry that would land outside `into`.
-    archive.unpack(into).map_err(|e| e.to_string())
+    // Its error names only the file it was writing: the reason (a full disk)
+    // is underneath, and goes first.
+    archive.unpack(into).map_err(|e| {
+        let mut why: &dyn std::error::Error = &e;
+        while let Some(under) = why.source() {
+            why = under;
+        }
+        let (why, what) = (why.to_string(), e.to_string());
+        if why == what { what } else { format!("{why}: {what}") }
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -770,6 +798,50 @@ fn unpack_zip(file: &Path, into: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn unpack_zip(_: &Path, _: &Path) -> Result<(), String> {
     Err("zip on Windows only".into())
+}
+
+/// Everything written under `these`, all on one file system, put on the disk.
+/// In one call for the whole file system: a commit for each of a tar.gz's 900
+/// files takes far longer on a hard disk. That call also answers with an
+/// error nobody has been told of yet about any other file there (a recording
+/// that did not fit), so where it fails the files are asked one by one, each for
+/// its own.
+#[cfg(target_os = "linux")]
+fn on_disk(these: &[&Path]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn syncfs(fd: i32) -> i32;
+    }
+    let Some(first) = these.first() else { return Ok(()) };
+    // SAFETY: a descriptor that is open across the call.
+    if std::fs::File::open(first).is_ok_and(|at| unsafe { syncfs(at.as_raw_fd()) } == 0) {
+        return Ok(());
+    }
+    these.iter().try_for_each(|p| each_on_disk(p))
+}
+
+/// `path`, or everything under it, one file at a time: the zip's dozen, or
+/// the tar.gz's where the one call failed. Opened for writing on Windows,
+/// which flushes no other handle; elsewhere a program that is running opens
+/// only for reading. One that will not open -- a virus scanner is reading it
+/// -- is passed over: it is whole, and only the wait for the disk is missed.
+fn each_on_disk(path: &Path) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            each_on_disk(&entry?.path())?;
+        }
+    } else if kind.is_file() {
+        if let Ok(file) = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(path) {
+            file.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_disk(these: &[&Path]) -> std::io::Result<()> {
+    these.iter().try_for_each(|p| each_on_disk(p))
 }
 
 /// Start again into the new version on the way out, once it has been put in
@@ -1044,6 +1116,13 @@ fn move_kept(from: &Path, to: &Path) -> std::io::Result<()> {
 /// where it is -- only ever a release's own name is removed.
 fn clear_aside(aside: &Path, root: &Path) {
     keep_theirs(aside, root);
+    // The new one on the disk before the old one goes: a release up to 0.9.17
+    // put it in place without waiting for that (see `prepare`).
+    let release: Vec<PathBuf> = TAR_TOP.iter().map(|t| root.join(t)).filter(|p| p.exists()).collect();
+    if let Err(e) = on_disk(&release.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
+        smartcut_core::log::line(&format!("update: {} left where it is: {e}", aside.display()));
+        return;
+    }
     if let Ok(entries) = std::fs::read_dir(aside) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1144,6 +1223,7 @@ fn swap_files(dir: &Path, new: &Path) -> Result<(), String> {
 pub fn tidy(app: &tauri::AppHandle) {
     let Some(dir) = kind().staging(app) else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let mut old: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1154,7 +1234,8 @@ pub fn tidy(app: &tauri::AppHandle) {
             // into it after the swap -- a terminal whose folder was the one
             // put aside writes `./smartcut-cli ... -o cut.ts` there.
             if let Kind::LinuxTar { root } = kind() {
-                clear_aside(&path, root);
+                keep_theirs(&path, root);
+                old.push(path);
             } else if swaps {
                 // The zip's: only the files the release replaced.
                 let _ = std::fs::remove_dir_all(&path);
@@ -1194,17 +1275,20 @@ pub fn tidy(app: &tauri::AppHandle) {
                     // This very version waiting in `new`: a swap cut short
                     // between its two renames (a power cut) left there the
                     // tree it replaced, with the user's things still in it.
-                    // Put aside as any old tree is, not thrown away.
+                    // Put aside as any old tree is, not thrown away. An older
+                    // version too: a newer release may have been unpacked
+                    // over the folder by hand since.
                     if let (Kind::LinuxTar { root }, Some(v), Ok(top)) = (kind(), v, only_folder(&path)) {
-                        if v == current() {
-                            let old = aside(&dir);
-                            if std::fs::rename(&top, &old).is_err() {
+                        if v <= current() {
+                            let put = aside(&dir);
+                            if std::fs::rename(&top, &put).is_err() {
                                 // Not thrown away with `new` either: tried
                                 // again at the next start.
                                 smartcut_core::log::line(&format!("update: {} left where it is", top.display()));
                                 continue;
                             }
-                            clear_aside(&old, root);
+                            keep_theirs(&put, root);
+                            old.push(put);
                         }
                     }
                     let _ = std::fs::remove_dir_all(&path);
@@ -1244,6 +1328,19 @@ pub fn tidy(app: &tauri::AppHandle) {
                 }
             }
         }
+    }
+    // Off this thread, which has yet to put the window up: the disk may have
+    // gigabytes of somebody else's to write first (a recording being copied),
+    // and the program looked as if it had not started. Cut short by a quit,
+    // it is taken up again at the next start.
+    if let (false, Kind::LinuxTar { root }) = (old.is_empty(), kind()) {
+        std::thread::spawn(move || {
+            for path in &old {
+                clear_aside(path, root);
+            }
+            let _ = std::fs::remove_dir(&dir);
+        });
+        return;
     }
     // Nothing left in it: not left lying about beside somebody's AppImage.
     let _ = std::fs::remove_dir(&dir);
@@ -1428,6 +1525,8 @@ mod tests {
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("a.dll"), "new").unwrap();
         std::fs::write(new.join("b.dll"), "added").unwrap();
+        on_disk(&[&new]).unwrap();
+        each_on_disk(&dir).unwrap();
         swap_files(&dir, &new).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.dll")).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(dir.join("b.dll")).unwrap(), "added");

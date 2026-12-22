@@ -274,6 +274,31 @@ pub fn waited(payload: &[u8], elapsed: f64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A crawl's payload holding one statement, `text`, as data group `id`: the
+/// shape a broadcast sends one in, shown until the next.
+pub(crate) fn packed(identifier: u8, id: u8, text: &[u8]) -> Vec<u8> {
+    let long = |n: usize| [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+    // Free running (`TMD` 0), then the loop of data units and its one unit.
+    let mut body = vec![0x3F];
+    body.extend_from_slice(&long(text.len() + 5));
+    body.extend_from_slice(&[0x1F, 0x20]);
+    body.extend_from_slice(&long(text.len()));
+    body.extend_from_slice(text);
+    let mut group = vec![id << 2, 0, 0, (body.len() >> 8) as u8, body.len() as u8];
+    group.extend_from_slice(&body);
+    let crc = crc16(&group);
+    group.extend_from_slice(&crc.to_be_bytes());
+    let mut out = vec![identifier, 0xFF, 0xF0];
+    out.extend_from_slice(&group);
+    out
+}
+
+/// A crawl's statement that clears the plane and writes nothing, as data
+/// group `id`.
+pub(crate) fn clear(id: u8) -> Vec<u8> {
+    packed(0x81, id, &[0x0C])
+}
+
 /// The CRC a caption data group ends with: CRC-16-CCITT, from zero, over the
 /// group's header and data.
 fn crc16(bytes: &[u8]) -> u16 {

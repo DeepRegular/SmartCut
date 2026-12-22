@@ -170,7 +170,7 @@ impl Seam<'_> {
             take_before,
             take_after,
             overlaps,
-            kind: self.transition.kind,
+            kind: self.master().video.shape.turn.stored(self.transition.kind),
             easing: self.transition.easing,
         }
     }
@@ -370,8 +370,12 @@ struct Rescale {
 /// than the master's is converted to the master's, as the cut converts it,
 /// and a standard-definition reel joined onto a high-definition master was
 /// shown in other colours from the ones the file has. `None` converts none.
+///
+/// `turn` is what the cut turns the reel by to stand in the master's file
+/// ([`crate::blend::Turn::within`]), bars and all.
 fn reshape(
     frame: &ff::frame::Video,
+    turn: Option<crate::blend::Turn>,
     (w, h): (u32, u32),
     master: Option<&crate::VideoInfo>,
     rescale: &mut Option<Rescale>,
@@ -380,6 +384,10 @@ fn reshape(
     // ([`crate::blend::palette_as_rgba`]).
     let looked_up = crate::blend::palette_as_rgba(frame);
     let frame = looked_up.as_ref().unwrap_or(frame);
+    let stood = turn
+        .map(|turn| crate::blend::stood(frame, turn, f64::from(w) / f64::from(h.max(1))))
+        .transpose()?;
+    let frame = stood.as_ref().unwrap_or(frame);
     // Every picture brought to studio levels, whatever range it was in. The
     // two clips at a seam can be in different ranges -- that is one of the
     // reasons a clip is written afresh -- and a dissolve or a wipe mixes
@@ -510,7 +518,8 @@ fn overlay_of(
     match transition.overlay.as_deref() {
         None => Ok(None),
         Some(path) => {
-            crate::blend::read_laid_in(path, shape.0, shape.1, SHAPE, false, matrix).map(Some)
+            crate::blend::read_laid_in(path, shape.0, shape.1, SHAPE, false, matrix, master.shape.turn)
+                .map(Some)
         }
     }
 }
@@ -664,6 +673,8 @@ struct Reader<'s> {
     shape: (u32, u32),
     /// The recording the joined file takes its shape from; see [`reshape`].
     master: &'s crate::VideoInfo,
+    /// How the clip is turned to stand in that file; see [`reshape`].
+    turn: Option<crate::blend::Turn>,
     /// How far after an instant a picture may arrive and still be the one on
     /// screen at it. See [`on_screen_slack`].
     slack: f64,
@@ -814,6 +825,7 @@ impl<'s> Reader<'s> {
             rescale: None,
             shape,
             master,
+            turn: src.video.shape.turn.within(master.shape.turn),
             slack: on_screen_slack(in_tb, step),
             spent: false,
             drained: false,
@@ -957,7 +969,7 @@ impl<'s> Reader<'s> {
                     continue;
                 }
                 self.first.get_or_insert(t);
-                let shaped = reshape(&frame, self.shape, Some(self.master), &mut self.rescale)?;
+                let shaped = reshape(&frame, self.turn, self.shape, Some(self.master), &mut self.rescale)?;
                 return Ok(Some((t, shaped)));
             }
             // The decoder told the stream is over, which is not the same as
@@ -999,7 +1011,7 @@ impl<'s> Reader<'s> {
                     }
                     self.first.get_or_insert(t);
                     let shaped =
-                        reshape(&frame, self.shape, Some(self.master), &mut self.rescale)?;
+                        reshape(&frame, self.turn, self.shape, Some(self.master), &mut self.rescale)?;
                     self.queued.push_back((t, shaped));
                 }
                 self.decoder.flush();
@@ -1375,9 +1387,9 @@ mod tests {
             f
         };
         let mut rescale = None;
-        let out = reshape(&picture(0, true), (16, 8), None, &mut rescale).unwrap();
+        let out = reshape(&picture(0, true), None, (16, 8), None, &mut rescale).unwrap();
         assert_eq!(out.data(0)[0], 16);
-        let out = reshape(&picture(16, false), (16, 8), None, &mut rescale).unwrap();
+        let out = reshape(&picture(16, false), None, (16, 8), None, &mut rescale).unwrap();
         assert_eq!(out.data(0)[0], 16);
     }
 }

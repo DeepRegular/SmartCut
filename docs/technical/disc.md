@@ -331,6 +331,23 @@ them: libav makes a stream in the order it first meets a packet of it, and a cap
 stream silent through its probe came after the crawl, which up to 0.8.44 then went
 first in the map and took the first caption PID of a `.m2ts`.
 
+**A crawl's packets carry no time.** They are sent as `private_stream_2`, a PES packet
+with no header, and a receiver puts a statement up as it arrives. Up to 0.9.17 the cut
+passed over every caption packet without a time, so a crawl was declared, counted as
+carried, and empty. Now each packet is given the decode time of the picture it was
+sent behind (`crawl::Timed`), in the preview as well, and is moved with the captions from
+there. The time only places the packet in the output: the muxer writes it back as
+`private_stream_2`, with none.
+
+What is up where a range opens, and was sent in the 30 s before it, is put up again
+there, with the management data that has to come before it, as for the captions. One
+thing differs. A caption still up where a range ends is left for the next statement to
+replace, seconds later. The next statement of a crawl can be hours away, so the line is
+taken down where the next range opens, by a statement that only clears the screen
+(`caption::clear`).
+
+`tests/run_crawl_tests.sh` checks this on synthetic material.
+
 ### A 4K subtitle's times are inside the document
 
 Two things about the TTML stream are unlike every other stream a cut moves.
