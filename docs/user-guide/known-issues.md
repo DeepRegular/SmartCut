@@ -109,6 +109,10 @@ where there is one. The release notes link here rather than listing these.
   of the editor's timeline runs on to the recording's real end, and a row whose
   re-read in the list stopped short is written short. Once the share is back,
   add the recording to the list again.
+- A recording that states a rotation (a phone held upright) is shown on its side
+  in the editor, the thumbnails and `--still`, and in the seam window where it is
+  the master clip. Output written to `.mp4`, `.mov` or `.mkv` plays the right way
+  up.
 - `--still` and `--preview` in the second half of a long still give the
   picture after it.
 - On recordings with reception damage, the start of a commercial break can be
