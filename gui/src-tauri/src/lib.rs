@@ -9408,6 +9408,17 @@ fn set_dirty(dirty: bool) {
     DIRTY.store(dirty, Ordering::Relaxed);
 }
 
+/// Whether this window is writing files, as the frontend last said: the
+/// list's run, or the batch tool's queue. Closed over one, it ended there
+/// with the file under the head half written, and nobody had been asked.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Told as a run starts and as it ends; see [`set_dirty`].
+#[tauri::command]
+fn set_running(running: bool) {
+    RUNNING.store(running, Ordering::Relaxed);
+}
+
 /// Close for good, once the question about unsaved work has been answered.
 ///
 /// The flag goes down first, or the close this asks for would be stopped by
@@ -9415,6 +9426,7 @@ fn set_dirty(dirty: bool) {
 #[tauri::command]
 fn quit(app: tauri::AppHandle) {
     DIRTY.store(false, Ordering::Relaxed);
+    RUNNING.store(false, Ordering::Relaxed);
     app.exit(0);
 }
 
@@ -11126,12 +11138,16 @@ pub fn run() {
                         let open_over = asker.state::<EditorUp>().0.load(Ordering::SeqCst)
                             || asker.state::<CrossUp>().0.load(Ordering::SeqCst);
                         let dirty = DIRTY.load(Ordering::Relaxed);
-                        if dirty || open_over {
+                        let running = RUNNING.load(Ordering::Relaxed);
+                        if dirty || open_over || running {
                             api.prevent_close();
-                            // True when the only reason is the other window:
-                            // the list itself is saved, and saying it is not
-                            // would send somebody to save it for nothing.
-                            let _ = asker.emit("close-requested", !dirty);
+                            // Each reason by itself: told the list is not
+                            // saved when it is, somebody would go and save it
+                            // for nothing.
+                            let _ = asker.emit(
+                                "close-requested",
+                                serde_json::json!({ "dirty": dirty, "over": open_over, "running": running }),
+                            );
                         }
                     }
                 });
@@ -11247,6 +11263,7 @@ pub fn run() {
             batch_touch,
             queued_job,
             set_dirty,
+            set_running,
             after_batch,
             batch_read,
             batch_write,

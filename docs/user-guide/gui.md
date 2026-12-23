@@ -1723,6 +1723,9 @@ half-written file behind. While it writes, no project can be opened or started.
 A cut you made in the editor that is still being worked out is waited for before its
 recording is written; the state line says so, and `Stop export` ends the wait.
 
+Closing the list window while it writes asks first. Quit then, and the current file is
+left unfinished and the rest are not written.
+
 A clip whose output would be the file of another recording in the list is not
 written, and its row says so. It happens when the output folder is another
 recording's folder and the prefix is empty, say: written anyway, that recording

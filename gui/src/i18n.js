@@ -81,6 +81,9 @@ const CATALOG = {
       "保存していない作業があります。保存せずに終了しますか？",
     "project.quitOverBody":
       "カット編集か継ぎ目の設定のウィンドウが開いています。そこで OK を押していない変更は、終了すると失われます。終了しますか？",
+    "project.quitRunBody":
+      "ファイルを書き出している途中です。終了すると、いまのファイルは書きかけで止まり、残りも書き出されません。",
+    "project.quitAsk": "終了しますか？",
     "project.quitOk": "終了する",
     "project.quitCancel": "キャンセル",
 
@@ -1732,6 +1735,9 @@ const CATALOG = {
     "project.quitBody": "There is work here that has not been saved. Quit without saving it?",
     "project.quitOverBody":
       "The cut editor or the seam window is still open. Changes there that have not been confirmed with OK will be lost. Quit anyway?",
+    "project.quitRunBody":
+      "Files are still being written. If you quit now, the current one is left unfinished and the rest are not written.",
+    "project.quitAsk": "Quit anyway?",
     "project.quitOk": "Quit",
     "project.quitCancel": "Cancel",
 

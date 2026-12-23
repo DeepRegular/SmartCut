@@ -10381,6 +10381,13 @@ function followJoin(head) {
 
 let exporting = false;
 let abort = false;
+
+/// Tell the backend whether files are being written, for the question the
+/// window's cross asks. `starting` stands from the press to the end of a run,
+/// and `batchRunning` over the opening of each job as well.
+function sayRunning() {
+  if (invoke) invoke("set_running", { running: starting || batchRunning }).catch(() => {});
+}
 /// The row being written, so a progress event can be told apart from a stale
 /// one belonging to the row before it.
 let writing = null;
@@ -11164,6 +11171,7 @@ async function runExport() {
   // on a ✂ (`cutLandedNow`), with nothing left to press.
   abort = false;
   starting = true;
+  sayRunning();
   paintExportButton();
   // What the state line says, for a 中止 that comes before anything is
   // written: no summary follows to replace 中止します, which stood there
@@ -11190,6 +11198,7 @@ async function runExport() {
     renderOutScreen();
   } finally {
     starting = false;
+    sayRunning();
     runOrder = null;
     if (abort && el("out-state").textContent === t("out.aborting")) el("out-state").textContent = said;
     paintExportButton();
@@ -13457,10 +13466,14 @@ async function loadProject(path, given = null, picked = false) {
 // been asked.
 if (listen) {
   listen("close-requested", async (ev) => {
-    // `true` when the list is saved and it is the cut editor or the seam
-    // window that is still open.
-    const body = ev.payload === true ? "project.quitOverBody" : "project.quitBody";
-    const go = await dialog.ask(t(body), {
+    const { dirty: unsaved, over, running } = ev.payload;
+    // The list saved, it is the cut editor or the seam window that is still
+    // open. A run is said first, over either of them.
+    const body = [
+      running ? t("project.quitRunBody") : "",
+      unsaved ? t("project.quitBody") : over ? t("project.quitOverBody") : t("project.quitAsk"),
+    ].filter(Boolean).join("\n\n");
+    const go = await dialog.ask(body, {
       title: t("project.quitTitle"),
       kind: "warning",
       okLabel: t("project.quitOk"),
@@ -15150,6 +15163,7 @@ async function runBatch() {
   if (batchRunning || exporting) return;
   cancelAfter();
   batchRunning = true;
+  sayRunning();
   batchStopped = false;
   // The clock on the running row moves between progress reports, and there
   // are none at all while a project is opening. The frame and the sentence
@@ -15190,6 +15204,7 @@ async function runBatch() {
     // two are together because a queue that said it was running with nothing
     // running is a queue whose バッチ開始 is switched off for good.
     batchRunning = false;
+    sayRunning();
     clearInterval(ticking);
   }
   show("batch");

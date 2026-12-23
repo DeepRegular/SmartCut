@@ -18766,7 +18766,7 @@ fn cut_into(
         let ext = Some(crate::carry::extension(output))
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| "file".to_string());
-        let refuse = |codec: &str, what: &str| -> anyhow::Error {
+        let refuse = |codec: &str, what: &str, mistimed: bool| -> anyhow::Error {
             let how = if family == "ts" {
                 "would be written as private data of no stated kind, which is a stream every \
                  player carries and none can read"
@@ -18776,6 +18776,9 @@ fn cut_into(
                 // the name that reaches here, whatever the recording called it.
                 "has no WAVE format tag for big-endian PCM, which is what linear PCM from a \
                  disc, or asked for with --audio-codec lpcm, is written as here"
+            } else if family == "avi" && mistimed {
+                "has no place for the time of a frame, and this sound would come back at the \
+                 wrong times, or with parts of it missing"
             } else if family == "avi" {
                 "has no WAVE format tag for it, which is how an AVI names its sound"
             } else if family == "asf" {
@@ -18826,7 +18829,7 @@ fn cut_into(
             )
         };
         if !crate::carry::holds(family, &src.video.codec) {
-            return Err(refuse(&src.video.codec, "pictures"));
+            return Err(refuse(&src.video.codec, "pictures", false));
         }
         // And where the codec alone does not answer it: a fourcc the
         // container reads the pictures by. See [`crate::carry::pictures_refused`].
@@ -18850,8 +18853,16 @@ fn cut_into(
                 setup.target
             };
             let codec = crate::carry::name_of(declared);
-            if !crate::carry::holds(family, &codec) {
-                return Err(refuse(&codec, "sound"));
+            // An AVI's by what the recording states about it as well, where
+            // the recording's own frames are what goes in.
+            let mistimed = family == "avi" && {
+                let own = (setup.mode != AudioMode::Reencode)
+                    .then(|| ictx.stream(setup.info.stream_index).map(|s| s.parameters()))
+                    .flatten();
+                crate::carry::avi_mistimes(&codec, own.as_ref())
+            };
+            if mistimed || !crate::carry::holds(family, &codec) {
+                return Err(refuse(&codec, "sound", mistimed));
             }
             // The one it refuses by the rate: "muxing mp3 at 11025hz is not
             // standard", and a bare "Invalid argument" to the caller.

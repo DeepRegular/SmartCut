@@ -36355,6 +36355,73 @@ def quit_in_waits_76(cfg, t):
 EXTRA.append(quit_in_waits_76)
 
 
+def _quit_answer(app, key):
+    """The quit question, whose buttons have names of their own and so no
+    mnemonic: Escape is キャンセル, and Tab and Return 終了する, the button
+    beside the one the question opens on. False when none came."""
+    try:
+        w = wait_for("the question", lambda: (app.dialogs() or [None])[0], 6, 0.2)
+    except Failure:
+        return False
+    time.sleep(0.5)
+    sh(f"xdotool windowactivate --sync {w} key --clearmodifiers {key}", app.env)
+    return True
+
+
+def quit_over_run_0920(cfg, t):
+    """The list window's cross while files are being written, the list saved:
+      a question naming the run; キャンセル lets the run finish with both
+      files whole; asked again after the run, none (the window closes);
+      and 終了する during a second run closes the program."""
+    with App(cfg, "quit_over_run_0920", clips(cfg)) as app:
+        app.to_list()
+        wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        app.save()
+        _slow52(app, "export", 4000)
+        app.s.click('button.tab[data-screen="out"]')
+        time.sleep(0.5)
+        app.s.click("#run-export")
+        time.sleep(1.5)
+        pid = app.gui_pid()
+        _cross_main76(app)
+        asked = _quit_answer(app, "Escape")
+        t.check("0920q the cross during a run asks", asked and app.gui_pid() == pid, f"asked {asked}")
+        wait_for("both files", lambda: len(os.listdir(app.out)) >= 2, 60, 0.5)
+        wait_for("the end of the run", lambda: app.s.js(
+            "return !document.getElementById('run-export').innerText.includes('中止')"), 60, 0.5)
+        time.sleep(1.0)
+        whole = {f: pictures(os.path.join(app.out, f)) for f in sorted(os.listdir(app.out))}
+        t.check("0920q the run asked about is finished", len(whole) == 2 and all(whole.values()), f"{whole}")
+        app.s.click("#run-export")
+        # A run over files already there puts its own question.
+        time.sleep(1.5)
+        for w in app.dialogs():
+            app.answer(True, 2)
+        time.sleep(1.0)
+        _cross_main76(app)
+        asked = _quit_answer(app, "Tab Return")
+        gone = True
+        try:
+            wait_for("the program to go", lambda: not app.gui_pid(), 10, 0.2)
+        except Failure:
+            gone = False
+        t.check("0920q quit answered during a run closes", asked and gone, f"asked {asked}, gone {gone}")
+    with App(cfg, "quit_over_run_0920i", clips(cfg)) as app:
+        app.to_list()
+        wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        app.save()
+        time.sleep(0.5)
+        _cross_main76(app)
+        try:
+            wait_for("the program to go", lambda: not app.gui_pid(), 10, 0.2)
+            t.check("0920q nothing being written, no question", True, "")
+        except Failure:
+            t.check("0920q nothing being written, no question", False, f"dialogs {len(app.dialogs())}")
+
+
+SCENARIOS.append(quit_over_run_0920)
+
+
 def quick_del_vfr_76(cfg, t):
     """(76th pass, waits; EXTRA.) An IN put down a little after a picture of
     a variable-rate recording begins -- (d) its tab dragged and let go, (i) I

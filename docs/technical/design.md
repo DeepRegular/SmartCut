@@ -655,7 +655,9 @@ Closing is the one part a page cannot do for itself. Rust keeps the answer in a 
 flag — told, never asked, the same way the language is — and the list window's
 `CloseRequested` calls `prevent_close` and emits `close-requested` when it is up. The
 frontend puts the question and calls `quit` if it is answered; cancelling answers it by
-doing nothing, which is why nothing is remembered about having asked.
+doing nothing, which is why nothing is remembered about having asked. The question goes up
+over an open cut editor or seam window too, and while files are being written (`RUNNING`,
+told the same way): closed then, the run ended there with a file half written.
 
 ### The output screen shows the frames that get re-encoded
 

@@ -205,7 +205,8 @@ them are the two things a queue is made of: `Add jobs`, which takes projects
 saved earlier, several at a time — **what it takes is a copy, and the queue
 runs the copy**, leaving the file you picked exactly as it was; and `Remove job`, which takes out the rows you
 have picked, with the `▾` on the end of it holding the two ways of doing that
-in bulk — `Remove the jobs already written` and `Remove all`.
+in bulk — `Remove the jobs already written` and `Remove all`. Closing the batch tool's
+window while it writes asks first.
 
 **Rows are picked the way they are picked on the input screen**: a click for
 that row, Ctrl for one more or one fewer, Shift for everything between here and
