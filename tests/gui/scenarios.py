@@ -35655,5 +35655,2019 @@ EXTRA.append(sound_alone_checked_75)
 # -- end of p3gui 75 --
 
 
+# -- tauri 76 --
+def second_track_checked_76(cfg, t):
+    """(76th pass, tauri.) One recording of two sound tracks of unlike length,
+    the first switched off in the editor, checked after the cut: the check has
+    to be of the track that was written. The second (1 kHz) runs 10 s of 20 in
+    one file, and in the other the first does. As sound alone and as .mkv, and
+    whole, with nothing switched off."""
+    d = os.path.join(cfg.work, "second76")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    def make(name, one, two):
+        args = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=20"]
+        for secs, hz in ((one, 440), (two, 1000)):
+            args += ["-f", "lavfi", "-i", f"sine=f={hz}:d={secs}:r=48000"]
+        subprocess.run(args + ["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-preset", "ultrafast",
+                               "-g", "25", "-c:a", "aac", os.path.join(d, name)], check=True)
+        return os.path.join(d, name)
+    short2, short1 = make("short2.mkv", 20, 10), make("short1.mkv", 10, 20)
+    off = {"cuts": [], "keyframes": [], "dropStreams": [1]}
+    try:
+        for container in ("sound", "mkv"):
+            clips = [{"path": short2, "edit": off}, {"path": short1, "edit": off}, {"path": short2}, {"path": short1}]
+            with App(cfg, f"second_track_checked_76_{container}", clips, {"container": container}) as app:
+                app.to_list()
+                wait_for("the rows read", lambda: all(_walked(app, n) for n in range(1, 5)), 120, 0.3)
+                app.s.js("const b = document.getElementById('pref-verify'); if (!b.checked) b.click();")
+                files = [f for f in app.export() if not f.endswith(".log")]
+                time.sleep(0.8)
+                notes = app.s.js("return [...document.querySelectorAll('#out-list > li .note')]"
+                                 ".map((n) => n.innerText + ' | ' + n.title)")
+                tones = [_tone75(f) for f in files]
+                _w74_drop(files)
+            for n, (what, note) in enumerate(zip(("the second alone, shorter", "the second alone, longer",
+                                                  "whole, the second shorter", "whole, the first shorter"), notes)):
+                t.check(f"76s {container}: {what}: checked OK, nothing to mind", "ベリファイ OK" in note and "注意" not in note, note)
+            t.check(f"76s {container}: four files", len(files) == 4 and len(notes) == 4, f"{tones} {notes}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+SCENARIOS.append(second_track_checked_76)
+# -- end of tauri 76 --
+
+
+# -- appjs 76 --
+def save_put_down_76(cfg, t):
+    """(76th pass, appjs, waits; EXTRA.) The list put down while a save of it
+    is still to come: (w) Ctrl+N with the editor open, its closing slow, and
+    Ctrl+S in that wait, which wrote the emptied list over the project; (n)
+    名前を付けて保存, its picker left up, Ctrl+N, and the picker then answered
+    with the name it offers, the project's own; (o) the same with another
+    project opened under the picker, which went over the first one's file.
+    Want: the project on disc still holds its recordings, the other its own."""
+    def xdo(app, *a):
+        subprocess.run(["xdotool", *a], env=app.env)
+
+    def fresh(app, old):
+        return wait_for("a picker", lambda: [d for d in app.dialogs() if d not in old], 15, 0.2)[0]
+
+    def front(app, win, *keys):
+        xdo(app, "windowactivate", "--sync", win)
+        time.sleep(0.5)
+        for k in keys:
+            xdo(app, "key", "--clearmodifiers", k)
+            time.sleep(0.8)
+
+    names = "return [...document.querySelectorAll('#cliplist > li .nm')].map((e) => e.innerText.trim())"
+    for tag in "wno":
+        with App(cfg, f"save_put_down_76{tag}", clips(cfg)) as app:
+            app.to_list()
+            wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+            want = _rows75(app.project)
+            other = os.path.join(app.dir, "other.scproj")
+            with open(other, "w") as f:
+                json.dump({"smartcut": 1, "settings": {"dir": app.out, "subfolder": ""},
+                           "clips": [{"path": cfg.b}, {"path": cfg.b}, {"path": cfg.b}]}, f)
+            info = {}
+            if tag == "w":
+                app.open_row(1, "a.ts")
+                time.sleep(2.0)
+                app.to_list()
+                _slow52(app, "close_editor", 4000)
+                app.s.keys("Control+n")
+                # The visit has put a `*` up: asked, and answered yes.
+                info["asked"] = app.answer(True, timeout=3)
+                wait_for("the list put down", lambda: app.rows() == 0, 5, 0.05)
+                app.s.keys("Control+s")
+                time.sleep(1.5)
+                info["held"], info["in the wait"] = _held52(app), _rows75(app.project)
+                time.sleep(4.0)
+            else:
+                pid = str(app.gui_pid())
+                main = [f[0] for f in (x.split(None, 4) for x in sh("wmctrl -lp", app.env).splitlines())
+                        if len(f) > 4 and f[2] == pid and "p.scproj" in f[4]][0]
+                app.s.js("document.getElementById('menu-save-as').click()")
+                picker = fresh(app, [])
+                time.sleep(1.0)
+                if tag == "n":
+                    front(app, main, "ctrl+n")
+                    wait_for("the new list", lambda: app.rows() == 0, 10, 0.2)
+                else:
+                    front(app, main, "ctrl+o")
+                    second = fresh(app, [picker])
+                    front(app, second, "ctrl+l", "ctrl+a")
+                    xdo(app, "type", "--delay", "30", other)
+                    time.sleep(1.0)
+                    xdo(app, "key", "Return")
+                    wait_for("the other project", lambda: app.rows() == 3, 15, 0.2)
+                front(app, picker, "Return")
+                # The picker's own question, whether to replace that file.
+                asked = [d for d in app.dialogs() if d != picker]
+                info["replace asked"] = bool(asked) and picker in app.dialogs()
+                if info["replace asked"]:
+                    front(app, asked[0], "Return")
+                time.sleep(2.0)
+                left = [d for d in app.dialogs() if d != picker]
+                info["asked again"] = bool(left)
+                info["first picker gone"] = picker not in app.dialogs()
+                for d in left:
+                    front(app, d, "Escape")
+                info["list"] = app.s.js(names)
+            info["file"] = _rows75(app.project)
+            info["other"] = _rows75(other)
+        t.check(f"76a{tag} a list put down with "
+                + {"w": "the editor slow to close, then Ctrl+S", "n": "its save picker up (新規作成)",
+                   "o": "its save picker up (another project opened)"}[tag] + ": the project keeps its recordings",
+                info["file"] == want and info["other"] == [os.path.basename(cfg.b)] * 3
+                and info.get("first picker gone", True), f"want {want}: {info}")
+
+
+EXTRA.append(save_put_down_76)
+
+
+def divide_crossing_76(cfg, t):
+    """(76th pass, appjs.) A row with a dissolve into the next one, divided in
+    three: the dissolve follows the last part, not every part (a joined file
+    lost its length at each division), and 分割を元に戻す gives it back to the
+    row."""
+    rows = [{"path": cfg.a, "after": {"kind": "dissolve", "seconds": 1}}, {"path": cfg.b}]
+    with App(cfg, "divide_crossing_76", rows) as app:
+        app.to_list()
+        app.s.click("#cliplist > li:nth-child(1) .nm")
+        wait_for("分割 to be offered", lambda: app.s.js(
+            "return !document.getElementById('divide-clip').disabled"), 60)
+        app.s.click("#divide-clip")
+        wait_for("the divide box", lambda: app.s.js("return !document.getElementById('divide').hidden"), 5)
+        app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                 "f.dispatchEvent(new Event('change'));"
+                 "const v = document.getElementById('divide-value'); v.value = '3';"
+                 "v.dispatchEvent(new Event('input'));")
+        wait_for("分割 to be pressable", lambda: app.s.js(
+            "return !document.getElementById('divide-ok').disabled"), 30)
+        app.s.click("#divide-ok")
+        wait_for("four rows", lambda: app.rows() == 4, 10)
+        kinds = [(c.get("after") or {}).get("kind") for c in app.save()["clips"]]
+        app.s.keys("Control+z")
+        wait_for("two rows", lambda: app.rows() == 2, 10)
+        time.sleep(0.5)
+        back = [(c.get("after") or {}).get("kind") for c in app.save()["clips"]]
+    t.check("76b a row with a dissolve divided in three: the last part has it, and undone the row",
+            kinds == [None, None, "dissolve", None] and back == ["dissolve", None], f"{kinds}, undone {back}")
+
+
+SCENARIOS.append(divide_crossing_76)
+
+
+def batch_pressed_twice_76(cfg, t):
+    """(76th pass, appjs; EXTRA.) バッチ開始 pressed twice, the queue's file
+    slow to read (0.8 s): one walk over the queue. Two opened the job twice,
+    the second over the run of the first."""
+    with App(cfg, "batch_pressed_twice_76", clips(cfg)) as app:
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        app.s.click("#enlist-export")
+        wait_for("the job", lambda: _w64_queue(app)["jobs"], 20, 0.3)
+        time.sleep(1.0)
+    with _W64Batch(cfg, "batch_pressed_twice_76b", app) as tool:
+        wait_for("バッチ開始", lambda: tool.s.js("return !document.getElementById('batch-go').disabled"), 30, 0.3)
+        time.sleep(2.0)
+        _slow52(tool, "batch_read", 800)
+        tool.s.js("const f = window.fetch; window.__opens76 = 0; window.fetch = function (u, o) {"
+                  " if (/read_project/.test(String(u))) window.__opens76 += 1; return f.call(window, u, o); };")
+        tool.s.js("document.getElementById('batch-go').click()")
+        time.sleep(0.4)
+        tool.s.js("document.getElementById('batch-go').click()")
+        files = lambda: [f for f in sorted(os.listdir(app.out)) if not f.endswith(".log")]
+        try:
+            wait_for("the batch's files", lambda: len(files()) == 2, 60, 0.5)
+        except Failure:
+            pass
+        time.sleep(5.0)
+        opens = tool.s.js("return window.__opens76")
+        said = tool.s.js("return document.getElementById('batch-list').innerText")
+    t.check("76c バッチ開始 pressed twice: the job is opened once and written",
+            opens == 1 and len(files()) == 2, f"opened {opens} times, {files()}, {said!r}")
+
+
+EXTRA.append(batch_pressed_twice_76)
+
+
+def clear_all_asked_76(cfg, t):
+    """(76th pass, appjs; EXTRA.) すべて削除 asked about one job, another
+    registered into the queue while the question stands, then はい: the one
+    asked about goes, and the new one -- its file the only copy of its list --
+    stays. It went as well, file and all."""
+    with App(cfg, "clear_all_asked_76", clips(cfg)) as app:
+        app.to_list()
+        app.s.click('button.tab[data-screen="out"]')
+        app.s.click("#enlist-export")
+        q = wait_for("the job", lambda: (lambda q: q if q["jobs"] else None)(_w64_queue(app)), 20, 0.3)
+        time.sleep(1.0)
+    first = q["jobs"][0]["path"]
+    second = os.path.join(os.path.dirname(first), "second76.scproj")
+    qpath = [os.path.join(p, "batch.json") for p, _, fs in os.walk(app.env["XDG_CONFIG_HOME"]) if "batch.json" in fs][0]
+    rows = "return document.querySelectorAll('#batch-list > li').length"
+    with _W64Batch(cfg, "clear_all_asked_76b", app) as tool:
+        wait_for("the job in the tool", lambda: tool.s.js(rows) == 1, 30, 0.3)
+        tool.s.js("document.getElementById('batch-clear-all').click()")
+        wait_for("the question", tool.dialogs, 15, 0.2)
+        shutil.copyfile(first, second)
+        body = json.load(open(qpath))
+        body["jobs"].append({**body["jobs"][0], "path": second, "label": "second76", "born": "second76"})
+        with open(qpath + ".t", "w") as f:
+            json.dump(body, f)
+        os.replace(qpath + ".t", qpath)
+        wait_for("both in the tool", lambda: tool.s.js(rows) == 2, 15, 0.3)
+        tool.answer(True)
+        time.sleep(3.0)
+        left = [os.path.basename(j["path"]) for j in json.load(open(qpath))["jobs"]]
+        info = (left, os.path.exists(first), os.path.exists(second))
+    t.check("76d すべて削除 takes the jobs it asked about, not one registered since",
+            info == (["second76.scproj"], False, True), f"{info}")
+
+
+EXTRA.append(clear_all_asked_76)
+# -- end of appjs 76 --
+
+
+# -- mainjs 76 --
+def _marked76(app):
+    """The two frame numbers the selection line gives."""
+    n = re.findall(r"\d+", app.s.js("return document.getElementById('selection').textContent"))
+    return int(n[0]), int(n[1])
+
+
+def _track76(app):
+    """`at(frame)` on the timeline, as the pointer's place on the pixel that is
+    between a tenth and four tenths past that picture or one a little after."""
+    x, y, w, all_ = app.s.js(
+        "const r = document.getElementById('track').getBoundingClientRect();"
+        "return [r.x, r.y + 22, r.width, 0]")
+    frames = app.state()["frames"]
+
+    def at(frame):
+        for px in range(int(x + w * frame / frames), int(x + w)):
+            f = (px - x) / w * frames
+            if f > frame and 0.12 < f % 1 < 0.42:
+                return {"x": px, "y": int(y)}
+        raise Failure("no such pixel")
+    return at
+
+
+def ends_between_pictures_76(cfg, t):
+    """(76th pass, mainjs.) IN and OUT put down between two pictures: a tab
+    dragged along the timeline, I and O straight after a press on it with the
+    stage 1.2 s late, and I and O while ▶▶ runs. Want: what ✂ takes is the
+    pictures the selection line names, as J to those two numbers and Del."""
+    move = {"type": "pointerMove", "duration": 60, "origin": "viewport"}
+    down, up = {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}
+    pause = {"type": "pause", "duration": 200}
+    for v in ([os.environ["ENDS_ON"]] if os.environ.get("ENDS_ON") else [cfg.a, cfg.b]):
+        name = os.path.basename(v)
+        with App(cfg, f"ends_between_pictures_76_{name[0]}", [{"path": v}]) as app:
+            app.open_row(1, name)
+            _walk_landed(app)
+            time.sleep(1.5)
+
+            def drag():
+                app.goto(50)
+                app.s.keys("i")
+                app.goto(150)
+                app.s.keys("o")
+                time.sleep(0.5)
+                at = _track76(app)
+                for frm, to in ((50, 100), (150, 200)):
+                    _pointer74(app, [{**move, **at(frm)}, down, pause, {**move, **at(to)}, pause, up])
+                    time.sleep(0.4)
+
+            def press():
+                at = _track76(app)
+                _slow52(app, "preview", 1200)
+                for frame, key in ((300, "i"), (400, "o")):
+                    _pointer74(app, [{**move, **at(frame)}, down, pause, up])
+                    app.s.keys(key)
+                    time.sleep(1.5)
+                _slow52(app, "preview", 0)
+
+            def scroll():
+                app.goto(60)
+                app.s.click("#fast-fwd")
+                time.sleep(0.5)
+                app.s.keys("i")
+                time.sleep(0.8)
+                app.s.keys("o")
+                time.sleep(0.2)
+                app.goto(30)
+
+            for what, put in (("a tab dragged", drag), ("a press, then the key", press), ("the key under ▶▶", scroll)):
+                put()
+                a, b = _marked76(app)
+                app.to_editor()
+                whole = app.state()["frames"]
+                app.s.keys("Delete")
+                wait_for("the cut", lambda: app.state()["frames"] != whole, 10)
+                left = app.state()["frames"]
+                time.sleep(0.6)
+                got = cuts_of(app.save(), 1)
+                app.to_editor()
+                app.s.keys("Control+z")
+                wait_for("the cut taken back", lambda: app.state()["frames"] == whole, 10)
+                app.cut(a, b)
+                time.sleep(0.6)
+                want = cuts_of(app.save(), 1)
+                app.to_editor()
+                app.s.keys("Control+z")
+                wait_for("the cut taken back", lambda: app.state()["frames"] == whole, 10)
+                off = [round((g - w) * 30000 / 1001, 3) for g, w in zip(got[0], want[0])] if got and want else None
+                t.check(f"76m {name}, {what}: ✂ takes the pictures the line names",
+                        off is not None and max(map(abs, off)) < 0.06 and left == whole - (b - a + 1),
+                        f"named {a}-{b}, {off} pictures off J's, {whole} -> {left}")
+
+
+SCENARIOS.append(ends_between_pictures_76)
+
+
+def tab_drag_vfr_76(cfg, t):
+    """(76th pass, mainjs.) The same on a variable-rate recording, where only
+    the stage knows the pictures: the IN and the OUT tab dragged and let go.
+    The first two seconds of hold.mp4 come at 30 a second."""
+    v = _hold_mp4(cfg)
+    move = {"type": "pointerMove", "duration": 60, "origin": "viewport"}
+    down, up = {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}
+    pause = {"type": "pause", "duration": 200}
+    with App(cfg, "tab_drag_vfr_76", [{"path": v}]) as app:
+        _w72_open(app)
+        x, y, w = app.s.js(
+            "const r = document.getElementById('track').getBoundingClientRect(); return [r.x, r.y + 22, r.width]")
+        length = 11.0
+        _jump_text(app, "0:00:00.10")
+        app.s.keys("i")
+        _jump_text(app, "0:00:01.80")
+        app.s.keys("o")
+        time.sleep(0.8)
+        for frm, to in ((0.10, 0.52), (1.80, 1.42)):
+            _pointer74(app, [{**move, "x": int(x + w * frm / length), "y": int(y)}, down, pause,
+                             {**move, "x": int(x + w * to / length), "y": int(y)}, pause, up])
+            time.sleep(1.2)
+        app.s.keys("Delete")
+        time.sleep(2.0)
+        got = cuts_of(app.save(), 1)
+    off = [round(e * 30 - round(e * 30), 3) for e in got[0]] if got else None
+    t.check("76v a tab let go on a variable-rate recording is on a picture",
+            off is not None and max(map(abs, off)) < 0.06 and 0.3 < got[0][0] < 0.8 and 1.2 < got[0][1] < 1.7,
+            f"{got}, {off} pictures off")
+
+
+SCENARIOS.append(tab_drag_vfr_76)
+
+
+def scroll_gives_way_76(cfg, t):
+    """(76th pass, mainjs.) Two things moving the playhead at once: the
+    strip's right drag begun while playing (each picture played took the
+    playhead back), and Home while ▶▶ runs (it was carried on from the head).
+    And ループ over a selection stays inside it, the counter with the stage."""
+    with App(cfg, "scroll_gives_way_76", clips(cfg)) as app:
+        app.open_row(1, "a.ts")
+        _walk_landed(app)
+        time.sleep(1.5)
+        x, y, w, h = app.s.js(
+            "const r = document.getElementById('strip').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]")
+        app.goto(0)
+        app.s.keys(" ")
+        time.sleep(1.0)
+        was = app.state()["at"]
+        _pointer74(app, [{"type": "pointerMove", "duration": 0, "origin": "viewport",
+                          "x": int(x + w * 0.8), "y": int(y + h / 2)},
+                         {"type": "pointerDown", "button": 2}, {"type": "pause", "duration": 800},
+                         {"type": "pointerUp", "button": 2}])
+        now = app.state()["at"]
+        # The driver's button-up says it is the left one; the hand's does not.
+        app.s.js("window.dispatchEvent(new MouseEvent('mouseup', { button: 2 }))")
+        time.sleep(0.6)
+        ends = [app.state()["at"]]
+        time.sleep(0.8)
+        ends.append(app.state()["at"])
+        t.check("76g a right drag on the strip while playing scrolls, and the playback is down",
+                now - was > 150 and ends[0] == ends[1], f"{was} -> {now}, then {ends}")
+        app.goto(60)
+        app.s.click("#fast-fwd")
+        time.sleep(0.5)
+        app.s.keys("Home")
+        time.sleep(0.8)
+        t.check("76g Home while ▶▶ runs stays at the head", app.state()["at"] == 0, f"{app.state()['at']}")
+        app.goto(100)
+        app.s.keys("i")
+        app.goto(130)
+        app.s.keys("o")
+        app.s.click("#loop")
+        app.s.keys(" ")
+        time.sleep(0.8)
+        seen = []
+        for _ in range(25):
+            seen.append(app.state()["at"])
+            time.sleep(0.1)
+        app.s.keys("k")
+        app.s.keys(" ")
+        time.sleep(1.0)
+        st = app.s.js("return [document.getElementById('ovl-frame').textContent, document.getElementById('counter').innerText]")
+        app.s.click("#loop")
+        t.check("76g ループ stays in the selection and comes round, the counter with the picture",
+                min(seen) >= 100 and max(seen) <= 131 and any(b < a for a, b in zip(seen, seen[1:]))
+                and st[1].replace(",", "").find(st[0]) >= 0 and app.state()["keys"] not in ("", "0"),
+                f"{seen} {st} {app.state()['keys']}")
+
+
+SCENARIOS.append(scroll_gives_way_76)
+def escape_twice_told_76(cfg, t):
+    """(76th pass, mainjs.) A cut, Escape and 破棄 with the editor's messages
+    900 ms on their way, and Escape again 0.3 s later, the window still up
+    while it waits for them: the question came up a second time over a visit
+    already thrown away. Want: no question, the window gone, the row uncut."""
+    with App(cfg, "escape_twice_told_76", [{"path": cfg.a}]) as app:
+        app.open_row(1, "a.ts")
+        app.cut(60, 89)
+        time.sleep(0.6)
+        _emit75(app, "*", 900)
+        app.s.keys("Escape")
+        asked = app.answer(True, timeout=5)
+        time.sleep(0.3)
+        try:
+            app.s.keys("Escape")
+            pressed = True
+        except Exception:  # noqa: BLE001 -- gone already
+            pressed = False
+        again = app.answer(True, timeout=1)
+        app.gone(15)
+        time.sleep(0.5)
+        left = cuts_of(app.save(), 1)
+    t.check("76n Escape again while the window waits to close asks nothing", asked and pressed and not again and left == [],
+            f"asked {asked}, pressed again {pressed}, asked again {again}, row {left}")
+
+
+SCENARIOS.append(escape_twice_told_76)
+# -- end of mainjs 76 --
+
+
+# -- waits 76 --
+_GATE76 = (
+    # A command of the page's kept back until it is let go (`_gate76`): a
+    # stage or a disc that is dead for as long as the scenario wants it.
+    "if (!window.__fgate76) { window.__fgate76 = window.fetch; window.__gated76 = {}; window.__kept76 = [];"
+    "  window.fetch = function (u, o) {"
+    "    const m = /^ipc:\\/\\/localhost\\/([^?]+)/.exec(String(u));"
+    "    const go = () => window.__fgate76.call(window, u, o);"
+    "    if (!m || !window.__gated76[decodeURIComponent(m[1])]) return go();"
+    "    return new Promise((r) => window.__kept76.push(r)).then(go);"
+    "  };"
+    "}"
+    "window.__gated76[arguments[0]] = arguments[1];"
+    "if (arguments[2]) window.__kept76.splice(0).forEach((r) => r());"
+    "return window.__kept76.length;")
+
+
+def _gate76(app, cmd, on, free=False):
+    """Hold `cmd` from here on (`on`), or no longer; `free` lets the ones
+    held so far go. How many are still held."""
+    return app.s.js(_GATE76, cmd, on, free)
+
+
+def _dead_cut76(app):
+    """IN 0.5, OUT 1.0 on hold.mp4 and Del with the stage dead from O on; the
+    asks after these are answered again."""
+    _jump_text(app, "0:00:00.50")
+    app.s.keys("i")
+    _jump_text(app, "0:00:01.00")
+    _h58_settle(app, 1.0)
+    _gate76(app, "preview", True)
+    app.s.keys("o")
+    time.sleep(0.3)
+    app.s.keys("Delete")
+    time.sleep(0.3)
+
+
+def ok_row_cancel_76(cfg, t):
+    """(76th pass, waits; EXTRA.) Del on a variable-rate row with the stage
+    dead, OK, and row 2 double-clicked in OK's wait: it comes up once the
+    switch has given the stage up (10 s). A cut there, Escape and 破棄, and
+    the dead stage answers while that window waits to be through with its
+    messages (900 ms each here): OK, still waiting on row 1's ✂, then sent
+    row 2's state behind the cancel, and the cut thrown away was back.
+    Want: row 2 has no cut; and the status line, once row 2 is up, does not go
+    on saying that the window closes when the cut is done."""
+    v = _hold_mp4(cfg)
+    with App(cfg, "ok_row_cancel_76", [{"path": v}, {"path": cfg.a}]) as app:
+        app.to_list()
+        wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        info = {"variable": _w72_open(app)}
+        _dead_cut76(app)
+        app.ok()
+        time.sleep(0.8)
+        info["waiting"] = app.state()["status"]
+        app.open_row(2, "", wait=False)
+        app.to_editor()
+        info["kept"] = _gate76(app, "preview", False)
+        t0 = time.time()
+        app.editor_ready("a.ts", 40)
+        info["row 2 up after"] = round(time.time() - t0, 1)
+        _walk_landed(app)
+        time.sleep(1.5)
+        info["said on row 2"] = app.state()["status"]
+        app.cut(60, 89)
+        time.sleep(0.8)
+        _emit75(app, "*", 900)
+        app.s.keys("Escape")
+        info["asked"] = app.answer(True, timeout=5)
+        try:
+            info["let go"] = _gate76(app, "preview", False, True)
+            info["in time"] = True
+        except Exception as e:  # noqa: BLE001 -- the window had gone
+            info["in time"] = f"{e}"[:80]
+        app.gone(20)
+        time.sleep(1.0)
+        p = app.save()
+        left, one = cuts_of(p, 2), cuts_of(p, 1)
+    info["row 1"] = fmt(one)
+    t.check("76wa a cut thrown away stays away when an OK left waiting on the row before is answered",
+            info["variable"] and info["asked"] and info["in time"] is True and left == [],
+            f"row 2 {fmt(left)}; {info}")
+    t.check("76wb the row come up in OK's wait is not said to be closing",
+            info["waiting"] != "" and info["said on row 2"] != info["waiting"], f"{info}")
+
+
+EXTRA.append(ok_row_cancel_76)
+
+
+def _says76(app):
+    """Everything the list window's note lines say."""
+    return app.s.js("return [...document.querySelectorAll('[id*=note], [id*=state], [id*=status], .note')]"
+                    ".map((e) => e.innerText.trim()).filter((s) => s && s.length < 300)")
+
+
+def save_fails_new_76(cfg, t):
+    """(76th pass, waits; EXTRA.) Ctrl+S and then Ctrl+N, and the save
+      (f) fails 2 s later: the project's folder has gone read-only;
+      (n) never comes back.
+    Want: the question all the same, いいえ keeps the list, and a Ctrl+S once
+    the folder takes files again writes it."""
+    for tag in "fn":
+        with App(cfg, f"save_fails_new_76{tag}", clips(cfg)) as app:
+            app.to_list()
+            wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+            app.s.click("#cliplist > li:nth-child(1) .nm")
+            app.s.keys("Delete")
+            wait_for("the row gone", lambda: app.rows() == 1, 20, 0.1)
+            time.sleep(0.5)
+            info = {}
+            before = _rows75(app.project)
+            if tag == "f":
+                _slow52(app, "write_project", 2000)
+            else:
+                _gate76(app, "write_project", True)
+            app.s.keys("Control+s")
+            time.sleep(0.4)
+            # Neither the folder nor the file to be written: as a disc gone
+            # read-only.
+            if tag == "f":
+                os.chmod(app.project, 0o444)
+                os.chmod(app.dir, 0o555)
+            try:
+                t0 = time.time()
+                app.s.keys("Control+n")
+                time.sleep(1.0)
+                info["said in the wait"] = _says76(app)
+                wait_for("the question", app.dialogs, 25, 0.2)
+                info["asked after"] = round(time.time() - t0, 1)
+                info["said"] = _says76(app)
+                info["no"] = app.answer(False, timeout=5)
+                time.sleep(0.5)
+                info["rows"] = app.rows()
+            finally:
+                if tag == "f":
+                    os.chmod(app.dir, 0o755)
+                    os.chmod(app.project, 0o644)
+            if tag == "f":
+                _slow52(app, "write_project", 0)
+            else:
+                _gate76(app, "write_project", False)
+            info["on disc"] = _rows75(app.project)
+            app.to_list()
+            app.s.keys("Control+s")
+            time.sleep(1.5)
+            info["after Ctrl+S"] = _rows75(app.project)
+        t.check(f"76w{tag} a list put down while its save "
+                + ("fails" if tag == "f" else "never ends") + ": asked, kept, and saved the next time",
+                info.get("no") and info["rows"] == 1 and info["on disc"] == before
+                and info["after Ctrl+S"] == ["b.mkv"], f"{info}")
+
+
+EXTRA.append(save_fails_new_76)
+
+
+def _cross_main76(app):
+    """The list window's own cross, as the window manager gives it."""
+    pid = str(app.gui_pid())
+    for line in sh("wmctrl -lp", app.env).splitlines():
+        f = line.split(None, 4)
+        if len(f) > 4 and f[2] == pid and f[4].endswith("SmartCut"):
+            subprocess.run(["wmctrl", "-i", "-c", f[0]], env=app.env)
+            return
+    raise Failure("no list window to close by its cross")
+
+
+def quit_in_waits_76(cfg, t):
+    """(76th pass, waits; EXTRA.) The list window's cross pressed, and the
+    question it puts up answered キャンセル (Escape),
+      (r) between the two rows of a run, the list saved;
+      (c) while a run waits for a ✂ the stage never answers;
+      (s) while a save is on a slow disc.
+    Want: a question each time, the program still up after it, and what was
+    under way brought to its end."""
+    v = _hold_mp4(cfg)
+    for tag in "rcs":
+        rows = [{"path": v}, {"path": cfg.a}] if tag == "c" else clips(cfg)
+        with App(cfg, f"quit_in_waits_76{tag}", rows) as app:
+            app.to_list()
+            wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+            pid, info = app.gui_pid(), {}
+            if tag == "r":
+                app.save()
+                _slow52(app, "export", 6000)
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(0.5)
+                app.s.click("#run-export")
+                wait_for("the first file", lambda: len(os.listdir(app.out)) >= 1, 60, 0.2)
+                time.sleep(1.0)
+            elif tag == "c":
+                info["variable"] = _w72_open(app)
+                _dead_cut76(app)
+                app.to_list()
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(0.5)
+                app.s.click("#run-export")
+                time.sleep(2.5)
+                info["said"] = _says76(app)
+            else:
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                app.s.keys("Delete")
+                wait_for("the row gone", lambda: app.rows() == 1, 20, 0.1)
+                _slow52(app, "write_project", 5000)
+                app.s.keys("Control+s")
+                time.sleep(0.6)
+            _cross_main76(app)
+            try:
+                w = wait_for("the question", lambda: (app.dialogs() or [None])[0], 6, 0.2)
+                info["asked"] = True
+                time.sleep(0.5)
+                sh(f"xdotool windowactivate --sync {w} key --clearmodifiers Escape", app.env)
+                time.sleep(1.0)
+            except Failure:
+                info["asked"] = False
+            info["up"] = app.gui_pid() == pid
+            if info["up"]:
+                app.to_list()
+                if tag == "r":
+                    time.sleep(15.0)
+                    info["state"] = _says76(app)
+                elif tag == "c":
+                    app.to_editor()
+                    _gate76(app, "preview", False, True)
+                    app.to_list()
+                    wait_for("both files", lambda: len(os.listdir(app.out)) >= 2, 60, 0.5)
+                    time.sleep(3.0)
+                else:
+                    time.sleep(6.0)
+                    info["file"] = _rows75(app.project)
+            info["files"] = {f: pictures(os.path.join(app.out, f)) for f in sorted(os.listdir(app.out))}
+            good = info["asked"] and info["up"]
+            if tag != "s":
+                good = good and len(info["files"]) == 2
+            else:
+                good = good and info["file"] == ["b.mkv"]
+        t.check(f"76wq{tag} the list window's cross while "
+                + {"r": "a run is between two rows", "c": "a run waits for a ✂", "s": "a save is on its way"}[tag]
+                + ": asked, and キャンセル loses nothing", good, f"{info}")
+
+
+EXTRA.append(quit_in_waits_76)
+
+
+def quick_del_vfr_76(cfg, t):
+    """(76th pass, waits; EXTRA.) An IN put down a little after a picture of
+    a variable-rate recording begins -- (d) its tab dragged and let go, (i) I
+    straight after a press on the timeline -- and Del 0.4 s later, with the
+    stage in time and with it 1 s late. Late, the ✂ asked its own question
+    over IN's, IN stayed where the pointer was, and the picture IN names was
+    kept. Want: as many pictures written as with the stage in time."""
+    v = _hold_mp4(cfg)
+    move = {"type": "pointerMove", "duration": 60, "origin": "viewport"}
+    down, up = {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}
+    pause = {"type": "pause", "duration": 200}
+    for tag in "di":
+        with App(cfg, f"quick_del_vfr_76{tag}", [{"path": v}]) as app:
+            info = {"variable": _w72_open(app)}
+            x, y, w = app.s.js(
+                "const r = document.getElementById('track').getBoundingClientRect(); return [r.x, r.y + 22, r.width]")
+
+            def one(px, late):
+                _jump_text(app, "0:00:00.10")
+                app.s.keys("i")
+                _jump_text(app, "0:00:01.50")
+                _h58_settle(app, 1.0)
+                app.s.keys("o")
+                time.sleep(1.0)
+                at = lambda n: {**move, "x": int(n), "y": int(y)}  # noqa: E731
+                _slow52(app, "preview", 1000 if late else 0)
+                if tag == "d":
+                    _pointer74(app, [at(x + w * 0.10 / 11.0), down, pause, at(px), pause, up])
+                else:
+                    _pointer74(app, [at(px), down, up])
+                    time.sleep(0.2)
+                    app.s.keys("i")
+                time.sleep(0.4)
+                app.s.keys("Delete")
+                time.sleep(5.0 if late else 2.0)
+                _slow52(app, "preview", 0)
+                got = cuts_of(app.save(), 1)
+                app.to_editor()
+                return got[0][0] if got else None
+
+            def undo():
+                app.s.keys("Control+z")
+                time.sleep(1.5)
+
+            px = int(x + w * 0.52 / 11.0)
+            for _ in range(8):
+                raw = one(px, True)
+                off = raw * 30 - round(raw * 30)
+                if 0.12 < off < 0.42 or abs(off) < 0.01:
+                    break
+                undo()
+                px += 1
+            info["IN, late"], info["of a picture off"] = raw, round(off, 3)
+            left = {}
+            for how in ("late", "in time"):
+                if how == "in time":
+                    app.to_editor()
+                    undo()
+                    info["IN, in time"] = one(px, False)
+                files = app.export()
+                left[how] = [pictures(f) for f in files]
+                _w74_drop(files)
+                app.to_list()
+                app.s.click('button.tab[data-screen="input"]')
+            info["pictures"] = left
+        t.check(f"76wd{tag} Del soon after an IN "
+                + ("tab let go" if tag == "d" else "put down on a press") + ", the stage late: the same pictures go",
+                info["variable"] and left["late"] == left["in time"] and left["late"] != [], f"{info}")
+
+
+EXTRA.append(quick_del_vfr_76)
+
+
+def constant_never_waits_76(cfg, t):
+    """(76th pass, waits.) An ordinary session on constant-rate rows -- cuts,
+    undo, redo, another row, OK -- never tells the list of a ✂ in waiting,
+    and OK is through at once."""
+    spy = ("if (!window.__spy76) { window.__spy76 = []; const f = window.fetch;"
+           "  window.fetch = function (u, o) {"
+           "    const s = decodeURIComponent(String(u)); let b = o && o.body;"
+           "    if (b && typeof b !== 'string') b = new TextDecoder().decode(b);"
+           "    if (s.includes('hold_editor_close') && /true/.test(b || '')) window.__spy76.push('held');"
+           "    if (/editor-cutting/.test(b || '')) window.__spy76.push('cutting');"
+           "    return f.call(window, u, o); }; }"
+           "return window.__spy76.splice(0);")
+    took, seen = {}, []
+    with App(cfg, "constant_never_waits_76", clips(cfg)) as app:
+        app.to_list()
+        wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        for n, name in ((1, "a.ts"), (2, "b.mkv")):
+            t0 = time.time()
+            app.open_row(n, name)
+            took[f"open {name}"] = round(time.time() - t0, 2)
+            _walk_landed(app)
+            time.sleep(1.0)
+            app.s.js(spy)
+            app.cut(100, 149)
+            app.cut(200, 229)
+            for key, want in (("Control+z", 550), ("Control+y", 520)):
+                app.s.keys(key)
+                wait_for(key, lambda: app.state()["frames"] == want, 10)
+            time.sleep(0.3)
+            seen += app.s.js(spy)
+        t0 = time.time()
+        app.ok()
+        app.gone()
+        took["ok"] = round(time.time() - t0, 2)
+        time.sleep(0.5)
+        p = app.save()
+        got = [len(cuts_of(p, n)) for n in (1, 2)]
+    t.check("76wo a constant-rate session waits for nothing", got == [2, 2] and "cutting" not in seen
+            and took["ok"] < 3, f"cuts {got}, told {seen}, seconds {took}")
+
+
+SCENARIOS.append(constant_never_waits_76)
+# -- end of waits 76 --
+
+
+# -- seen 76 --
+def _sn76_drag(app, frm, to):
+    """A tab of the selection taken hold of at x=`frm` and let go at x=`to`."""
+    y = app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22")
+    move = {"type": "pointerMove", "duration": 60, "origin": "viewport", "y": int(y)}
+    pause = {"type": "pause", "duration": 200}
+    _pointer74(app, [{**move, "x": int(frm)}, {"type": "pointerDown", "button": 0}, pause,
+                     {**move, "x": int(to)}, pause, {"type": "pointerUp", "button": 0}])
+
+
+def _sn76_edges(app):
+    return app.s.js("const r = document.getElementById('track').getBoundingClientRect();"
+                    "return [r.x, r.x + r.width, window.innerWidth]")
+
+
+def grown_tab_end_76(cfg, t):
+    """(76th pass, seen; EXTRA.) Ends put down by the tabs (`onCounted`) on
+    recordings still being written, read at 2/5 (200 of 500 pictures), grown
+    to 5/5 after OK, 出力開始. (e) the OUT tab dragged past the timeline's
+    end, Del; (n) let go a few pictures short of it, Del; (x) both dragged,
+    範囲外を削除; (s) O at the end of a ▶▶, Del; (h) as (e) on the outline of
+    a file grown to 3/5, the walk held till it is whole; (l) as (e) without
+    Del, OK, opened again once grown, Del. Want: the pictures the selection
+    line named are gone, the end of the timeline the recording's end however
+    far it has grown, and a cut short of it keeps the pictures after it."""
+    tags = [k for k in os.environ.get("TAGS76", "enxshl")]
+    x0, body, head, whole = _sn71_make(cfg, "gte76", "rec0")
+    d = os.path.dirname(x0)
+    rec = {}
+    for k in tags:
+        rec[k] = os.path.join(d, f"rec{k}.ts")
+        with open(rec[k], "wb") as o:
+            o.write(body[:head])
+    info, want = {k: {} for k in tags}, {}
+    try:
+        with App(cfg, "grown_tab_end_76", [{"path": rec[k]} for k in tags]) as app:
+            app.to_list()
+            wait_for("the reads", lambda: all(_walked(app, i + 1) for i in range(len(tags))), 400, 0.5)
+            for i, k in enumerate(tags):
+                name = f"rec{k}.ts"
+                if k == "h":
+                    _sn71_grow(rec[k], body, (len(body) * 3 // 5) // 188 * 188)
+                    # The editor has to be up before its walk can be held.
+                    app.open_row(1, f"rec{tags[0]}.ts")
+                    _walk_landed(app, 300)
+                    time.sleep(1.0)
+                    _slow52(app, "open_source", 15000)
+                    app.open_row(i + 1, name, wait=False)
+                    app.to_editor()
+                    wait_for("the outline", lambda: name in app.state()["title"] and app.state()["frames"], 60, 0.2)
+                    time.sleep(1.0)
+                else:
+                    app.open_row(i + 1, name)
+                    _walk_landed(app, 300)
+                    time.sleep(2.0)
+                n0 = app.state()["frames"]
+                app.goto(100)
+                app.s.keys("i")
+                app.goto(170)
+                app.s.keys("o")
+                time.sleep(0.4)
+                at = _track76(app)
+                _, right, wide = _sn76_edges(app)
+                if k == "s":
+                    app.goto(150)
+                    app.s.keys("i")
+                    app.goto(n0 - 40)
+                    app.s.click("#fast-fwd")
+                    time.sleep(4.0)
+                    app.s.keys("o")
+                    time.sleep(0.5)
+                else:
+                    _sn76_drag(app, at(100)["x"], at(40 if k == "x" else 150)["x"])
+                    time.sleep(0.4)
+                    _sn76_drag(app, at(170)["x"], at(150)["x"] if k == "x" else at(n0 - 6)["x"] if k == "n" else min(right + 25, wide - 2))
+                    time.sleep(0.4)
+                a, b = _marked76(app)
+                info[k].update(n0=n0, named=(a, b))
+                if k == "x":
+                    app.s.click("#cut-outside")
+                    want[k] = whole[a:b + 1]
+                elif k != "l":
+                    app.s.keys("Delete")
+                    want[k] = whole[:a] + (whole[b + 1:] if k == "n" else [])
+                time.sleep(0.6)
+                info[k]["left"] = app.state()["frames"]
+                if k == "h":
+                    _sn71_grow(rec[k], body, len(body))
+                app.ok()
+                app.gone(90)
+                time.sleep(1.0)
+                if k != "h":
+                    _sn71_grow(rec[k], body, len(body))
+                if k == "l":
+                    time.sleep(1.0)
+                    app.open_row(i + 1, name)
+                    _walk_landed(app, 300)
+                    time.sleep(2.0)
+                    a, b = _marked76(app)
+                    app.s.keys("Delete")
+                    time.sleep(0.6)
+                    info[k].update(again=(a, b), left=app.state()["frames"])
+                    want[k] = whole[:a] + whole[b + 1:]
+                    app.ok()
+                    app.gone(60)
+                    time.sleep(1.0)
+            p = app.save()
+            for i, k in enumerate(tags):
+                info[k]["cuts"], info[k]["cutEnd"] = cuts_of(p, i + 1), p["clips"][i].get("cutEnd")
+            got = _sn71_out(app, [f"rec{k}" for k in tags])
+        for k in tags:
+            g = got[f"rec{k}"]
+            t.check(f"76{k} an end put down by its tab on a growing recording", g == want[k],
+                    f"{info[k]}; got {_sn71_len(g)} want {len(want[k])}, "
+                    f"tail {g[-3:] if isinstance(g, list) else None} want {want[k][-3:]}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(grown_tab_end_76)
+
+
+def grown_tab_vfr_76(cfg, t):
+    """(76th pass, seen; EXTRA.) `grown_tab_end_76` on a variable-rate
+    recording, where a tab let go asks the stage for its picture
+    (`ontoPicture`), the stage LATE76 ms (400) late: the OUT tab (e) past the
+    end or (i, x) inside, then the IN tab, Del (x: 範囲外を削除) 250 ms later.
+    Grown after OK. Want: the cuts begin and end where a picture does, a cut
+    to the end is run on to the recording's, and the rest is written."""
+    late = int(os.environ.get("LATE76", "400"))
+    tags = [k for k in os.environ.get("TAGS76", "eix")]
+    x0, body, head, whole = _sn73_vfr_make(cfg, "gtv76", "rec0")
+    d = os.path.dirname(x0)
+    starts = [0.021333 + n / 25 + 0.6 * (n // 50) for n in range(len(whole))]
+    info, got = {k: {} for k in tags}, {}
+    try:
+        for k in tags:
+            with open(os.path.join(d, f"rec{k}.ts"), "wb") as o:
+                o.write(body[:head])
+        with App(cfg, "grown_tab_vfr_76", [{"path": os.path.join(d, f"rec{k}.ts")} for k in tags]) as app:
+            app.to_list()
+            wait_for("the reads", lambda: all(_walked(app, i + 1) for i in range(len(tags))), 400, 0.5)
+            for i, k in enumerate(tags):
+                app.open_row(i + 1, f"rec{k}", wait=False)
+                app.to_editor()
+                wait_for("the editor", lambda: f"rec{k}" in app.state()["title"], 120, 0.3)
+                _walk_landed(app, 300)
+                time.sleep(2.0)
+                app.s.keys("End")
+                _h58_settle(app, 1.0)
+                said = _sn73_counter(app)
+                m = re.findall(r"(\d+):(\d+):(\d+\.\d+)", said)
+                dur = int(m[-1][0]) * 3600 + int(m[-1][1]) * 60 + float(m[-1][2]) + 0.04
+                left, right, wide = _sn76_edges(app)
+                px = lambda s: left + (right - left) * s / dur
+                _jump_text(app, "0:00:02.00")
+                app.s.keys("i")
+                _jump_text(app, "0:00:06.00")
+                app.s.keys("o")
+                _h58_settle(app, 1.0)
+                _slow52(app, "preview", late)
+                _sn76_drag(app, px(6.0), min(right + 25, wide - 2) if k == "e" else px(5.07))
+                time.sleep(1.5)
+                _sn76_drag(app, px(2.0), px(3.05))
+                time.sleep(0.25)
+                info[k]["said"] = app.s.js("return document.getElementById('selection').textContent")
+                if k == "x":
+                    app.s.click("#cut-outside")
+                else:
+                    app.s.keys("Delete")
+                time.sleep(0.3)
+                app.ok()
+                app.gone(90)
+                time.sleep(1.0)
+                info[k]["counter"] = said
+                _sn71_grow(os.path.join(d, f"rec{k}.ts"), body, len(body))
+            out = _sn71_out(app, [f"rec{k}" for k in tags])
+            p = app.save()
+            for i, k in enumerate(tags):
+                got[k], info[k]["cuts"] = out[f"rec{k}"], cuts_of(p, i + 1)
+        for k in tags:
+            cuts = info[k]["cuts"]
+            off = [round(min((abs(e - s) for s in starts)), 4) for c in cuts for e in c
+                   if 0.03 < e < starts[-1]]
+            want = [n for n, s in zip(whole, starts) if not any(a - 0.004 <= s < b - 0.004 for a, b in cuts)]
+            toend = bool(cuts) and cuts[-1][1] > starts[-1]
+            t.check(f"76v{k} a tab let go on a growing variable-rate recording, ✂ 0.25 s later",
+                    got[k] == want and len(cuts) == (2 if k == "x" else 1) and toend == (k != "i")
+                    and all(o < 0.002 for o in off),
+                    f"{info[k]}; {off} s off a picture; got {_sn71_len(got[k])} want {len(want)}, "
+                    f"tail {got[k][-3:] if isinstance(got[k], list) else None} want {want[-3:]}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(grown_tab_vfr_76)
+
+def failed_open_states_76(cfg, t):
+    """(76th pass, seen; EXTRA.) A cut to the end made on the outline of a
+    visit whose walk was refused, on a recording read at 2/5 (200 of 500
+    pictures) and grown to 3/5 before that visit; then grown to 5/5. (u) a
+    second cut 10-19, taken back with Ctrl+Z, OK, the row duplicated, grown;
+    (n) the cut stops one picture short of the end, OK, grown; (v) OK, the
+    row divided in two, grown; (r) no OK: 出力開始 with the window up and the
+    file grown; (p) OK, saved, grown to 4/5, the project opened in a new
+    window, its first open refused as well, 10-19 cut there, OK, grown."""
+    for tag in os.environ.get("TAGS76F", "unvrp"):
+        x, body, head, whole = _sn71_make(cfg, f"fos76{tag}", "rec")
+        fifth = lambda k: (len(body) * k // 5) // 188 * 188
+        info = {}
+
+        def visit(app, upto):
+            app.to_list()
+            wait_for("the reads", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.5)
+            app.open_row(1, "a.ts")
+            _walk_landed(app, 300)
+            time.sleep(1.0)
+            if not app.s.js(_SN71_FAIL, "open_source", 1):
+                raise Failure("could not refuse the editor's commands")
+            if upto:
+                _sn71_grow(x, body, upto)
+                time.sleep(0.5)
+            app.open_row(2, "rec", wait=False)
+            app.to_editor()
+            wait_for("the editor on rec", lambda: "rec" in (app.state()["title"] or "")
+                     and app.state()["frames"], 60, 0.2)
+            time.sleep(3.0)
+            info.setdefault("status", []).append(app.state()["status"])
+            return app.state()["frames"]
+
+        def ok(app):
+            app.ok()
+            app.gone(60)
+            time.sleep(1.5)
+            app.to_list()
+
+        def out(app):
+            files = sorted(f for f in app.export(timeout=600) if not f.endswith(".log")
+                           and "rec" in os.path.basename(f))
+            got = [_numbers(f) for f in files]
+            for f in files:
+                os.remove(f)
+            return got
+
+        want = [whole[:150]]
+        with App(cfg, f"failed_open_states_76{tag}", [{"path": cfg.a}, {"path": x}]) as app:
+            n0 = visit(app, fifth(3))
+            app.cut(150, n0 - (2 if tag == "n" else 1))
+            time.sleep(1.0)
+            info["cut"] = (n0, app.state()["frames"])
+            if tag == "u":
+                app.cut(10, 19)
+                time.sleep(0.5)
+                app.s.keys("Control+z")
+                time.sleep(1.0)
+                info["undone"] = app.state()["frames"]
+            if tag != "r":
+                ok(app)
+            if tag == "u":
+                app.s.click("#cliplist > li:nth-child(2) .nm")
+                time.sleep(0.5)
+                app.s.click("#duplicate-clip")
+                time.sleep(1.0)
+                want = [whole[:150]] * 2
+            elif tag == "n":
+                want = [whole[:150] + whole[n0 - 1:]]
+            elif tag == "v":
+                # Row 1 out of the list first: `_dg64_divide` takes row 1.
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                time.sleep(0.5)
+                app.s.keys("Delete")
+                wait_for("one row", lambda: app.rows() == 1, 15)
+                _dg64_divide(app, 1)
+                time.sleep(1.0)
+            if tag == "p":
+                p = app.save()
+                info["saved"] = (cuts_of(p, 2), p["clips"][1].get("cutEnd"))
+            else:
+                _sn71_grow(x, body, len(body))
+                time.sleep(4.0)
+                got = out(app)
+                p = app.save()
+                info["cuts"] = [(cuts_of(p, i + 1), c.get("cutEnd")) for i, c in enumerate(p["clips"]) if i]
+        if tag == "p":
+            _sn71_grow(x, body, fifth(4))
+            with App(cfg, "failed_open_states_76p2", p["clips"]) as app:
+                visit(app, 0)
+                info["opened"] = app.state()["frames"]
+                app.cut(10, 19)
+                time.sleep(1.0)
+                ok(app)
+                _sn71_grow(x, body, len(body))
+                time.sleep(4.0)
+                got = out(app)
+                p = app.save()
+                info["cuts"] = (cuts_of(p, 2), p["clips"][1].get("cutEnd"))
+            want = [whole[:10] + whole[20:150]]
+        if tag == "v":
+            got, want = [sum(got, [])], want
+        t.check(f"76s{tag} a cut made in a visit whose walk failed, the recording still growing",
+                got == want, f"{info}; got {[(len(g), g[-2:]) for g in got]} want {[(len(g), g[-2:]) for g in want]}")
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(failed_open_states_76)
+# -- end of seen 76 --
+
+
+def guessed_length_76(cfg, t):
+    """(76th pass, stage 2.) MJPEG and PCM in a Matroska whose recorder was
+    killed: libavformat makes a length of the codecs' nominal rates (47 s for
+    16), and the list and the editor say 0 s until the walk has found the
+    right one. Read slowly here. The row comes right by itself; a run pressed
+    before that waits or says so and writes the whole of it; a project saved
+    before that opens right; a cut and a join after it are to the picture;
+    and a row whose file has gone by the time it is walked says what is
+    wrong."""
+    d = os.path.join(cfg.work, "guess76")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "g.mkv")
+    if not os.path.exists(path):
+        with open(path + ".part", "wb") as out:
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=16",
+                            "-f", "lavfi", "-i", "sine=frequency=660:duration=16:sample_rate=48000",
+                            "-c:v", "mjpeg", "-q:v", "5", "-c:a", "pcm_s16le", "-live", "1", "-f", "matroska", "-"],
+                           stdout=out, check=True)
+        os.replace(path + ".part", path)
+    sub = lambda app, n: app.s.js(  # noqa: E731
+        f"return document.querySelector('#cliplist > li:nth-child({n})').innerText.replace(/\\n/g, ' | ')")
+    note = lambda app: app.s.js("return document.getElementById('out-note').textContent")  # noqa: E731
+    count = lambda p: int(subprocess.run(  # noqa: E731
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+         "stream=nb_read_packets", "-of", "csv=p=0", p], capture_output=True, text=True).stdout.split(",")[0] or 0)
+
+    def wrote(app):
+        got = {os.path.basename(p): count(p) for p in
+               (os.path.join(app.out, f) for f in sorted(os.listdir(app.out))) if not p.endswith(".log")}
+        for f in got:
+            os.remove(os.path.join(app.out, f))
+        return got
+
+    def run(app):
+        app.s.click('button.tab[data-screen="out"]')
+        label = wait_for("the start button", lambda: app.s.js(
+            "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 60, 0.05)
+        app.s.click("#run-export")
+        wait_for("the run or its refusal", lambda: os.listdir(app.out) or note(app), 20, 0.05)
+        said = note(app)
+        wait_for("the run to finish", lambda: app.s.js(
+            "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+        time.sleep(0.5)
+        return said
+
+    # Nobody touches it: the row, and a run pressed early.
+    app = App(cfg, "guessed_length_76", [{"path": path}, {"path": cfg.a}])
+    flag = _p6_slow(cfg, app, "g.mkv", 1_200_000)
+    with app:
+        time.sleep(1.5)
+        early = sub(app, 1)
+        total = app.s.js("return document.getElementById('clip-total').textContent")
+        was = os.stat(app.project).st_mtime_ns
+        app.s.keys("Control+s")
+        time.sleep(2.0)
+        saved = None
+        if os.stat(app.project).st_mtime_ns != was:
+            with open(app.project) as f:
+                saved = json.load(f)
+        app.s.click('button.tab[data-screen="out"]')
+        time.sleep(0.4)
+        pressed = app.s.js("const b = document.getElementById('run-export'); return [b.disabled, b.innerText]")
+        app.s.click("#run-export")
+        time.sleep(1.0)
+        said, first = note(app), wrote(app)
+        os.remove(flag)
+        app.s.click('button.tab[data-screen="input"]')
+        late = wait_for("the row's length", lambda: "16" in sub(app, 1) and sub(app, 1), 120, 0.3)
+        t.check("76g the row comes right by itself", "480" in late,
+                f"early {early!r} ({total!r}); saved {saved is not None}; run {pressed} said {said!r} wrote {first}; "
+                f"then {late!r}")
+        time.sleep(3)
+        run(app)
+        got = wrote(app)
+        t.check("76g the run writes the whole of it", 480 in got.values(), f"{got}")
+        # A cut, and the row opened again.
+        app.to_list()
+        app.s.click('button.tab[data-screen="input"]')
+        app.open_row(1, "g.mkv", wait=False)
+        app.to_editor()
+        wait_for("the walk", lambda: (app.state()["frames"] or 0) == 480, 120, 0.3)
+        time.sleep(1)
+        app.cut(100, 199)
+        app.ok()
+        app.gone()
+        p = app.save()
+        run(app)
+        got = wrote(app)
+        t.check("76g a cut of 100 pictures", 380 in got.values(), f"{got}; cuts {cuts_of(p, 1)}")
+    # The project saved while the row said 0 s.
+    if saved:
+        with App(cfg, "guessed_length_76b", saved["clips"]) as app:
+            time.sleep(4)
+            run(app)
+            got = wrote(app)
+            t.check("76g a project saved before the walk", 480 in got.values(), f"{got}; saved {saved['clips'][0]}")
+    # The editor up before the walk, and a join.
+    app = App(cfg, "guessed_length_76c", [{"path": path}, {"path": path}], {"joinAll": True})
+    flag = _p6_slow(cfg, app, "g.mkv", 1_200_000)
+    with app:
+        time.sleep(1.0)
+        app.open_row(1, "g.mkv", wait=False)
+        app.to_editor()
+        wait_for("the title", lambda: "g.mkv" in (app.state()["title"] or ""), 60, 0.05)
+        time.sleep(0.5)
+        before = app.state()
+        app.s.keys("i")
+        time.sleep(0.2)
+        app.s.keys("Right")
+        time.sleep(0.2)
+        app.s.keys("o")
+        time.sleep(0.2)
+        app.s.keys("Delete")
+        time.sleep(0.3)
+        pressed = app.state()
+        app.ok()
+        time.sleep(1.5)
+        still = app.editor() is not None
+        os.remove(flag)
+        app.gone(120)
+        app.to_list()
+        time.sleep(6)
+        p = app.save()
+        run(app)
+        got = wrote(app)
+        cut = sum(round((b - a) * 30) for a, b in cuts_of(p, 1))
+        t.check("76g keys pressed in the editor before the walk, OK, and the two joined",
+                list(got.values()) == [960 - cut],
+                f"before {before}; after the keys {pressed}; OK waited {still}; cuts {cuts_of(p, 1)}; {got}")
+    # Gone by the time it is walked.
+    gone = os.path.join(d, "gone.mkv")
+    shutil.copyfile(path, gone)
+    app = App(cfg, "guessed_length_76d", [{"path": path}, {"path": gone}])
+    flag = _p6_slow(cfg, app, "g.mkv", 1_200_000)
+    with app:
+        wait_for("the second row's look", lambda: "640" in sub(app, 2), 60, 0.05)
+        time.sleep(0.3)
+        look = sub(app, 2)
+        os.remove(gone)
+        os.remove(flag)
+        time.sleep(8)
+        row = sub(app, 2)
+        said = run(app)
+        got = wrote(app)
+        t.check("76g a row whose walk fails says so and holds nothing else up",
+                "0:00" not in row and list(got.values()) == [480], f"{look!r} -> {row!r}; run said {said!r}; {got}")
+
+
+EXTRA.append(guessed_length_76)
+
+
+# -- p2gui 76 --
+def _p76_dir(cfg):
+    d = os.path.join(cfg.work, "p76")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _p76_make(cfg, kind, sec=8):
+    """A recording whose pictures carry their number (`_numbers`):
+    n60.ts 59.94 H.264; n24.mp4 23.976 on 90 kHz; n30.mkv 29.97 on
+    milliseconds; half.ts 29.97 whose pictures from the 101st stand
+    half a frame later, as after a repeated field; vfr.mp4 30 a second with
+    every fifth picture left out."""
+    d = _p76_dir(cfg)
+    v = os.path.join(d, kind)
+    if os.path.exists(v):
+        return v
+    rate = {"n60.ts": "60000/1001", "n24.mp4": "24000/1001", "vfr.mp4": "30"}.get(kind, "30000/1001")
+    tail, how = "", []
+    if kind == "half.ts":
+        tail = ",setpts='PTS+gte(N\\,100)*1001/60000/TB'"
+        how = ["-fps_mode", "passthrough"]
+    if kind == "vfr.mp4":
+        tail = ",select='mod(n\\,5)'"
+        how = ["-fps_mode", "vfr"]
+    graph = (f"testsrc2=s=640x{360 - STRIP}:r={rate}:d={sec}[a];"
+             f"color=c=black:s=640x{STRIP}:r={rate}:d={sec},format=yuv420p,"
+             f"geq=lum='16+28*mod(floor(N/pow(8\\,floor(X*4/W)))\\,8)':cb=128:cr=128[s];"
+             f"[a][s]vstack,format=yuv420p,settb=1/90000{tail}[v]")
+    codec = ["-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2"]
+    if kind.endswith("mp4"):
+        codec += ["-video_track_timescale", "90000"]
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    f"sine=frequency=440:duration={sec}:sample_rate=48000", "-filter_complex", graph, "-map", "[v]",
+                    "-map", "0:a", "-c:a", "aac", "-b:a", "128k", "-enc_time_base:v", "1/90000"] + how + codec
+                   + [v + ".part" + os.path.splitext(kind)[1]], check=True)
+    os.replace(v + ".part" + os.path.splitext(kind)[1], v)
+    return v
+
+
+def _p76_move(app, frm, to):
+    """The tab at x=`frm` taken hold of and let go at x=`to`."""
+    y = app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22")
+    move = {"type": "pointerMove", "duration": 60, "origin": "viewport", "y": int(y)}
+    pause = {"type": "pause", "duration": 200}
+    _pointer74(app, [{**move, "x": int(frm)}, {"type": "pointerDown", "button": 0}, pause,
+                     {**move, "x": int(to)}, pause, {"type": "pointerUp", "button": 0}])
+
+
+def _p76_secs(app):
+    """The length the counter gives, in seconds."""
+    m = re.findall(r"(\d+):(\d+):(\d+)\.(\d+)", app.s.js("return document.getElementById('counter').innerText"))
+    h, mi, s, f = m[-1]
+    return int(h) * 3600 + int(mi) * 60 + int(s) + int(f) / 10 ** len(f)
+
+
+def _p76_x(app, frac):
+    x, w = app.s.js("const r = document.getElementById('track').getBoundingClientRect(); return [r.x, r.width]")
+    return min(x + w - 1, max(x, x + w * frac))
+
+
+def _p76_shown(app):
+    """The pictures the stage shows at IN and at OUT, by their numbers."""
+    got = []
+    for b in ("#goto-in", "#goto-out"):
+        app.s.click(b)
+        _h58_settle(app, 0.8)
+        got.append(_shown_number(app, 360))
+    return got
+
+
+def _p76_key(app, k):
+    app.s.click("#set-in" if k == "i" else "#set-out")
+
+
+def ends_written_76(cfg, t):
+    """(76th pass, p2gui.) IN and OUT put down between pictures and what is
+    WRITTEN: tabs dragged; a press on the timeline just past a join and I at
+    once, ▶▶ and O; tabs dragged to the two edges; an undo and a redo between.
+    Want: the file holds every picture but those from the one the stage shows
+    at IN to the one it shows at OUT, for each ✂."""
+    kinds = os.environ.get("ENDS76", "n60.ts,n24.mp4,n30.mkv,half.ts,vfr.mp4").split(",")
+    for kind in kinds:
+        v = _p76_make(cfg, kind)
+        whole = _numbers(v)
+        with App(cfg, f"ends_written_76_{kind[:4]}", [{"path": v}]) as app:
+            app.open_row(1, kind, wait=False)
+            app.to_editor()
+            wait_for("the editor", lambda: kind in app.state()["title"], 60, 0.3)
+            _walk_landed(app)
+            time.sleep(2.0)
+            took, info = [], {}
+
+            def gone(what, wait=0.6):
+                time.sleep(wait)
+                a, b = _p76_shown(app)
+                info[what] = [a, b, app.s.js("return document.getElementById('selection').textContent")]
+                took.append((a, b))
+                app.to_editor()
+                app.s.keys("Delete")
+                time.sleep(1.5)
+
+            # Tabs dragged. They stand at the two ends once something is selected.
+            _pointer74(app, [{"type": "pointerMove", "duration": 60, "origin": "viewport",
+                              "x": int(_p76_x(app, 0.30)),
+                              "y": int(app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22"))},
+                             {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}])
+            _h58_settle(app, 0.8)
+            _p76_key(app, "i")
+            time.sleep(0.4)
+            _p76_move(app, _p76_x(app, 0.30), _p76_x(app, 0.4033))
+            time.sleep(0.4)
+            _p76_move(app, _p76_x(app, 1.0), _p76_x(app, 0.5217))
+            gone("dragged")
+            left = 1 - 0.1184
+            # Just past the join, and I before the stage has answered.
+            _slow52(app, "preview", 900)
+            y = app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22")
+            _pointer74(app, [{"type": "pointerMove", "duration": 0, "origin": "viewport",
+                              "x": int(_p76_x(app, 0.4033 / left + 0.006)), "y": int(y)},
+                             {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}])
+            _p76_key(app, "i")
+            time.sleep(1.6)
+            _slow52(app, "preview", 0)
+            app.s.click("#fast-fwd")
+            time.sleep(0.5)
+            _p76_key(app, "o")
+            time.sleep(0.1)
+            app.s.keys("Home")
+            gone("join, ▶▶")
+            app.s.keys("Control+z")
+            time.sleep(0.8)
+            app.s.keys("Control+z")
+            time.sleep(0.8)
+            app.s.keys("Control+y")
+            time.sleep(0.8)
+            app.s.keys("Control+y")
+            time.sleep(1.2)
+            # The two edges: from 0.93 to past the end, then the head to 0.05.
+            for what, p, key, to in (("to the end", 0.70, "i", (0.70, 0.9312)), ("from the head", 0.3, "o", (0.3, 0.0517))):
+                _pointer74(app, [{"type": "pointerMove", "duration": 0, "origin": "viewport",
+                                  "x": int(_p76_x(app, p)), "y": int(y)},
+                                 {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}])
+                _h58_settle(app, 0.8)
+                _p76_key(app, key)
+                time.sleep(0.5)
+                _p76_move(app, _p76_x(app, to[0]), _p76_x(app, to[1]))
+                gone(what)
+            info["cuts"] = cuts_of(app.save(), 1)
+            files = app.export()
+            got = _numbers(files[0]) if files else []
+            _w74_drop(files)
+        want = [n for n in whole if not any(a <= n <= b for a, b in took)]
+        lost, extra = sorted(set(want) - set(got)), sorted(set(got) - set(want))
+        t.check(f"76p {kind}: the file holds what the stage named, over four ✂ and two undone and redone",
+                got == want and len(took) == 4 and len(want) < len(whole) - 20,
+                f"{len(whole)} pictures, want {len(want)}, got {len(got)}, lost {lost[:9]}, extra {extra[:9]}; {info}")
+
+
+SCENARIOS.append(ends_written_76)
+
+
+def ends_saved_between_76(cfg, t):
+    """(76th pass, p2gui.) A project saved by 0.9.19, whose IN and OUT stand
+    0.4 of a frame past the pictures the line names (a dragged tab): opened,
+    Del. Want: the pictures the line and the stage name go. On half.ts the
+    project's ends stand on real pictures, half a frame off the count, and
+    must be left there."""
+    for kind, off in (("n30.mkv", 0.4), ("n60.ts", 0.4), ("half.ts", 0.0), ("vfr.mp4", 0.4)):
+        v = _p76_make(cfg, kind)
+        whole, at = _numbers(v), _h58_times(v)
+        i, o = 120, 150
+        gap = at[i + 1] - at[i]
+        edit = {"cuts": [], "keyframes": [], "selA": at[i] + off * gap, "selB": at[o] + off * gap,
+                "selGone": False, "playhead": at[0]}
+        with App(cfg, f"ends_saved_between_76_{kind[:4]}", [{"path": v, "edit": edit}]) as app:
+            app.open_row(1, kind, wait=False)
+            app.to_editor()
+            wait_for("the editor", lambda: kind in app.state()["title"], 60, 0.3)
+            _walk_landed(app)
+            time.sleep(2.5)
+            line = app.s.js("return document.getElementById('selection').textContent")
+            app.s.keys("Delete")
+            time.sleep(2.0)
+            cut = cuts_of(app.save(), 1)
+            files = app.export()
+            got = _numbers(files[0]) if files else []
+            _w74_drop(files)
+        want = [n for k, n in enumerate(whole) if not i <= k <= o]
+        t.check(f"76q {kind}: ends saved {off} of a picture past theirs", got == want,
+                f"{line}; cut {cut}, pictures {at[i]:.4f}..{at[o + 1]:.4f}; {len(got)} written, {len(want)} wanted")
+    # A soft telecine, whose woven frames carry no number: against the same
+    # frames typed into J. Where the material is (~/media/rff_clip.ts).
+    v = os.environ.get("RFF_ON", os.path.expanduser("~/media/rff_clip.ts"))
+    if not os.path.exists(v):
+        return
+    f = 1001 / 30000
+    for off in (0.4, -0.4):
+        edit = {"cuts": [], "keyframes": [], "selA": (120 + off) * f, "selB": (150 + off) * f,
+                "selGone": False, "playhead": 0}
+        with App(cfg, "ends_saved_between_76_rff", [{"path": v, "edit": edit}]) as app:
+            app.open_row(1, os.path.basename(v))
+            _walk_landed(app)
+            time.sleep(2.5)
+            line = app.s.js("return document.getElementById('selection').textContent")
+            app.s.keys("Delete")
+            time.sleep(1.5)
+            got = cuts_of(app.save(), 1)
+            app.to_editor()
+            app.s.keys("Control+z")
+            time.sleep(1.0)
+            app.cut(120, 150)
+            time.sleep(0.6)
+            want = cuts_of(app.save(), 1)
+        same = len(got) == len(want) == 1 and all(abs(x - y) < 1e-3 for x, y in zip(got[0], want[0]))
+        t.check(f"76q soft telecine: ends saved {off} of a frame past theirs", same and "120 - 150" in line,
+                f"{line}; cut {got}, by J {want}")
+
+
+SCENARIOS.append(ends_saved_between_76)
+
+
+def quick_ends_vfr_76(cfg, t):
+    """(76th pass, p2gui; EXTRA.) What `quick_del_vfr_76` leaves out, the stage
+    1.5 s late from the ends on, IN and OUT by a press on the timeline and the
+    key at once:
+      (o) both, Del;                 (k) both, Del, OK;
+      (e) both, Del, Escape, いいえ;   (x) both, Del, the editor's cross;
+      (g) both, 範囲外を削除;         (n) both, Ctrl+Del (the inside only);
+      (r) both, Ctrl+Z twice before the stage answers, Ctrl+Y twice, Del;
+      (m) both, Del, then IN moved while it waits: no cut on either.
+    Want: the cut begins and ends on the pictures' own times."""
+    v = _hold_mp4(cfg)
+    for tag in os.environ.get("TAGS76", "okexgnrm"):
+        with App(cfg, f"quick_ends_vfr_76{tag}", [{"path": v}]) as app:
+            info = {"variable": _w72_open(app)}
+            y = app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22")
+
+            def press(sec, key):
+                _pointer74(app, [{"type": "pointerMove", "duration": 0, "origin": "viewport",
+                                  "x": int(_p76_x(app, sec / 11.0)), "y": int(y)},
+                                 {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}])
+                app.s.keys(key)
+
+            _slow52(app, "preview", 1500)
+            press(0.62, "i")
+            time.sleep(0.2)
+            press(1.31, "o")
+            time.sleep(0.2)
+            t0 = time.time()
+            if tag == "g":
+                app.s.click("#cut-outside")
+            elif tag == "n":
+                app.s.keys("Control+Delete")
+            elif tag == "r":
+                app.s.keys("Control+z")
+                time.sleep(0.2)
+                app.s.keys("Control+z")
+                time.sleep(3.5)
+                app.s.keys("Control+y")
+                time.sleep(0.2)
+                app.s.keys("Control+y")
+                time.sleep(0.2)
+                app.s.keys("Delete")
+            else:
+                app.s.keys("Delete")
+            time.sleep(0.2)
+            if tag == "k":
+                app.s.keys("Shift+Enter")
+                app.gone(25)
+            elif tag == "e":
+                app.s.keys("Escape")
+                info["asked"] = app.answer(False, timeout=20)
+            elif tag == "x":
+                h = [ln.split()[0] for ln in sh("wmctrl -l", app.env).splitlines() if "hold.mp4" in ln]
+                info["windows"] = len(h)
+                subprocess.run(["wmctrl", "-i", "-c", h[0]], env=app.env)
+                app.gone(25)
+            elif tag == "m":
+                press(0.40, "i")
+            info["through after"] = round(time.time() - t0, 1)
+            if tag not in "kx":
+                time.sleep(9.0)
+                app.to_editor()
+                _slow52(app, "preview", 0)
+                info["line"] = app.s.js("return document.getElementById('selection').textContent")
+            got = cuts_of(app.save(), 1)
+        ends = [e * 30 for c in got for e in c if 0 < e < 10.9]
+        off = [round(e - round(e), 3) for e in ends]
+        if tag == "m":
+            good = len(got) == 0 or max(map(abs, off)) < 0.02
+        elif tag == "g":
+            good = len(got) == 2 and max(map(abs, off)) < 0.02
+        else:
+            good = len(got) == 1 and max(map(abs, off)) < (0.02 if tag != "n" else 0.8)
+        if tag == "e":
+            good = good and info["asked"]
+        t.check(f"76r{tag} ends put down with the stage late are on their pictures in the cut",
+                info["variable"] and good, f"cuts {got} = pictures {[round(e, 3) for e in ends]}; {info}")
+
+
+EXTRA.append(quick_ends_vfr_76)
+
+def _p76_divide(app, n):
+    app.to_list()
+    app.s.click('button.tab[data-screen="input"]')
+    app.s.click("#cliplist > li:nth-child(1) .nm")
+    wait_for("分割 to be offered", lambda: app.s.js(
+        "return !document.getElementById('divide-clip').disabled"), 60)
+    had = app.rows()
+    app.s.click("#divide-clip")
+    wait_for("the divide box", lambda: app.s.js("return !document.getElementById('divide').hidden"), 5)
+    app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+             "f.dispatchEvent(new Event('change'));"
+             "const v = document.getElementById('divide-value'); v.value = arguments[0];"
+             "v.dispatchEvent(new Event('input'));", str(n))
+    wait_for("分割 to be pressable", lambda: app.s.js(
+        "return !document.getElementById('divide-ok').disabled"), 30)
+    app.s.click("#divide-ok")
+    wait_for("the parts", lambda: app.rows() == had + n - 1, 10)
+
+
+def _p76_joined(app):
+    """The joined file's picture numbers, the file gone after."""
+    files = app.export()
+    got = _numbers(files[0]) if len(files) == 1 else [len(files)]
+    _w74_drop(files)
+    app.s.click('button.tab[data-screen="input"]')
+    return got
+
+
+def _p76_runs(got):
+    """A list of picture numbers as its unbroken runs."""
+    out = []
+    for n in got:
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return out
+
+
+def _p76_after(app):
+    return [(c.get("after") or {}).get("kind") for c in app.save()["clips"]]
+
+
+def divide_written_76(cfg, t):
+    """(76th pass, p2gui.) A row with a 1 s dissolve into the next, both joined
+    into one file: whole; divided in three; that project saved and opened
+    again; divided with 分割を元に戻す after a part was moved, one removed
+    and put back, one duplicated. Want: the same pictures written whole and
+    divided, the dissolve once, and the row as it was after each undo."""
+    v = _p76_make(cfg, "n24.mp4")
+    n = len(_numbers(v))
+    rows = [{"path": v, "after": {"kind": "dissolve", "seconds": 1}}, {"path": v}]
+    how = {"joinAll": True, "container": "mp4"}
+    info = {}
+    with App(cfg, "divide_written_76", rows, how) as app:
+        whole = _p76_joined(app)
+        _p76_divide(app, 3)
+        info["divided"] = _p76_after(app)
+        parts = _p76_joined(app)
+        with open(app.project) as f:
+            saved = json.load(f)
+        app.s.keys("Control+z")
+        wait_for("two rows", lambda: app.rows() == 2, 10)
+        info["undone"] = _p76_after(app)
+        for what in ("moved", "removed", "duplicated"):
+            _p76_divide(app, 3)
+            app.s.click(f"#cliplist > li:nth-child({ {'moved': 3, 'removed': 2, 'duplicated': 3}[what] }) .nm")
+            time.sleep(0.3)
+            if what == "moved":
+                app.s.click("#move-up")
+                time.sleep(0.3)
+                app.s.click("#move-up")
+                info["order"] = _p76_after(app)
+            elif what == "removed":
+                app.s.keys("Delete")
+                wait_for("three rows", lambda: app.rows() == 3, 10)
+                app.s.keys("Control+z")
+                wait_for("four rows", lambda: app.rows() == 4, 10)
+            else:
+                app.s.click("#duplicate-clip")
+                wait_for("five rows", lambda: app.rows() == 5, 10)
+            time.sleep(0.4)
+            app.to_list()
+            app.s.keys("Control+z")
+            want = 3 if what == "duplicated" else 2
+            try:
+                wait_for("the row back", lambda: app.rows() == want, 10)
+            except Failure:
+                pass
+            now = app.save()["clips"]
+            info[what] = [[(c.get("after") or {}).get("kind"), len((c.get("edit") or {}).get("cuts") or [])] for c in now]
+        app.s.click("#cliplist > li:nth-child(2) .nm")
+        app.s.keys("Delete")
+        wait_for("two rows", lambda: app.rows() == 2, 10)
+        back = _p76_joined(app)
+    saved["settings"]["dir"] = "@"
+    with App(cfg, "divide_written_76r", saved["clips"], how) as app:
+        info["reopened"] = _p76_after(app)
+        again = _p76_joined(app)
+    k = n - 24
+    ok = lambda g: len(g) == 2 * n - 24 and g[:k] == list(range(k)) and g[n:] == list(range(24, n))  # noqa: E731
+    t.check("76s a row with a dissolve, divided, joined: the file is the undivided one's",
+            ok(whole) and parts == whole and again == whole and back == whole,
+            f"{n} each; whole {len(whole)}, parts {len(parts)}, reopened {len(again)}, after the undos {len(back)}; "
+            f"{[(a, b) for a, b in zip(whole, parts) if a != b][:5]}")
+    t.check("76s 分割を元に戻す after a move, a removal and a duplicate gives the row its dissolve back",
+            info["divided"] == [None, None, "dissolve", None] and info["undone"] == ["dissolve", None]
+            and info["moved"] == [["dissolve", 0], [None, 0]] and info["removed"] == [["dissolve", 0], [None, 0]]
+            and sorted(map(str, info["duplicated"])) == sorted(map(str, [["dissolve", 0], ["dissolve", 1], [None, 0]])),
+            f"{info}")
+
+
+SCENARIOS.append(divide_written_76)
+
+def _p76_shot(app, name):
+    import base64
+    d = os.path.join(app.cfg.work, "p76", "shots")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, name + ".png"), "wb") as f:
+        f.write(base64.b64decode(app.s._("GET", "/screenshot")))
+
+
+# Sentences on screen that are cut off: longer than the box they are in, with
+# neither a tooltip nor a scroll to read the rest by.
+_P76_CUT = ("return [...document.querySelectorAll('body *')].filter((e) => e.offsetParent && !e.children.length"
+            " && e.textContent.trim().length > 12 && (e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 3)"
+            " && getComputedStyle(e).overflow !== 'visible' && !['OPTION', 'SELECT', 'TEXTAREA'].includes(e.tagName))"
+            ".map((e) => [e.id || e.className, e.textContent.trim().slice(0, 200), !!(e.title || (e.closest('[title]') || {}).title)]);")
+
+
+def said_on_screen_76(cfg, t):
+    """(76th pass, p2gui; EXTRA.) The sentences this pass wrote, on screen in
+    both languages: a join whose second clip's sound is unlike; one onto a
+    TrueHD master, refused; containers that cannot hold a recording's sound
+    greyed; the two about a disc's image. Leaves pictures in p76/shots."""
+    d = _p76_dir(cfg)
+    v = _p76_make(cfg, "n24.mp4")
+    made = {"other.mp4": ["-c:a", "aac", "-ar", "44100"], "hd.mkv": ["-c:a", "truehd", "-strict", "-2"],
+            "wma.mkv": ["-c:a", "wmav2"], "g722.mkv": ["-c:a", "g722", "-ar", "16000", "-ac", "1"],
+            "lowmp3.mkv": ["-c:a", "libmp3lame", "-ar", "11025", "-ac", "1", "-b:a", "32k"]}
+    for name, how in made.items():
+        f = os.path.join(d, name)
+        if not os.path.exists(f):
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", v, "-c:v", "copy"] + how + [f],
+                           check=True)
+    was, kept_dir = cfg.lang, os.path.join(d, "disc")
+    os.makedirs(kept_dir, exist_ok=True)
+    try:
+        for lang in ("ja_JP.UTF-8", "en_US.UTF-8"):
+            cfg.lang, tag = lang, lang[:2]
+            info = {}
+            with App(cfg, f"said_on_screen_76{tag}", [{"path": v}, {"path": os.path.join(d, "other.mp4")}],
+                     {"joinAll": True, "master": 0}) as app:
+                app.to_list()
+                wait_for("the rows' reads", lambda: app.s.js(
+                    "return document.querySelectorAll('#cliplist > li').length === 2"), 60)
+                time.sleep(4.0)
+                app.s.click('button.tab[data-screen="outset"]')
+                time.sleep(2.0)
+                _p76_shot(app, f"{tag}_mastersound")
+                info["master"] = app.s.js("const e = [...document.querySelectorAll('[id*=master]')]"
+                                          ".filter((e) => e.offsetParent).map((e) => e.innerText); return e;")
+                info["cut 1"] = app.s.js(_P76_CUT)
+                info["disc"] = app.s.js(
+                    "const i = window.__TAURI__.core.invoke; const g = (p) => p.then((x) => 'done ' + x, (e) => String(e));"
+                    "window.__d76 = null; Promise.all([g(i('bdav_drop', { dir: arguments[0] }))])"
+                    ".then((x) => { window.__d76 = x; });", kept_dir)
+                time.sleep(1.0)
+                info["disc"] = app.s.js("return window.__d76")
+            with App(cfg, f"said_on_screen_76{tag}h", [{"path": os.path.join(d, "hd.mkv")}, {"path": v}],
+                     {"joinAll": True, "master": 0}) as app:
+                app.to_list()
+                time.sleep(4.0)
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(1.5)
+                app.s.click("#run-export")
+                time.sleep(6.0)
+                info["refused"] = _says76(app)
+                info["titles"] = app.s.js("return [...document.querySelectorAll('#out-list [title]')].map((e) => e.title)")
+                info["cut 2"] = app.s.js(_P76_CUT)
+                _p76_shot(app, f"{tag}_refused")
+            with App(cfg, f"said_on_screen_76{tag}m", [{"path": os.path.join(d, "lowmp3.mkv")}], {"container": "mp4"}) as app:
+                app.to_list()
+                time.sleep(3.0)
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(1.5)
+                app.s.click("#run-export")
+                time.sleep(6.0)
+                info["mp3"] = _says76(app)
+                info["mp3 title"] = app.s.js("return [...document.querySelectorAll('#out-list [title]')].map((e) => e.title)")
+                info["cut 3"] = app.s.js(_P76_CUT)
+                _p76_shot(app, f"{tag}_mp3")
+            for name in ("wma.mkv", "g722.mkv"):
+                with App(cfg, f"said_on_screen_76{tag}{name[0]}", [{"path": os.path.join(d, name)}]) as app:
+                    app.to_list()
+                    time.sleep(3.0)
+                    app.s.click('button.tab[data-screen="outset"]')
+                    time.sleep(1.5)
+                    info[name] = app.s.js("const s = document.getElementById('out-container');"
+                                          "return [[...s.options].map((o) => [o.value, o.disabled]), s.title,"
+                                          " (s.closest('[title]') || {}).title || '']")
+                    _p76_shot(app, f"{tag}_{name[:3]}")
+            grey = {n: [k for k, off in info[n][0] if off] for n in ("wma.mkv", "g722.mkv")}
+            t.check(f"76u {tag}: the window greys .mp4 and .mov for WMA and G.722 sound",
+                    all({"mp4", "mov"} <= set(g) for g in grey.values()), f"{grey}")
+            t.check(f"76u {tag}: nothing cut off without a way to read it",
+                    not [c for k in ("cut 1", "cut 2", "cut 3") for c in info[k] if not c[2]], json.dumps(info, ensure_ascii=False))
+    finally:
+        cfg.lang = was
+
+
+EXTRA.append(said_on_screen_76)
+
+def project_both_ways_76(cfg, t):
+    """(76th pass, p2gui; EXTRA, needs OTHER_GUI: an older version's gui.) A
+    project of this version -- a row cut and marked, a row with a dissolve
+    divided in three and one part cut further, a sound track off, settings
+    of its own -- opened in the other, saved there, and its joined file
+    written; and the other way round. Want: the same rows, cuts, parts,
+    dissolves and settings, and as many pictures written by both."""
+    this, other = cfg.gui, os.environ["OTHER_GUI"]
+    v = _p76_make(cfg, "n24.mp4")
+
+    def facts(doc):
+        rows = []
+        for c in doc["clips"]:
+            e = c.get("edit") or {}
+            rows.append([os.path.basename(c["path"]), c.get("renamed"), (c.get("after") or None),
+                         [[round(r["a"], 6), round(r["b"], 6)] for r in e.get("cuts") or []],
+                         [round(k, 6) for k in e.get("keyframes") or []], e.get("dropStreams") or [],
+                         [[round(r["a"], 6), round(r["b"], 6)] for r in e.get("partCuts") or []], bool(e.get("fresh"))])
+        return {"rows": rows, "settings": {k: x for k, x in (doc.get("settings") or {}).items() if k not in ("dir", "subfolder")}}
+
+    try:
+        for way, first, then in (("this to the other", this, other), ("the other to this", other, this)):
+            cfg.gui = first
+            rows = [{"path": v, "after": {"kind": "dissolve", "seconds": 1}}, {"path": v}]
+            with App(cfg, "project_both_ways_76a", rows, {"joinAll": True, "container": "mp4", "prefix": "bw_"}) as app:
+                app.open_row(2, "n24")
+                _walk_landed(app)
+                time.sleep(1.0)
+                app.cut(40, 59)
+                app.goto(90)
+                app.s.keys("k")
+                time.sleep(0.5)
+                app.ok()
+                app.gone()
+                _p76_divide(app, 3)
+                app.open_row(2, "n24")
+                _walk_landed(app)
+                time.sleep(1.0)
+                app.cut(10, 19)
+                time.sleep(0.5)
+                app.ok()
+                app.gone()
+                time.sleep(0.5)
+                doc = app.save()
+                one = _p76_joined(app)
+            want = facts(doc)
+            cfg.gui = then
+            keep = {k: x for k, x in (doc.get("settings") or {}).items() if k not in ("dir", "subfolder")}
+            with App(cfg, "project_both_ways_76b", doc["clips"], keep) as app:
+                app.to_list()
+                time.sleep(4.0)
+                starred = app.s.title()
+                app.open_row(2, "n24")
+                _walk_landed(app)
+                time.sleep(1.0)
+                app.ok()
+                app.gone()
+                time.sleep(0.5)
+                got = facts(app.save())
+                two = _p76_joined(app)
+            diff = [(a, b) for a, b in zip(want["rows"], got["rows"]) if a != b]
+            sets = {k: (want["settings"].get(k), got["settings"].get(k)) for k in set(want["settings"]) | set(got["settings"])
+                    if want["settings"].get(k) != got["settings"].get(k)}
+            t.check(f"76x a project from {way}: rows, cuts, parts, dissolves, settings and the file",
+                    len(want["rows"]) == len(got["rows"]) == 4 and not diff and not sets and one == two and len(one) > 200,
+                    f"title {starred!r}; {len(one)} / {len(two)} pictures; runs {_p76_runs(one)}; differ {diff} {sets}")
+    finally:
+        cfg.gui = this
+
+
+EXTRA.append(project_both_ways_76)
+
+
+def speed_76(cfg, t):
+    """(76th pass, p2gui; EXTRA, needs OTHER_GUI.) An ordinary broadcast row
+    in this version and the other, turn about, twice each: seconds to the
+    editor and to the walk, 40 arrow keys until the stage has settled,
+    pictures passed in 2 s of ▶▶, 60 moves of the IN tab and the release.
+    Says the numbers; fails only where this one is half as slow again."""
+    this, other = cfg.gui, os.environ["OTHER_GUI"]
+    v = os.environ.get("SPEED_ON", os.path.expanduser("~/media/terrestrial_nhke.ts"))
+    got = {}
+    try:
+        for turn in range(2):
+            for name, gui in (("this", this), ("other", other)):
+                cfg.gui = gui
+                with App(cfg, "speed_76", [{"path": v}]) as app:
+                    app.to_list()
+                    wait_for("the list's read", lambda: _walked(app, 1), 600, 0.5)
+                    time.sleep(3.0)
+                    t0 = time.time()
+                    app.open_row(1, os.path.basename(v))
+                    up = time.time() - t0
+                    _walk_landed(app, 300)
+                    walk = time.time() - t0
+                    _h58_settle(app, 3.0)
+                    app.goto(3000)
+                    _h58_settle(app, 1.0)
+                    t0 = time.time()
+                    for _ in range(40):
+                        app.s.keys("Right")
+                    _h58_settle(app, 0.5)
+                    keys = time.time() - t0
+                    at = app.state()["at"]
+                    app.s.click("#fast-fwd")
+                    time.sleep(2.0)
+                    ran = app.state()["at"] - at
+                    app.s.click("#fast-fwd")
+                    app.goto(3000)
+                    app.s.keys("i")
+                    _h58_settle(app, 1.0)
+                    x = _p76_x(app, 3000 / app.state()["frames"])
+                    y = int(app.s.js("return document.getElementById('track').getBoundingClientRect().y + 22"))
+                    t0 = time.time()
+                    _pointer74(app, [{"type": "pointerMove", "duration": 0, "origin": "viewport", "x": int(x), "y": y},
+                                     {"type": "pointerDown", "button": 0}]
+                               + [{"type": "pointerMove", "duration": 0, "origin": "viewport", "x": int(x + k), "y": y}
+                                  for k in range(1, 61)] + [{"type": "pointerUp", "button": 0}])
+                    app.s.js("return 1")
+                    drag = time.time() - t0
+                    with open("/proc/loadavg") as f:
+                        load = f.read().split()[0]
+                    got.setdefault(name, []).append([round(z, 2) for z in (up, walk, keys, ran, drag)] + [load, at])
+    finally:
+        cfg.gui = this
+    best = {k: [min(r[i] for r in rs) for i in (0, 1, 2, 4)] for k, rs in got.items()}
+    t.check("76y an ordinary broadcast row is no slower than in the other version",
+            all(a <= b * 1.5 + 0.3 for a, b in zip(best["this"], best["other"])),
+            f"[editor, walk, 40 keys, pictures in 2 s of ▶▶, drag, load, at] {got}")
+
+
+EXTRA.append(speed_76)
+
+def remux_join_shown_76(cfg, t):
+    """(76th pass, p2gui.) A 29.97 .mkv remuxed to .mp4 and .ts keeps its
+    pictures on whole milliseconds, which the container's clock does not say:
+    the picture after OUT stands up to 0.7 ms before the end ✂ gives the cut,
+    and the window called it cut away while the file held it. Seven cuts of
+    different phases, each read off the stage: the picture at OUT, the one
+    the playhead is left on, the one before it. Want: OUT, OUT + 1, IN - 1,
+    and the file as shown. The .mkv itself as the control."""
+    src = _p76_make(cfg, "n30.mkv")
+    whole = _numbers(src)
+    for kind in ("n30.mkv", "rm30.mp4", "rm30.ts"):
+        v = os.path.join(_p76_dir(cfg), kind)
+        if not os.path.exists(v):
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", src, "-map", "0", "-c", "copy", v],
+                           check=True)
+        off, said = [], []
+        with App(cfg, f"remux_join_shown_76_{kind[-3:].strip('.')}", [{"path": v}]) as app:
+            app.open_row(1, kind)
+            _walk_landed(app)
+            time.sleep(2.0)
+            gone = 0
+            took = []
+            for k in range(7):
+                a = 20 + k * 27 + k % 3
+                b = a + 4 + k
+                app.goto(a - gone)
+                app.s.keys("i")
+                app.goto(b - gone)
+                _h58_settle(app, 0.5)
+                at_out = _shown_number(app, 360)
+                app.s.keys("o")
+                app.s.keys("Delete")
+                _h58_settle(app, 1.0)
+                after = _shown_number(app, 360)
+                app.s.keys("Left")
+                _h58_settle(app, 0.8)
+                before = _shown_number(app, 360)
+                gone += b - a + 1
+                took.append((a, b))
+                said.append((at_out, after, before))
+                if (at_out, after, before) != (b, b + 1, a - 1):
+                    off.append((a, b, at_out, after, before))
+            frames = app.state()["frames"]
+            files = app.export()
+            got = _numbers(files[0]) if files else []
+            _w74_drop(files)
+        want = [n for n in whole if not any(a <= n <= b for a, b in took)]
+        t.check(f"76k {kind}: the pictures shown at OUT and either side of the join are the file's",
+                not off and got == want and frames == len(want),
+                f"not as shown (IN, OUT, at OUT, after, before) {off}; counter {frames}, {len(got)} written, "
+                f"{len(want)} wanted, lost {sorted(set(want) - set(got))[:9]}, extra {sorted(set(got) - set(want))[:9]}")
+
+
+SCENARIOS.append(remux_join_shown_76)
+
+def clock_sent_76(cfg, t):
+    """(76th pass, p2gui; EXTRA.) The clock tick the window is told for each
+    recording named in CLOCKS76 (paths, a comma between), once walked: the
+    container's own (ffprobe) but for a Matroska remuxed."""
+    files = [_p76_make(cfg, k) for k in ("n60.ts", "n24.mp4", "half.ts")] + [cfg.a, cfg.b]
+    files += [os.path.join(_p76_dir(cfg), k) for k in ("rm30.mp4", "rm30.ts")]
+    files += [f for f in os.environ.get("CLOCKS76", "").split(",") if f]
+    files = [f for f in files if os.path.exists(f)]
+    got = {}
+    with App(cfg, "clock_sent_76", [{"path": cfg.a}]) as app:
+        app.to_list()
+        for f in files:
+            # The editor's own request for a recording, once it is walked.
+            app.s.js("window.__c76 = null; window.__TAURI__.core.invoke('open_source', { path: arguments[0], plays: [] })"
+                     ".then((i) => { window.__c76 = [i.time_base]; }, (e) => { window.__c76 = [String(e)]; });", f)
+            got[os.path.basename(f)] = wait_for("the answer", lambda: app.s.js("return window.__c76"), 300, 0.2)
+    off = {}
+    for f in files:
+        name = os.path.basename(f)
+        num, den = sh(f"ffprobe -v error -select_streams v:0 -show_entries stream=time_base -of csv=p=0 '{f}'",
+                      dict(os.environ)).split()[0].strip(",").split("/")
+        want = 0.001 if name.startswith("rm30") else int(num) / int(den)
+        if [round(x, 9) if isinstance(x, float) else x for x in got[name]] != [round(want, 9)]:
+            off[name] = (sorted(got.get(name, [])), want)
+    t.check("76l the window is told the clock the pictures were kept on", not off,
+            f"not as wanted {off}; {len(files)} recordings, { {k: sorted(v) for k, v in got.items()} }")
+
+
+EXTRA.append(clock_sent_76)
+# -- end of p2gui 76 --
+
+
 if __name__ == "__main__":
     sys.exit(main())

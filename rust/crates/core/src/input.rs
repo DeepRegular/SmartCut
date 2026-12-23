@@ -585,7 +585,36 @@ fn split_at_image(path: &Path) -> Option<(PathBuf, String)> {
 pub fn demux(url: &str) -> Result<Demux> {
     let mut ictx = demux_as_opened(url)?;
     true_start(url, &mut ictx);
+    vc1_reorders(&mut ictx);
     Ok(ictx)
+}
+
+/// Say that a VC-1 stream's pictures are reordered where the open did not.
+///
+/// The decoder says so of every VC-1 stream whose sequence header it has
+/// read, B pictures or none. One that begins in the middle of a GOP -- a
+/// part of a disc's clip remuxed with `-c copy` -- came back with no reordering:
+/// the cut then left no room before its B pictures, and dropped a third of
+/// the recording as damage. WMV3 is not asked: its header is the container's,
+/// and says whether there are any.
+///
+/// Said after [`demux_as_opened`] has asked [`reordered`], which means what
+/// the open read.
+fn vc1_reorders(ictx: &mut Demux) {
+    // SAFETY: the context is open and nothing else holds it.
+    unsafe {
+        let ctx = ictx.as_mut_ptr();
+        for i in 0..(*ctx).nb_streams as usize {
+            let st = *(*ctx).streams.add(i);
+            if st.is_null() || (*st).codecpar.is_null() {
+                continue;
+            }
+            let par = (*st).codecpar;
+            if (*par).codec_id == ff::ffi::AVCodecID::AV_CODEC_ID_VC1 && (*par).video_delay == 0 {
+                (*par).video_delay = 1;
+            }
+        }
+    }
 }
 
 /// [`demux`] without [`true_start`]: the open as libavformat leaves it. For

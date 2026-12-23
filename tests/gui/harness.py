@@ -192,11 +192,19 @@ class App:
     # -- the editor ------------------------------------------------------
     def goto(self, frame):
         """J, the frame number, Enter: the playhead to a picture of the output."""
-        self.s.keys("j")
-        wait_for("the jump box", lambda: self.s.js(
-            "const b = document.getElementById('counter-jump'); return b && !b.hidden"), 5)
-        self.s.keys("Control+a")
-        self.s.type(str(frame))
+        # Asked again where the box went before the number was in it: the list
+        # sends a window it has just built its row twice, and the second
+        # closes a box opened between them (`editor-open` in main.js), which
+        # only a test is quick enough to do.
+        for _ in range(3):
+            self.s.keys("j")
+            wait_for("the jump box", lambda: self.s.js(
+                "const b = document.getElementById('counter-jump'); return b && !b.hidden"), 5)
+            self.s.keys("Control+a")
+            self.s.type(str(frame))
+            if self.s.js("const b = document.getElementById('counter-jump');"
+                         " return !b.hidden && b.value === arguments[0]", str(frame)):
+                break
         self.s.keys("Enter")
         wait_for(f"the playhead at {frame}", lambda: self.state()["at"] == frame, 10)
 

@@ -99,11 +99,21 @@ const TS_AUDIO: &[&str] = &[
 /// MPEG-4s and Theora, which an MP4 has no tag for either. Each was cut out
 /// of a `.mov` or `.mkv` into a `.mp4` with libavformat 61 and turned away
 /// at the header, "Could not find tag for codec": the cut planned and then
-/// stopped with a bare "Invalid argument". WavPack is the sound's one more.
+/// stopped with a bare "Invalid argument". WavPack is among the sound's.
+///
+/// So are the rest of what a `.wmv`, an old `.avi` or a `.mkv` holds and an
+/// MP4 has no tag for: Windows Media sound, TTA, Speex, G.711 and the
+/// ADPCMs, and the older or rarer capture and lossless picture codecs. Each
+/// but WMA Pro was cut with FFmpeg 7.1 and stopped the same bare way. So was
+/// the telephone and toy sound at the end of the list.
 const MP4_REFUSES: &[&str] = &[
     "vp8", "aac_latm", "mlp", "pcm_u8", "pcm_s8", "prores", "hap", "dnxhd", "cfhd", "dvvideo",
     "v210", "ffv1", "utvideo", "huffyuv", "qtrle", "rawvideo", "h263", "flv1", "msmpeg4v2",
-    "msmpeg4v3", "wmv1", "wmv2", "theora", "wavpack",
+    "msmpeg4v3", "wmv1", "wmv2", "theora", "wavpack", "wmav1", "wmav2", "wmapro", "tta", "speex",
+    "pcm_alaw", "pcm_mulaw", "adpcm_ms", "adpcm_ima_wav", "adpcm_ima_qt", "adpcm_yamaha", "asv1",
+    "cinepak", "ffvhuff", "magicyuv", "r210", "snow", "speedhq", "svq1", "v410", "zmbv",
+    "adpcm_swf", "adpcm_g722", "adpcm_g726", "adpcm_g726le", "gsm", "gsm_ms", "g723_1",
+    "nellymoser", "ra_144",
 ];
 
 /// The sound a program stream holds, a `.mpg` or a `.vob`: MPEG audio, AC-3,
@@ -136,8 +146,18 @@ const MKV_REFUSES: &[&str] = &["pcm_s8", "rawvideo", "qtrle", "pcm_f64be"];
 /// What a QuickTime file refuses. It takes the MP4 family's pictures except
 /// the three WebM carries, and its sound stops at the lossless ones: "vp9
 /// only supported in MP4", "VP8 muxing is currently not supported", and a
-/// plain refusal of the header for TrueHD, FLAC and Opus.
-const MOV_REFUSES: &[&str] = &["vp8", "vp9", "av1", "truehd", "mlp", "flac", "opus", "wavpack"];
+/// plain refusal of the header for TrueHD, FLAC, Opus and TTA.
+///
+/// Windows Media sound it writes, and without the block size and the record
+/// its decoder opens on: the cut said it had succeeded and the sound was
+/// "block_align is not set" to everything that read it back. Yamaha, Flash
+/// and G.722 ADPCM it writes with every frame at the wrong time (6 s of sound
+/// stated as 6 ms), and Microsoft's and IMA's kinds of a `.wav` and
+/// RealAudio 1.0 stop it at the first packet or before it.
+const MOV_REFUSES: &[&str] = &[
+    "vp8", "vp9", "av1", "truehd", "mlp", "flac", "opus", "wavpack", "tta", "wmav1", "wmav2",
+    "adpcm_yamaha", "adpcm_swf", "adpcm_g722", "adpcm_ms", "adpcm_ima_wav", "ra_144",
+];
 
 /// What a WebM holds, which is the shortest list of the lot and the reason
 /// the window has had one container greyed out since before this module.
@@ -423,6 +443,13 @@ mod tests {
         assert!(!holds("mov", "vp9"));
         assert!(!holds("mov", "opus"));
         assert!(holds("mov", "ac3"));
+        // What a .wmv or an old .avi holds.
+        for codec in ["wmav2", "pcm_alaw", "adpcm_ms", "cinepak"] {
+            assert!(!holds("mp4", codec) && holds("mkv", codec) && holds("avi", codec), "{codec}");
+        }
+        assert!(!holds("mov", "wmav2") && holds("mov", "pcm_alaw"));
+        assert!(!holds("mov", "adpcm_ms") && holds("mov", "adpcm_ima_qt") && holds("mov", "adpcm_g726"));
+        assert!(!holds("mp4", "g723_1") && holds("mp4", "pcm_f64le") && holds("mov", "g723_1"));
         // Matroska, and a container this program does not write.
         assert!(holds("mkv", "vp8") && holds("mkv", "truehd"));
         // Signed 8-bit PCM has a tag only in QuickTime; unsigned is a WAV's

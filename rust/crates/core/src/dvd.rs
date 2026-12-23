@@ -824,7 +824,12 @@ fn title_set_of(base: &str) -> Option<(&str, usize)> {
         },
     };
     let number = upper[file..].strip_prefix("VTS_")?.get(..2)?.parse().ok()?;
-    Some((if file == 0 { "." } else { &base[..at] }, number))
+    // A disc at the root of its drive (`D:\VIDEO_TS\...`, or `/VIDEO_TS/...`)
+    // keeps the separator that makes it the root: `D:` alone is wherever the
+    // program last was on that drive, and nothing at all is no folder.
+    let bare = at == 0 || base[..at].ends_with(':');
+    let root = if file == 0 { "." } else { &base[..at + usize::from(bare)] };
+    Some((root, number))
 }
 
 /// The palette of the chain that plays the sectors this title starts at.
@@ -1535,6 +1540,9 @@ mod tests {
             title_set_of("/rec/My disc/VTS_01_1.VOB"),
             Some(("/rec/My disc", 1))
         );
+        // The disc in a drive: its root and not the drive's current folder.
+        assert_eq!(title_set_of(r"D:\VIDEO_TS\VTS_01_1.VOB"), Some((r"D:\", 1)));
+        assert_eq!(title_set_of("/VIDEO_TS/VTS_01_1.VOB"), Some(("/", 1)));
         assert_eq!(title_set_of("/rec/programme.vob"), None);
         // Named from inside the disc's folder.
         assert_eq!(title_set_of("VTS_04_1.VOB"), Some((".", 4)));

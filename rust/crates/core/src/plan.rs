@@ -268,6 +268,155 @@ fn coarse_tick(video: &VideoInfo) -> Option<f64> {
     Some(tick)
 }
 
+/// The recording's pictures as the planner is to take them: on the clock
+/// their times were really kept in, where that is coarser than the
+/// container's.
+///
+/// **A remux does not make a time finer.** `ffmpeg -i x.mkv -c copy x.mp4`
+/// -- OBS's own "Remux Recordings", and the first thing anybody does to a
+/// Matroska a player will not take -- counts in sixteenths of a millisecond,
+/// and a `.ts` made that way in 90 kHz, but every picture is still where the
+/// Matroska had it: on a whole millisecond. Taken at the container's word, a
+/// range opening on the last picture before an entry point lost it (stored
+/// 33 ms ahead of the entry point where a frame is 33.37), and a bound the
+/// editor worked out from the rate fell a third of a millisecond to the wrong
+/// side of its picture two times in three, so the range opened or ended a
+/// picture late. Everything in this file that settles that for a Matroska
+/// file settles it here once it is told the clock.
+///
+/// Asked of the pictures themselves, and only where it could be so: at a rate
+/// whose frame is not a whole number of milliseconds, in a recording whose
+/// entry points are all a whole number of them apart. A true 30 with one
+/// every second or two is that as well, so the pictures of the first few
+/// tenths of a second are read, once a recording, and decide it: on a
+/// millisecond every one, and off the rate by more than the container's own
+/// clock would put them.
+pub(crate) fn on_its_own_clock(src: &crate::Source) -> std::borrow::Cow<'_, VideoInfo> {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let video = &src.video;
+    // Not of a disc's own map, which keeps its times 512 ticks coarse.
+    if src.index_name != "disc index" && stamps_wander(video, &src.points) {
+        return Cow::Owned(VideoInfo { time_base: MILLISECOND, ..video.clone() });
+    }
+    let fd = video.frame_duration();
+    let (tick, off) = (video.time_base, (fd / MILLISECOND - (fd / MILLISECOND).round()).abs());
+    // Fine enough to be told from a millisecond, at a rate that can show it.
+    if !(tick > 0.0 && tick < MILLISECOND / 4.0 && off > 0.01) {
+        return Cow::Borrowed(video);
+    }
+    let Some(first) = src.points.first().map(|p| p.time) else {
+        return Cow::Borrowed(video);
+    };
+    if !src.points.iter().all(|p| on_a_millisecond(p.time - first)) {
+        return Cow::Borrowed(video);
+    }
+    type Key = (String, u64);
+    static SEEN: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let key: Key = (src.input.url.clone(), walked_as(src));
+    let seen = SEEN.get_or_init(Default::default);
+    let known = seen.lock().ok().and_then(|s| s.get(&key).copied());
+    let coarse = known.unwrap_or_else(|| {
+        // Not kept where the pictures could not be read: that may pass.
+        let Some(starts) = picture_starts(src, first, first + 12.5 * fd) else {
+            return false;
+        };
+        let found = kept_in_milliseconds(&starts, fd, tick);
+        if let Ok(mut seen) = seen.lock() {
+            seen.insert(key, found);
+        }
+        found
+    });
+    if coarse {
+        Cow::Owned(VideoInfo { time_base: MILLISECOND, ..video.clone() })
+    } else {
+        Cow::Borrowed(video)
+    }
+}
+
+const MILLISECOND: f64 = 1e-3;
+
+/// What tells the recording an answer was read from apart from another one
+/// now standing under its name, for the answers kept while the program runs:
+/// its length and every entry point, by time and by byte. One exported again
+/// over the old one can have the same length and as many entry points.
+fn walked_as(src: &crate::Source) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (src.duration.to_bits(), src.start_time.to_bits()).hash(&mut h);
+    for p in &src.points {
+        (p.time.to_bits(), p.pos).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The tick a recording's bounds are settled with ([`plan_on`]), in seconds,
+/// for the window, which has to call a picture beside a bound kept or cut away
+/// as the cut does. Reads the head of the recording at the most, once.
+pub fn picture_tick(src: &crate::Source) -> f64 {
+    on_its_own_clock(src).time_base
+}
+
+/// Whether a recording at a constant rate has its pictures' times off that
+/// rate by more than its container's clock rounds them, as a camera that
+/// stamps each picture when it took it has: a tenth of a millisecond here,
+/// half of one there.
+///
+/// Its clock is as good as one of milliseconds however finely the container
+/// counts, and is taken for one. A bound the editor worked out from the rate
+/// lands a fraction of a millisecond after the picture it means as often as
+/// before it, and the range opened or ended a picture late.
+///
+/// Asked of the entry points, each against the one before it, at the average
+/// rate and at the declared one (an average is only as good as the length it
+/// was worked out from), and on fields, since a repeated one moves what
+/// follows by half a frame and is no wandering. More than one in twenty has
+/// to be off: a splice or a dropout is off once.
+fn stamps_wander(video: &VideoInfo, points: &[AccessPoint]) -> bool {
+    let tick = video.time_base;
+    if video.variable_rate || !(tick > 0.0 && tick < MILLISECOND / 4.0) {
+        return false;
+    }
+    let slack = 2.5 * tick + 5e-5;
+    let steady_at = |rate: f64| {
+        let field = 0.5 / rate;
+        let off = points
+            .windows(2)
+            .filter(|w| {
+                let gap = w[1].time - w[0].time;
+                (gap - (gap / field).round() * field).abs() > slack
+            })
+            .count();
+        off * 20 <= points.len().saturating_sub(1)
+    };
+    let known = |rate: f64| rate.is_finite() && rate > 0.0 && rate < 1000.0;
+    known(video.frame_rate)
+        && !steady_at(video.frame_rate)
+        && !(known(video.base_rate) && steady_at(video.base_rate))
+}
+
+/// Within what arithmetic on seconds leaves of a whole number of them.
+fn on_a_millisecond(t: f64) -> bool {
+    let n = t / MILLISECOND;
+    (n - n.round()).abs() < 2e-3
+}
+
+/// Whether pictures `fd` apart that begin at `starts` had their times rounded
+/// to a millisecond before a clock of `tick` got them. See
+/// [`on_its_own_clock`].
+fn kept_in_milliseconds(starts: &[f64], fd: f64, tick: f64) -> bool {
+    let Some(&first) = starts.first() else {
+        return false;
+    };
+    starts.len() >= 4
+        && starts.iter().all(|t| on_a_millisecond(t - first))
+        && starts.windows(2).any(|w| {
+            let gap = w[1] - w[0];
+            (gap - (gap / fd).round().max(1.0) * fd).abs() > 1.5 * tick
+        })
+}
+
 /// The time of the entry point nearest `t`, which is the phase of the grid
 /// the pictures around `t` sit on. 0 where there are none.
 fn phase_near(points: &[AccessPoint], t: f64) -> f64 {
@@ -440,8 +589,10 @@ pub(crate) fn pictures_off_the_grid(video: &VideoInfo) -> bool {
 }
 
 /// The stored times of the pictures that begin between `lo` and `hi`, read
-/// off the recording's packets, in order. `None` where they could not all be
-/// read -- a packet with no time, a read that failed, nothing there.
+/// off the recording's packets, in order. Empty where none does, or where one
+/// has no time to say so by (a DVD's); `None` where the recording could not
+/// be read just now, which may pass, and which is not remembered as the
+/// other two are ([`plan_range_on`]).
 fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
     let mut ictx = crate::input::demux(&src.input.url).ok()?;
     let idx = src.video.stream_index;
@@ -590,7 +741,7 @@ fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
         let t = match pts {
             Some(t) => t,
             None if head_leading.is_some() && dts.is_none() => continue,
-            None => return None,
+            None => return Some(Vec::new()),
         };
         stray_met |= read.last().is_some_and(|&(before, _, _)| crate::index::far_from(t, before));
         read.push((t, dts, true));
@@ -644,7 +795,7 @@ fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
     }
     starts.sort_by(f64::total_cmp);
     starts.dedup();
-    (!starts.is_empty()).then_some(starts)
+    Some(starts)
 }
 
 /// A picture's stored time as a bound on it: itself on a fine clock, two of
@@ -717,6 +868,67 @@ pub fn plan_range(
     t_out: f64,
     opts: &PlanOptions,
 ) -> RangePlan {
+    plan_asking(video, duration, points, t_in, t_out, opts, &|_, _| false)
+}
+
+/// [`plan_range`] with the recording in hand, so that a window too short to
+/// be sure of a picture by the rate is asked for one.
+///
+/// **A camera's own stamps wander.** An Android phone's 60 a second in 90 kHz
+/// has a picture 16.57 ms before an entry point here and there, and a
+/// hand-held clock's thirty a second half a millisecond either side: less
+/// than a frame by more than any rounding, and the range opening on that
+/// picture began on the entry point after it. No slack is right for all of
+/// them -- the same window opened a little way into the picture holds none,
+/// and asking the cutter for one there is an error -- so the pictures say.
+/// Only a window between half a frame and a whole one is asked about, which
+/// a bound on a picture of an ordinary recording never leaves.
+pub(crate) fn plan_range_on(
+    src: &crate::Source,
+    video: &VideoInfo,
+    points: &[AccessPoint],
+    t_in: f64,
+    t_out: f64,
+    opts: &PlanOptions,
+) -> RangePlan {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // The slack the cutter takes a picture into a segment with.
+    let tol = src.video.frame_duration() * 1e-3;
+    // Kept for as long as the program runs, as [`stretch_last_picture`]'s
+    // answers are: the editor plans every range again on every edit.
+    type Key = (String, u64, u64, u64);
+    static SEEN: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let begins = |a: f64, b: f64| {
+        let key: Key = (src.input.url.clone(), walked_as(src), a.to_bits(), b.to_bits());
+        if let Some(known) = seen.lock().ok().and_then(|s| s.get(&key).copied()) {
+            return known;
+        }
+        // Not kept where the pictures could not be read: that may pass.
+        let Some(starts) = picture_starts(src, a - tol, b) else {
+            return false;
+        };
+        let found = starts.iter().any(|&p| p < b - tol);
+        if let Ok(mut seen) = seen.lock() {
+            seen.insert(key, found);
+        }
+        found
+    };
+    plan_asking(video, src.duration, points, t_in, t_out, opts, &begins)
+}
+
+/// `begins` answers whether a picture begins between two instants, for a
+/// window the rate alone finds none in.
+fn plan_asking(
+    video: &VideoInfo,
+    duration: f64,
+    points: &[AccessPoint],
+    t_in: f64,
+    t_out: f64,
+    opts: &PlanOptions,
+    begins: &dyn Fn(f64, f64) -> bool,
+) -> RangePlan {
     // Snap onto the frame grid first. At fractional rates (30000/1001) a
     // request stated in seconds sits between frames, and head/tail durations
     // then round to a different frame count than the caller expects.
@@ -768,8 +980,12 @@ pub fn plan_range(
     // stored a fraction of a tick under a frame, and a range opening there
     // lost its first picture the same way. By a tick, and never by more than
     // the cutter's own slack of a bound on a picture (a thousandth of a
-    // frame). A constant recording on a coarse clock has had its bounds
-    // moved ahead of the pictures already: see [`on_the_pictures`].
+    // frame): 29.97 in an MP4 of 10000 to the second is 333.67 ticks, stored
+    // two thirds of one short here and there, but a window that much under a
+    // frame is as often one opened a fraction of a tick after its picture,
+    // which the range ending there has written. `begins` is asked which. A
+    // constant recording on a coarse clock has had its bounds moved ahead of
+    // the pictures already: see [`on_the_pictures`].
     let tick = video.time_base;
     let coarse = tick.is_finite() && tick > gap * 0.01;
     let whole = gap - if coarse && video.variable_rate {
@@ -798,6 +1014,14 @@ pub fn plan_range(
             // A still is up through any window wider than a bound's slack,
             // and that picture is what a re-encode of it writes.
             if s.frames == 0 && stills && s.end - s.start > eps {
+                s.frames = 1;
+            }
+            // And a picture the rate left no room for: see [`plan_range_on`].
+            if s.frames == 0
+                && s.kind == SegmentKind::Reencode
+                && s.end - s.start > eps
+                && begins(s.start, s.end)
+            {
                 s.frames = 1;
             }
         }
@@ -880,7 +1104,10 @@ pub fn plan_range(
     // Where there is none, the range simply begins at the entry point
     // instead, and the audio is anchored there with it: that is what
     // `effective_in` below reports back.
-    if body_start - t_in >= whole || (stills && body_start - t_in > eps) {
+    if body_start - t_in >= whole
+        || (stills && body_start - t_in > eps)
+        || (body_start - t_in > eps && begins(t_in, body_start))
+    {
         segments.push(Segment {
             kind: SegmentKind::Reencode,
             start: t_in,
@@ -949,16 +1176,17 @@ pub fn plan(
 /// hand, and [`plan`] stays the arithmetic.
 pub fn plan_on(src: &crate::Source, ranges: &[(f64, f64)], opts: &PlanOptions) -> Vec<RangePlan> {
     let seams = seam_times(&src.joins);
-    let ranges = on_the_pictures(&src.video, src.duration, &src.points, ranges);
-    let ranges = at_the_seams(&ranges, &src.joins, &src.points, &src.video);
+    let video = &on_its_own_clock(src);
+    let ranges = on_the_pictures(video, src.duration, &src.points, ranges);
+    let ranges = at_the_seams(&ranges, &src.joins, &src.points, video);
     let ranges = no_sliver_before_a_seam(src, ranges);
-    let ranges = past_the_seam(&ranges, &seams, &src.points, &src.video);
+    let ranges = past_the_seam(&ranges, &seams, &src.points, video);
     let mut plans: Vec<RangePlan> = ranges
         .iter()
         .map(|&(a, b)| {
-            let plan = plan_range(&src.video, src.duration, &src.points, a, b, opts);
+            let plan = plan_range_on(src, video, &src.points, a, b, opts);
             match own_points(src, &plan) {
-                Some(own) => plan_range(&src.video, src.duration, &own, a, b, opts),
+                Some(own) => plan_range_on(src, video, &own, a, b, opts),
                 None => plan,
             }
         })
@@ -1852,6 +2080,132 @@ mod tests {
         let before = 1.783 - 1501.0 / 90_000.0;
         assert_eq!(from(&video, before), (before, SegmentKind::Reencode));
         assert_eq!(from(&video, 1.783 - 0.0160), (1.783, SegmentKind::Copy));
+    }
+
+    /// Every rate on every clock an MP4 or a transport stream counts in:
+    /// opened on any of the last pictures before any entry point, a range is
+    /// planned from that picture, and opened after the last one it is planned
+    /// from the entry point.
+    #[test]
+    fn a_range_opens_on_its_picture_at_every_rate_and_clock() {
+        for fps in [23.976_f64, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 119.88, 120.0] {
+            let fps = if fps * 100.0 % 100.0 != 0.0 { fps.round() * 1000.0 / 1001.0 } else { fps };
+            for scale in [10_000.0, 11_988.0, 12_800.0, 15_360.0, 16_000.0, 24_000.0, 30_000.0, 44_100.0, 48_000.0, 60_000.0, 90_000.0, 1e6] {
+                let mut video = video();
+                video.codec = "h264".into();
+                video.field_order = 1;
+                video.time_base = 1.0 / scale;
+                video.frame_rate = fps;
+                if video.time_base > 0.01 / fps {
+                    continue;
+                }
+                let at = |n: usize| (n as f64 / fps * scale + 1e-6).floor() / scale;
+                let gop = 37;
+                let points: Vec<AccessPoint> = (0..40)
+                    .map(|i| AccessPoint {
+                        time: at(i * gop),
+                        lead_start: at(i * gop),
+                        lead_indices: Vec::new(),
+                        droppable: true,
+                        pos: -1,
+                        measured: true,
+                    })
+                    .collect();
+                let tol = 1e-3 / fps;
+                let begins = |a: f64, b: f64| {
+                    let n = ((a * fps) as usize).saturating_sub(2);
+                    (n..n + 6).any(|n| at(n) >= a - tol && at(n) < b - tol)
+                };
+                let from = |t: f64| {
+                    let (end, opts) = (at(39 * gop), PlanOptions::default());
+                    let plan = plan_asking(&video, end, &points, t, t + 200.0 / fps, &opts, &begins);
+                    (plan.t_in, plan.segments.iter().take_while(|s| s.kind == SegmentKind::Reencode).map(|s| s.frames).sum::<usize>())
+                };
+                for i in 1..30 {
+                    for back in 1..=3 {
+                        let t = at(i * gop - back);
+                        assert_eq!(from(t), (t, back), "{fps} on {scale}, {back} before {i}");
+                    }
+                    // And opened after that picture by more than the cutter's
+                    // slack, however little, it is the range before's alone.
+                    for into in [1.1e-3, 3e-3, 0.2] {
+                        let late = at(i * gop - 1) + into / fps;
+                        // (Stored a tick over a frame apart, a window of a
+                        // whole one is left: planned, as it always was.)
+                        if (at(i * gop) - late) * fps >= 0.999 - 1e-9 {
+                            continue;
+                        }
+                        assert_eq!(from(late), (at(i * gop), 0), "{fps} on {scale}, {into} into it");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Times a Matroska rounded are told from a clock's own rounding, and
+    /// from a rate whose frames are whole milliseconds.
+    #[test]
+    fn a_remux_of_milliseconds_is_told_apart() {
+        for fps in [24_000.0 / 1001.0, 24.0, 30_000.0 / 1001.0, 30.0, 60_000.0 / 1001.0, 60.0] {
+            for scale in [16_000.0, 90_000.0] {
+                let kept = |per: f64| -> Vec<f64> {
+                    (0..12)
+                        .map(|n| ((n as f64 / fps * per).round() / per * scale).round() / scale)
+                        .collect()
+                };
+                assert!(kept_in_milliseconds(&kept(1000.0), 1.0 / fps, 1.0 / scale), "{fps} {scale}");
+                assert!(!kept_in_milliseconds(&kept(scale), 1.0 / fps, 1.0 / scale), "{fps} {scale}");
+            }
+        }
+        let steady: Vec<f64> = (0..12).map(|n| n as f64 * 0.04).collect();
+        assert!(!kept_in_milliseconds(&steady, 0.04, 1.0 / 90_000.0));
+    }
+
+    /// A picture nearer the entry point than a frame is kept where one is
+    /// there, and the window is left alone where none is.
+    #[test]
+    fn a_window_short_of_a_frame_is_asked_for_its_picture() {
+        let mut video = video();
+        (video.frame_rate, video.base_rate, video.time_base) = (60.0, 60.0, 1.0 / 90_000.0);
+        let points = points(40, 1.0 / 60.0);
+        let key = points[10].time;
+        let picture = key - 0.01657;
+        let begins = |a: f64, b: f64| a <= picture + 1e-5 && picture < b;
+        let from = |t_in: f64, begins: &dyn Fn(f64, f64) -> bool| {
+            let p = plan_asking(&video, 300.0, &points, t_in, key + 5.0, &PlanOptions::default(), begins);
+            assert!(p.segments.iter().all(|s| s.frames > 0), "{:?}", p.segments);
+            (p.t_in, p.segments[0].kind)
+        };
+        assert_eq!(from(picture, &begins), (picture, SegmentKind::Reencode));
+        assert_eq!(from(picture, &|_, _| false), (key, SegmentKind::Copy));
+        assert_eq!(from(picture + 0.002, &begins), (key, SegmentKind::Copy));
+        // A window with a frame of room is planned without asking.
+        assert_eq!(from(key - 1.0 / 60.0, &|_, _| unreachable!()).1, SegmentKind::Reencode);
+    }
+
+    /// Stamps that wander are told from a clock's rounding, a repeated field,
+    /// one splice and an average worked out a little wrong.
+    #[test]
+    fn stamps_that_wander_are_told_from_rounding() {
+        let mut video = video();
+        let fps = 30_000.0 / 1001.0;
+        (video.frame_rate, video.base_rate, video.time_base) = (fps, fps, 1.0 / 90_000.0);
+        let with = |off: &dyn Fn(usize) -> f64| {
+            let mut points = points(60, 1.0 / fps);
+            for (i, p) in points.iter_mut().enumerate() {
+                p.time = ((i as f64 * 15.0 / fps + off(i)) * 90_000.0).round() / 90_000.0;
+            }
+            points
+        };
+        let jitter = |i: usize| [0.0, 4e-4, -3e-4, 1e-4, -5e-4][i % 5];
+        assert!(stamps_wander(&video, &with(&jitter)));
+        assert!(!stamps_wander(&video, &with(&|_| 0.0)));
+        assert!(!stamps_wander(&video, &with(&|i| (i / 3) as f64 * 0.5 / fps)));
+        assert!(!stamps_wander(&video, &with(&|i| if i > 30 { 0.0071 } else { 0.0 })));
+        video.frame_rate = fps * 0.9995;
+        assert!(!stamps_wander(&video, &with(&|_| 0.0)));
+        video.variable_rate = true;
+        assert!(!stamps_wander(&video, &with(&jitter)));
     }
 
     /// A screen recording declares 30 and averages 12.8: a range opened on

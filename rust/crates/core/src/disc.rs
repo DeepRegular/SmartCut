@@ -600,7 +600,12 @@ fn named_on_a_disc(path: &str) -> Option<(&str, &str)> {
     // `at` is where the directory in front of `STREAM` ends, `rest` the name
     // behind it.
     let (at, root, rest) = match plain.rfind("/STREAM/") {
-        Some(at) => (at, &path[..at], &path[at + "/STREAM/".len()..]),
+        Some(at) => {
+            // At the root of its drive the disc is `D:\` and not `D:`, which
+            // is wherever the program last was there.
+            let bare = at == 0 || path[..at].ends_with(':');
+            (at, &path[..at + usize::from(bare)], &path[at + "/STREAM/".len()..])
+        }
         None if plain.starts_with("STREAM/") => (0, ".", &path["STREAM/".len()..]),
         // And named from inside `STREAM` itself, `00001.m2ts` typed there:
         // the disc is the folder above. Asked only of a bare name, with no

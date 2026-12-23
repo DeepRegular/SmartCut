@@ -68,6 +68,10 @@ pub fn media_info(path: &str) -> Result<MediaInfo> {
         let size = if (*p).pb.is_null() { -1 } else { ff::ffi::avio_size((*p).pb) };
         (size, (*p).duration, (*p).bit_rate, (*p).nb_programs, (*p).nb_chapters)
     };
+    // Neither a length nor a rate where both are libavformat's guess off the
+    // codecs' nominal rates: see [`crate::index::length_guessed`].
+    let guessed = crate::index::length_guessed(&ictx);
+    let (duration, bit_rate) = if guessed { (0, 0) } else { (duration, bit_rate) };
     if size > 0 {
         push(&mut general, "size", bytes(size as u64));
     }
@@ -310,7 +314,7 @@ pub fn media_info(path: &str) -> Result<MediaInfo> {
             push(&mut facts, "bitrate", bits(raw.bit_rate as f64));
         }
         let length = s.duration();
-        if length != ff::ffi::AV_NOPTS_VALUE && length > 0 {
+        if length != ff::ffi::AV_NOPTS_VALUE && length > 0 && !guessed {
             push(&mut facts, "duration", clock(length as f64 * f64::from(s.time_base())));
         }
         let meta = s.metadata();

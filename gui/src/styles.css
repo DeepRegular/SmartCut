@@ -1505,6 +1505,9 @@ input[type="number"]::-webkit-outer-spin-button {
    positioned against, and it stands in for the control in the row's layout. */
 .drop { position: relative; display: inline-flex; }
 .drop > select { width: 100%; }
+/* The sentence beside the master's picker wraps before the picker gives up
+   the clip's name: a long one left it "1:". */
+#row-master > .drop { min-width: 180px; }
 /* Not `.menu`: that name is already the brand menu's, and its `top` would
    still apply here -- an absolutely positioned box given both a top and a
    bottom is stretched between them, which is a full-width sliver and not a

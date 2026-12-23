@@ -861,6 +861,7 @@ function pairPicker() {
   // Not the list scrolling itself, though: see `inDropMenu`.
   window.addEventListener("wheel", (ev) => inDropMenu(ev) || close(), true);
   window.addEventListener("scroll", (ev) => inDropMenu(ev) || close(), true);
+  window.addEventListener("resize", close);
 
   face.addEventListener("keydown", (ev) => {
     const step = (dir) => {

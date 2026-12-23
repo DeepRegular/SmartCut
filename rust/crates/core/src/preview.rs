@@ -571,12 +571,18 @@ pub fn play_from(
     let tol = fd * 1e-3;
     // A bound within a coarse clock's ticks of a picture is that picture's,
     // as the cut settles it ([`crate::plan::plan_on`]).
-    let slack = crate::cut::on_a_picture_slack(&src.video);
+    // On the clock the pictures' times were kept in, as it settles it, and
+    // the end with it: a Matroska's picture is stored up to a millisecond
+    // ahead of an end worked out from the rate, and the first picture of what
+    // was cut was played at the join.
+    let video = crate::plan::on_its_own_clock(src);
+    let slack = crate::cut::on_a_picture_slack(&video);
+    let until = crate::plan::on_a_picture(&video, src.duration, &src.points, until);
     let copied = (!woven)
         .then(|| {
-            crate::plan::plan_range(
-                &src.video,
-                src.duration,
+            crate::plan::plan_range_on(
+                src,
+                &video,
                 &src.points,
                 from,
                 until,
@@ -646,7 +652,12 @@ pub fn play_from(
                     }
                 }
             }
-            if t >= until - 1e-6 {
+            // Within the cut's own slack of the end, not a microsecond: a
+            // 90 kHz clock cannot hold a frame of 23.976 or 59.94, and the
+            // picture after an end worked out from the rate is stored up to
+            // half a tick before it. Played, it was the first picture of
+            // what was cut, standing at the join.
+            if t >= until - tol {
                 // The end of the stretch, which stops the playing -- unless
                 // nothing of it has been played: a seek that landed past the
                 // whole of a short range is the late landing below, and is

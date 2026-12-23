@@ -4856,6 +4856,7 @@ function divideRows(found) {
     const had = was ? normalise(was.cuts) : [];
     const fresh = !opened(clip);
     const owed = was && was.fresh && Array.isArray(was.partCuts) ? was.partCuts : [];
+    const after = clip.after;
     const rows = [clip];
     for (let k = 1; k <= d.at.length; k++) rows.push(copyRow(clip));
     // Not a row the editor can go back to any more; see `editor-back`.
@@ -4899,12 +4900,16 @@ function divideRows(found) {
       }
       row.reencode = null;
       row.posterSig = null;
+      // What follows the row follows its last part: kept on every one, its
+      // dissolve into the next recording was laid between the parts as well,
+      // and a joined file lost that many seconds at each of them.
+      if (k < d.at.length) row.after = null;
     });
     clips.splice(clips.indexOf(clip) + 1, 0, ...rows.slice(1));
     // With the length it had then, which 分割を元に戻す runs that edit's
     // last cut on from (`undivide`), and the end of the editor's timeline
     // that edit was made on (`seen`), which goes back with it.
-    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur, seen: clip.seen });
+    made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur, seen: clip.seen, after });
     parts += rows.length;
   }
   if (!made.length) {
@@ -4969,6 +4974,7 @@ async function undivide(taken) {
   clips = clips.filter((c) => !gone.has(c));
   for (const m of taken.divided) {
     m.clip.edit = m.edit;
+    m.clip.after = m.after;
     // And the end of the timeline it was made on, as キャンセル puts a
     // visit's back (`putBack`): left at part 1's visit's -- longer, on a
     // recording grown since -- the read of that visit landing after this
@@ -11665,6 +11671,10 @@ async function startExport() {
     // it stands once the minutes of writing are over. See `verifyWritten`.
     const ranges = rangesOf(clip);
     const keptSecs = keepsOf(clip).reduce((n, k) => n + (k.b - k.a), 0);
+    // And which of its tracks go, which the check pairs the file's by: told of
+    // none, it held a second track written alone to the length of the first.
+    const dropStreams = opened(clip) ? clip.edit.dropStreams || [] : [];
+    const dropPids = opened(clip) ? subpictureDrops(clip) : clip.dropPids;
     const marksSent = settings.keyframes && !disc ? liveMarksOf(clip) : [];
     // And a disc's chapter points, which go into the playlist only once
     // every stream is written: worked out then from the row as it stands,
@@ -11695,12 +11705,12 @@ async function startExport() {
         // and not per list: the audio settings above are one answer for the
         // whole run, but which of a recording's own streams are wanted is a
         // fact about that recording.
-        dropStreams: opened(clip) ? clip.edit.dropStreams || [] : [],
+        dropStreams,
         // And what the chooser switched off when the disc was read, for a row
         // nobody has opened the editor on. Only then: once there is an edit,
         // the track menu's answer is the answer, and sending both would let a
         // track switched back on in the editor be switched off again here.
-        dropPids: opened(clip) ? subpictureDrops(clip) : clip.dropPids,
+        dropPids,
         subtitles: settings.subtitles,
         // A standing answer rather than one of this project's: the box is
         // in 環境設定. See `prefs.dataBroadcast`.
@@ -11769,7 +11779,7 @@ async function startExport() {
       // that does not match what was asked for is not done.
       let detail = "";
       if (prefs.get("verify") === true && !abort) {
-        const v = await verifyWritten(clip, out, [{ path: clip.path, ranges, after: null }], share, null, sound);
+        const v = await verifyWritten(clip, out, [{ path: clip.path, ranges, after: null, dropStreams, dropPids }], share, null, sound);
         if (v.failed) {
           // Still indexed on a disc, as a file that failed the check is
           // still kept: the stream is written whole, and a disc pass that
@@ -12998,7 +13008,9 @@ async function saveProject(rename = false) {
   }
   // Over the job this window was opened on only while it is still that job:
   // see `holdingQueuedJob`. Let go of, the list is asked a name for below.
+  const gen = listGen;
   if (!rename && projectPath && (projectPath !== queuedJob || (await holdingQueuedJob()))) {
+    if (gen !== listGen) return false;
     return writeProject(projectPath);
   }
   const picked = await dialog.save({
@@ -13006,6 +13018,11 @@ async function saveProject(rename = false) {
     filters: [{ name: t("dialog.project"), extensions: [PROJECT_EXT] }],
   });
   if (!picked) return false;
+  // The list the name was asked for has been put down since (the picker holds
+  // no window behind it): written, the other project now on screen went over
+  // the first one's file, which is the name the picker offers. Asked again,
+  // of the list that is up.
+  if (gen !== listGen) return saveProject(true);
   // The picker hands back what was typed, and what was typed is often a name
   // without an extension -- which would make a file its own filter would not
   // show again. So it is put on here rather than trusted to the dialog.
@@ -13027,6 +13044,8 @@ async function saveProject(rename = false) {
       kind: "warning",
     });
     if (!go) return false;
+    // As after the picker, which this question holds no better.
+    if (gen !== listGen) return saveProject(true);
   }
   return writeProject(to);
 }
@@ -13109,6 +13128,9 @@ function dropPendingAdds() {
 async function newProject() {
   if (!(await askReplace(t("project.newTitle"), t("project.newBody")))) return;
   dropPendingAdds();
+  // Before the wait in `remove`, which empties the list first: a Ctrl+S in it
+  // wrote that empty list over the project just put down.
+  projectPath = "";
   await remove(clips.slice(), { undoable: false });
   // Back to the defaults -- unless the settings are being carried, in which
   // case the answer to "what should a new list be written as" is the one
@@ -13125,7 +13147,6 @@ async function newProject() {
   projectAsSaved = null;
   settingsAsSaved = null;
   showSettings();
-  projectPath = "";
   tempProject = "";
   // An empty list is nobody's job, whatever this window was opened on.
   queuedJob = "";
@@ -13182,12 +13203,6 @@ async function loadProject(path, given = null, picked = false) {
     return false;
   }
   if (!(await sharesAsked(doc))) return false;
-  // Asked again where the list has moved while the file was read or that
-  // question stood, as after the picker (`openProject`).
-  if (
-    picked && (shapeOf() !== was || cutPendingId !== null || exporting || starting) &&
-    !(await askReplace())
-  ) return false;
   // Asked before anything is taken down, so that the list is put up without
   // a wait in the middle of it. See where `byHand` is used below.
   // Picked by hand (`picked`: プロジェクトを開く, a drop) it is asked even
@@ -13198,10 +13213,18 @@ async function loadProject(path, given = null, picked = false) {
     path && (picked || path !== queuedJob) && !isTool() && (await queuedCopy(path))
       ? { born: await bornInQueue(path) }
       : null;
+  // Asked again where the list has moved while the file was read or that
+  // question stood, as after the picker (`openProject`).
+  if (
+    picked && (shapeOf() !== was || cutPendingId !== null || exporting || starting) &&
+    !(await askReplace())
+  ) return false;
   // Not merely emptied: a lane reading a row has to be told to stop, and the
   // editor open on one has nothing left to be about. All of which `remove`
   // already knows how to do.
   dropPendingAdds();
+  // The old list's file is let go of first; see `newProject`.
+  projectPath = "";
   await remove(clips.slice(), { undoable: false });
   // Whether this project has an output of its own. One saved from the 入力
   // screen has not been given one and says nothing about it; see
@@ -14373,6 +14396,7 @@ async function projectForQueue() {
   const taken = path !== tempProject;
   // What the copy holds, in the tick it is captured: see `writeProject`.
   const took = {};
+  const n = clips.length;
   if (!(await putProject(path, true, true, took))) {
     // A name just taken (`queue_temp_path` makes the file to take it) goes
     // back: an empty project in the queue's folder is nobody's.
@@ -14385,7 +14409,10 @@ async function projectForQueue() {
   // it had the first time. See `touchQueuedJob`; nothing where it is not in
   // the queue.
   if (!taken) {
-    await invoke("batch_touch", { path, note: t("batch.clips", { n: clips.length }) }).catch(() => {});
+    await invoke("batch_touch", {
+      path,
+      note: t("batch.clips", { n: gen === listGen ? clips.length : n }),
+    }).catch(() => {});
   }
   // Kept, so that a list registered twice is written to the one file and
   // refused as the duplicate it is, rather than piling up copies of itself.
@@ -14941,13 +14968,18 @@ el("batch-clear-done").addEventListener("click", async () => {
 el("batch-clear-all").addEventListener("click", async () => {
   showBatchMenu(false);
   if (!batchJobs.length) return;
+  const asked = new Set(batchJobs.map((j) => j.path));
   const go = await dialog.ask(t("batch.clearBody", { n: batchJobs.length }), {
     title: t("batch.clearTitle"),
     kind: "warning",
   });
-  if (!go) return;
-  const gone = batchJobs;
-  batchJobs = [];
+  // Nor under a run started with the question up, whose rows these are now.
+  if (!go || batchRunning) return;
+  // The rows the question counted, and not one the list window has registered
+  // since: it went too, and its copy with it, which can be all there is of an
+  // untitled list.
+  const gone = batchJobs.filter((j) => asked.has(j.path));
+  batchJobs = batchJobs.filter((j) => !asked.has(j.path));
   batchPicked.clear();
   batchAnchor = -1;
   await saveQueue();
@@ -15114,6 +15146,8 @@ async function runBatch() {
   // The list on screen is about to be replaced, once per job. Asked once,
   // here, and never again while the queue runs.
   if (!(await askReplace(t("batch.replaceTitle"), t("batch.replaceBody")))) return;
+  // A second press in those waits: two walks went over the one queue.
+  if (batchRunning || exporting) return;
   cancelAfter();
   batchRunning = true;
   batchStopped = false;

@@ -374,8 +374,9 @@ struct SourceInfo {
     /// two such gaps -- and end the selection on the point itself, which is
     /// where the cutter copies up to. See [`smartcut_core::VideoInfo::closest`].
     closest: f64,
-    /// The video stream's clock tick, in seconds: a thousandth on Matroska,
-    /// WebM and an MP4 counting in 1000ths. Where it is coarse against a
+    /// The tick of the clock the pictures' times were kept in, in seconds: a
+    /// thousandth on Matroska, WebM, an MP4 counting in 1000ths, and what was
+    /// remuxed out of one of them. Where it is coarse against a
     /// frame the cutter takes a bound within two ticks of a picture as that
     /// picture (plan.rs `on_the_pictures`), and the window has to read its
     /// joins the same way. See `coarseTick` in `main.js`.
@@ -1576,7 +1577,11 @@ fn info_of(src: &Source) -> SourceInfo {
         variable: src.video.variable_rate,
         least_gap: src.video.least_gap(),
         closest: if src.video.closest.is_finite() { src.video.closest.max(0.0) } else { 0.0 },
-        time_base: tick_of(src.video.time_base),
+        // The clock the pictures' times were kept in, not the container's: a
+        // Matroska remuxed to .mp4 keeps them on whole milliseconds, the cut
+        // settles its bounds by that, and the window has to call the picture
+        // beside OUT kept or cut away as the cut does.
+        time_base: tick_of(smartcut_core::plan::picture_tick(src)),
         has_audio: src.audio.is_some(),
         audio_channels: src.audio.as_ref().map_or(0, |a| a.channels),
         audio_sample_rate: src.audio.as_ref().map_or(0, |a| a.sample_rate),
@@ -8173,7 +8178,9 @@ fn image_of(at: &std::path::Path) -> Result<std::path::PathBuf, String> {
     // A drive or the root has no name and nothing beside it. `E:\.iso` would
     // be inside the very folder it is made of.
     let Some(name) = at.file_name() else {
-        return Err(format!(
+        return Err(trf!(
+            "{}: イメージはディスクのフォルダーの隣に作りますが、ここには隣がありません。\
+             ディスク用のフォルダーを選んでください",
             "{}: an image goes beside the disc's folder, and this has nothing beside it. \
              Choose a folder for the disc",
             at.display()
@@ -8288,7 +8295,11 @@ async fn bdav_drop(dir: String) -> Result<String, String> {
             _ => false,
         };
         if !imaged {
-            return Err(format!("{} is kept: there is no image of it beside it", at.display()));
+            return Err(trf!(
+                "{} は残します（隣にこのディスクのイメージがありません）",
+                "{} is kept: there is no image of it beside it",
+                at.display()
+            ));
         }
         smartcut_core::bdav::remove_disc(&at).map_err(|e| e.to_string())?;
         Ok(at.to_string_lossy().into_owned())

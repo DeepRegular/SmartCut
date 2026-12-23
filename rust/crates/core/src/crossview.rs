@@ -826,7 +826,7 @@ impl<'s> Reader<'s> {
             shape,
             master,
             turn: src.video.shape.turn.within(master.shape.turn),
-            slack: on_screen_slack(in_tb, step),
+            slack: on_screen_slack(crate::plan::on_its_own_clock(src).time_base, step),
             spent: false,
             drained: false,
             first: None,

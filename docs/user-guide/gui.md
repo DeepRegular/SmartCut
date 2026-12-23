@@ -672,7 +672,7 @@ picture in the cut editor** in Preferences, on out of the box, and apart from
 > with the picture that begins there, a field (a sixtieth of a second) after the
 > frame on screen. Up to 0.8.6 the four pictures were shown as they were, so one
 > frame in five had no picture of its own: the filmstrip drew it black in
-> `1 frame` mode and stepping went straight past it.
+> `Frame by frame` mode and stepping went straight past it.
 
 **Every number on this screen is on the output's clock.** What you cut does not
 go grey — it disappears. The scrubber shrinks, the filmstrip closes over the
@@ -1343,9 +1343,13 @@ has the copied pictures rewritten to say it (H.264, HEVC and MPEG-2).
 A row that matches the master is smart-rendered exactly as it would be on its
 own. **A row that does not is decoded and written afresh to fit** — another
 size is scaled, another frame rate is converted by holding or passing over
-pictures, another sound is re-encoded. Only that row. Which rows, and why, is
-listed under the master clip on the output settings screen, and where the
-pictures are written afresh the output screen says it again under the picture:
+pictures, another sound is re-encoded. Only that row's pictures are. A sound
+track is described once for the whole file, so one row whose sound is unlike the
+master's has that track re-encoded from end to end, the master's own stretch
+included. The rows whose pictures are written afresh, and why, are listed under
+the master clip on the output settings screen; where only sound differs, it says
+on how many. For pictures written afresh the output screen says it again under
+the picture:
 
 ```
 holiday.mp4 — its pictures are not the shape of the master (episode01.ts), so every one of them is written afresh (frame size 1440x1080 → 1920x1080  /  frame rate 25 → 29.97)
@@ -1354,8 +1358,8 @@ holiday.mp4 — its pictures are not the shape of the master (episode01.ts), so 
 Where the master's sound is TrueHD or DTS, a row whose sound is another codec
 cannot be joined: that sound is carried through as it is, never rewritten, and
 there is nowhere in it for another codec's. Such a list is refused before
-anything is written. Make that row the master, or name a codec with
-`Audio codec`.
+anything is written. Make that row the master, or set **Audio** to
+`Re-encode everything` and name a codec with `Audio codec`.
 
 Three things a joined run does differently, all for the same reason — the file
 has one of each of them:
@@ -2045,9 +2049,8 @@ update themselves this way. The deb is updated by APT and the Flatpak by
 ![About](../images/usage-about.png)
 
 **About SmartCut** gives the versions: the program and the cutting engine, the
-FFmpeg libraries actually loaded and their licence, and the platform. **This is
-the one place in either window where text can be selected and copied**, so you
-can quote it straight into a bug report.
+FFmpeg libraries actually loaded and their licence, and the platform. The text can be
+selected and copied, so you can quote it straight into a bug report.
 
 ---
 

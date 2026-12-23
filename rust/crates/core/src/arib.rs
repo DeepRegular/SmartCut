@@ -914,6 +914,13 @@ pub fn encode(text: &str) -> Vec<u8> {
 /// character, never inside one: half a JIS pair is a different character
 /// rather than a shorter name.
 pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
+    let joined;
+    let text = if text.contains(['\u{3099}', '\u{309A}']) {
+        joined = compose(text);
+        joined.as_str()
+    } else {
+        text
+    };
     let mut out: Vec<u8> = Vec::new();
     let mut mode: Option<Writing> = None;
     // Which two-byte set is designated into G0. It begins as the kanji set,
@@ -928,7 +935,12 @@ pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
         // which is a word in brackets standing for a single cell. A line
         // break and a space are written against no set at all: both mean the
         // same thing whichever one is invoked, so they are written where they
-        // are and leave the state alone.
+        // are and leave the state alone. A line ending in two characters, as
+        // Windows writes one, is one line break.
+        if rest.starts_with("\r\n") {
+            at += 1;
+            continue;
+        }
         let (against, body, took): (Option<Writing>, [u8; 2], usize) = match c {
             '\n' => (None, [0x0D, 0], 1),
             ' ' => (None, [0x20, 0], 1),
@@ -1013,6 +1025,35 @@ pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
                 g0 = to;
             }
         }
+    }
+    out
+}
+
+/// The kana with a voicing mark as a character of its own put back into one:
+/// a file name made on a Mac is written `カ` and U+3099 rather than `ガ`, and
+/// a recording named after its file went onto a disc as `カ〓`.
+fn compose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Each voiced kana stands right after its plain one, and each
+        // semi-voiced one after that.
+        let (step, plain, alone) = match c {
+            '\u{3099}' => (1, "かきくけこさしすせそたちつてとはひふへほゝカキクケコサシスセソタチツテトハヒフヘホヽ", '゛'),
+            '\u{309A}' => (2, "はひふへほハヒフヘホ", '゜'),
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        let whole = match out.chars().next_back() {
+            Some('ウ') if step == 1 => Some('ヴ'),
+            Some(k) if plain.contains(k) => char::from_u32(k as u32 + step),
+            _ => None,
+        };
+        if whole.is_some() {
+            out.pop();
+        }
+        out.push(whole.unwrap_or(alone));
     }
     out
 }
@@ -1149,6 +1190,20 @@ mod tests {
         // Cut short, the word goes whole or not at all.
         let short = encode_within(name, 4);
         assert!(!decode(&short).contains("[4"), "{:?}", decode(&short));
+    }
+
+    /// A file name off a Mac, and a line ending off Windows.
+    #[test]
+    fn writes_a_mark_of_its_own_and_a_two_character_line_ending() {
+        let name =
+            "カ\u{3099}ンダムとハ\u{309A}ンタ\u{3099} ウ\u{3099}ほ\u{309A}すゝ\u{3099}あ\u{3099}";
+        assert_eq!(encode(name), encode("ガンダムとパンダ ヴぽすゞあ゛"));
+        assert_eq!(decode(&encode(name)), "ガンダムとパンダ ヴぽすゞあ゛");
+        assert_eq!(encode("一行目\r\n二行目"), encode("一行目\n二行目"));
+        assert_eq!(
+            encode_within("カ\u{3099}カ\u{3099}", 4),
+            encode_within("ガガ", 4)
+        );
     }
 
     #[test]

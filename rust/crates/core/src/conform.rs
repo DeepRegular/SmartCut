@@ -368,12 +368,14 @@ impl SoundRecord {
                     block,
                 })
             }
-            // The last 24 bytes, in an atom of its own or not: the frame
-            // length, the version, the depth, the three Rice parameters and
-            // the channels. The longest run, the largest frame, the average
-            // bit rate and the sample rate after them are not decoded by.
+            // The 24 bytes after the atom's head, as the decoder reads them
+            // (a recording of more than two channels made on a Mac has its
+            // channel layout after those): the frame length, the version, the
+            // depth, the three Rice parameters and the channels. The longest
+            // run, the largest frame, the average bit rate and the sample
+            // rate after them are not decoded by.
             Id::ALAC => {
-                let cookie = extra.get(extra.len().checked_sub(24)?..)?;
+                let cookie = extra.get(12..36).or_else(|| extra.get(..24))?;
                 exact(
                     "alac",
                     format!("{} bit", cookie[5]),
@@ -507,8 +509,8 @@ impl std::fmt::Display for SoundRecord {
 /// type, the rate, the channel configuration and whether frames are the
 /// short 960. SBR stated first (object type 5 or 29) is read through to the
 /// core it is on, which is what a config stating it last, or not at all,
-/// opens with. A config of another kind -- another object type, or channels
-/// laid out in the config itself -- is every byte of it.
+/// opens with. Channels laid out in the config itself are read by
+/// [`laid_out`]; a config of another object type is every byte of it.
 fn aac_config(extra: &[u8]) -> Option<Vec<u32>> {
     let mut at = 0usize;
     let mut bits = |n: usize| -> Option<u32> {
@@ -533,10 +535,53 @@ fn aac_config(extra: &[u8]) -> Option<Vec<u32>> {
         rate(index, &mut bits)?;
         object = bits(5)?;
     }
-    if !(1..=4).contains(&object) || channels == 0 {
-        return Some(extra.iter().map(|&b| u32::from(b)).collect());
+    let whole = || Some(extra.iter().map(|&b| u32::from(b)).collect());
+    if !(1..=4).contains(&object) {
+        return whole();
+    }
+    if channels == 0 {
+        return match laid_out(&mut bits) {
+            Some(layout) => Some([vec![object, core, channels], layout].concat()),
+            None => whole(),
+        };
     }
     Some(vec![object, core, channels, bits(1)?])
+}
+
+/// The rest of a config that lays its channels out itself, up to the comment
+/// at its end: FFmpeg writes its own version there (2.1, quad and 7.1), and
+/// two clips made before and after an update of it are the same sound.
+fn laid_out(bits: &mut dyn FnMut(usize) -> Option<u32>) -> Option<Vec<u32>> {
+    let mut out = vec![bits(1)?];
+    let on_a_core = bits(1)?;
+    out.push(on_a_core);
+    if on_a_core == 1 {
+        out.push(bits(14)?);
+    }
+    // The extension flag; the element's tag, profile and rate; and how many
+    // front, side, back, low-frequency, data and coupling elements.
+    for n in [1, 4, 2, 4] {
+        out.push(bits(n)?);
+    }
+    let mut elements = Vec::with_capacity(6);
+    for n in [4, 4, 4, 2, 3, 4] {
+        elements.push(bits(n)?);
+    }
+    // Mono, stereo and matrix mixdowns, each where it is said to be there.
+    for n in [4, 4, 3] {
+        let there = bits(1)?;
+        out.push(there);
+        if there == 1 {
+            out.push(bits(n)?);
+        }
+    }
+    for (&count, width) in elements.iter().zip([5, 5, 5, 4, 4, 5]) {
+        for _ in 0..count {
+            out.push(bits(width)?);
+        }
+    }
+    out.extend(elements);
+    Some(out)
 }
 
 /// The three headers of a Vorbis record: laced as Matroska keeps them, or
@@ -1189,6 +1234,34 @@ mod tests {
         assert!(!aac(&[0x11, 0x94]).reads_under(&lc));
         assert!(aac(&[]).reads_under(&lc));
         assert!(lc.reads_under(&aac(&[])));
+    }
+
+    /// AAC that lays its channels out in its config, by the layout and not
+    /// by the writer's name after it.
+    #[test]
+    fn a_layout_in_the_config_is_compared_without_its_comment() {
+        // What FFmpeg writes for 2.1 (object type 2, 48 kHz, configuration
+        // 0): a front pair and a low-frequency element, and its version.
+        let made_by = |comment: &[u8], front: &str| {
+            // Object, rate, channels; the three flags; tag, profile, rate;
+            // the counts of the elements; no mixdowns; the elements.
+            let said = [
+                "00010", "0011", "0000", "000", "0000", "01", "0011", "0001", "0000", "0000", "01",
+                "000", "0000", "000", front, "0000",
+            ]
+            .concat();
+            let mut out: Vec<u8> = said
+                .as_bytes()
+                .chunks(8)
+                .map(|b| b.iter().fold(0, |v, &c| v << 1 | (c - b'0')) << (8 - b.len()))
+                .collect();
+            out.push(comment.len() as u8);
+            out.extend(comment);
+            record(ff::codec::Id::AAC, &out, 0, 0)
+        };
+        let ours = made_by(b"Lavc61.19.101", "10000");
+        assert!(made_by(b"Lavc60.3.100", "10000").reads_under(&ours));
+        assert!(!made_by(b"Lavc61.19.101", "10001").reads_under(&ours));
     }
 
     /// Opus by its gain and channel map, not by the samples it skips.

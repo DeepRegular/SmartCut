@@ -1698,7 +1698,7 @@ fn with_pictures_once(
     // spaced against it.
     let duration = match idx.end {
         Some(end) if end > outline.duration => end,
-        _ => outline.duration,
+        _ => outline.guessed.unwrap_or(outline.duration),
     };
     let track = collector.finish(duration);
     let src = assemble(path, outline, idx, "packet scan")?;
@@ -1798,6 +1798,7 @@ fn assemble(
         subpictures,
         dropped,
         duration,
+        guessed,
         stated_end,
         start_time,
         chapters,
@@ -2117,7 +2118,7 @@ fn assemble(
     let end = end.filter(|e| stated_end.is_none_or(|s| e.to_bits() != s.to_bits()));
     let duration = match end {
         Some(end) if end > duration => end,
-        _ => duration,
+        _ => guessed.unwrap_or(duration),
     };
 
     let mut src = Source {
@@ -2182,6 +2183,13 @@ pub struct Outline {
     /// recording ends instead and `duration` is it less the start: see
     /// [`stated_end_length`]. Kept to know a seek index that holds it.
     pub(crate) stated_end: Option<f64>,
+    /// The length libavformat worked out of the codecs' nominal bit rates
+    /// where the container states none ([`index::length_guessed`]).
+    /// `duration` is nought there, as it is where no guess could be made, and
+    /// the walk's end is the length: a Matroska whose recorder was killed
+    /// opened as 104 s for 14.9, and what was joined to it began at 104. Used
+    /// only where no walk gives one.
+    pub(crate) guessed: Option<f64>,
     /// Container start time. MPEG-TS does not begin at zero.
     pub start_time: f64,
     /// The chapter points the container itself carries, in seconds on the
@@ -2231,7 +2239,8 @@ impl Outline {
             graphics: self.graphics,
             subpictures: self.subpictures,
             dropped: self.dropped,
-            duration: self.duration,
+            // Nothing was walked: the guess is all there is.
+            duration: self.guessed.unwrap_or(self.duration),
             start_time: self.start_time,
             chapters: self.chapters,
             byte_seekable: self.byte_seekable,
@@ -2685,6 +2694,11 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     // [`stated_end_length`].
     let read_as_end = stated_end_length(&ictx, &input.url, stated, start_time);
     let duration = read_as_end.unwrap_or(stated);
+    // Nor is one libavformat guessed a length: see [`Outline::guessed`]. Not
+    // of an MPEG program or transport stream, whose walk does not follow the
+    // sound past the pictures: the longer of the two stands there.
+    let mpeg = ictx.format().name().split(',').any(|n| matches!(n.trim(), "mpeg" | "mpegts"));
+    let guessed = (duration > 0.0 && !mpeg && index::length_guessed(&ictx)).then_some(duration);
 
     let read_audio = |a: &ff::format::stream::Stream| {
         let p = a.parameters();
@@ -2734,6 +2748,13 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
             known
         })
         .map(|s| read_audio(&s))
+        .collect();
+    let heard: Vec<i32> = (audios.iter())
+        .filter(|a| a.sample_rate > 0 && a.channels > 0)
+        .map(|a| a.pid)
+        .collect();
+    let audios: Vec<AudioInfo> = audios
+        .into_iter()
         // A track the container never managed to describe is not a track
         // this program can carry. It happens on a broadcast recording whose
         // service changes its map part-way through: the map names a second
@@ -2745,7 +2766,10 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         // carried as far as the write and failing the whole cut there.
         .filter(|a| {
             let described = a.sample_rate > 0 && a.channels > 0;
-            if !described {
+            // Nor is anything missing where the sound is there under the same
+            // PID: a Blu-ray's TrueHD is listed twice, itself and the AC-3
+            // core inside it, and a cut writes it without the core.
+            if !described && !(on_a_ts && heard.contains(&a.pid)) {
                 crate::say!(
                     "note: the sound on {} is named by this recording's map but never \
                      appears in it, so there is nothing to describe it with. It is left \
@@ -3280,7 +3304,8 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         graphics,
         subpictures,
         dropped,
-        duration,
+        duration: if guessed.is_some() { 0.0 } else { duration },
+        guessed,
         stated_end: read_as_end.map(|_| stated),
         start_time,
         chapters,
@@ -3452,6 +3477,7 @@ pub(crate) fn stated_end_length(ictx: &input::Demux, url: &str, stated: f64, sta
     /// length is as near right either way as it always was.
     const LEAST_START: f64 = 0.5;
     if !(start >= LEAST_START && stated > start)
+        || index::length_guessed(ictx)
         || !ictx.format().name().split(',').any(|n| n.trim() == "matroska")
     {
         return None;

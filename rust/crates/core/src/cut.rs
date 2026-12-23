@@ -1015,6 +1015,24 @@ fn held_to_the_end(span: Span, anchor: Option<f64>, seg: &Segment, src: &Source,
             ..span
         };
     }
+    // **Nor is it a floor on a recording joined into a master whose pictures
+    // vary.** Its pictures are coded there as two fields of the master's
+    // average, and the last of every segment of a 30p clip copied in beside a
+    // screen recording averaging 18 was taken to be up for 55 ms rather than
+    // its 33: each seam put the pictures after it 22 ms further behind their
+    // sound. So it is up for a frame of its own recording, or to the
+    // segment's end where that is later.
+    let coded = ctx.grid.fields(2);
+    let frame = match coded_length_unbounded(&src.video) {
+        true => 1,
+        false => ((src.video.frame_duration() / field).round() as i64).max(1),
+    };
+    if ctx.grid.sub > 1 && own.unit() != field && frame < coded {
+        return Span {
+            fields: held.max(span.fields - coded + frame),
+            ..span
+        };
+    }
     Span {
         fields: span.fields.max(held),
         ..span
@@ -1126,6 +1144,28 @@ struct SegmentCtx<'a> {
     theora_frame: bool,
 }
 
+/// Seconds of sound a page of Vorbis may hold: the Ogg muxer ends one at a
+/// second, after the block that reaches it.
+const VORBIS_PAGE: f64 = 1.2;
+
+/// What [`Writer::ends_vorbis`] keeps of one track.
+struct VorbisEnd {
+    lengths: crate::sound::Lengths,
+    /// The blocks the last page may hold, each as where it is said to end and
+    /// how long it is.
+    page: std::collections::VecDeque<(i64, i64)>,
+    /// The block kept back.
+    kept: Option<ff::Packet>,
+}
+
+impl VorbisEnd {
+    /// The furthest a reader can count to, whichever of the blocks the last
+    /// page began after.
+    fn reach(&self) -> i64 {
+        self.page.iter().fold(i64::MIN / 2, |reach, &(ends, length)| ends.max(reach + length))
+    }
+}
+
 /// Everything the writer needs that is shared across segments.
 struct Writer {
     octx: ff::format::context::Output,
@@ -1147,6 +1187,9 @@ struct Writer {
     sub: i64,
     our_tb: ff::Rational,
     out_tb: ff::Rational,
+    /// The frame of an `.avi` the last picture went to, where its clock is
+    /// the frame. See [`avi_clock`].
+    avi_frame: Option<i64>,
     depth: i64,
     /// Pictures held back so DTS can be derived from display order.
     pending: std::collections::VecDeque<Emitted>,
@@ -1193,6 +1236,8 @@ struct Writer {
     /// frame that rounded onto the last one's tick from a frame stamped
     /// where the last one was. See [`Writer::push_audio`].
     laid: std::collections::HashMap<usize, f64>,
+    /// Vorbis into Ogg, track by track. See [`Writer::ends_vorbis`].
+    vorbis: std::collections::HashMap<usize, VorbisEnd>,
     /// The output's caption tracks, likewise.
     captions: Vec<CaptionTrack>,
     /// And the graphics tracks: a disc's own subtitles, which carry the
@@ -1421,6 +1466,11 @@ struct AudioTrack {
     /// for its sound (an .avi) plays what follows that much early, and the
     /// run says so.
     unsounded: f64,
+    /// Where the last frame written ends by its own instant, on the output's
+    /// clock (`end` sums lengths), and whether the sound broke off before the
+    /// end of the range it is in: see [`crate::sound::breaks_off`].
+    upto: Option<f64>,
+    broke_off: bool,
     /// Set by a frame past the range's end that did not carry on from the
     /// sound written: the range is not taken to end on it until the frame
     /// after it says so too. See `past_end` in [`take_audio`].
@@ -2352,6 +2402,16 @@ impl Writer {
             (p + fields * self.field_ticks).rescale(self.our_tb, self.out_tb)
         });
         e.packet.rescale_ts(self.our_tb, self.out_tb);
+        // A picture nearer the one before than a frame, which only damage
+        // gives a recording at a constant rate, goes on the next: an AVI
+        // holds one a frame, and its muxer refuses the second.
+        if let (Some(last), Some(dts)) = (self.avi_frame.as_mut(), e.packet.dts()) {
+            if self.written > 0 && dts <= *last {
+                e.packet.set_dts(Some(*last + 1));
+                e.packet.set_pts(e.packet.pts().map(|p| p.max(*last + 1)));
+            }
+            *last = e.packet.dts().unwrap_or(dts);
+        }
         // The muxer refuses a picture whose timestamps it cannot place and
         // says only "Invalid argument" about it, the same way it does for
         // sound. Which picture, and what was wrong with it, is the whole of
@@ -2452,6 +2512,13 @@ impl Writer {
     fn flush(&mut self) -> Result<()> {
         if let Some(held) = self.held.take() {
             self.release(held, None)?;
+        }
+        for mut end in std::mem::take(&mut self.vorbis).into_values() {
+            if let Some(mut last) = end.kept.take() {
+                let reach = end.reach();
+                last.set_duration(reach - last.pts().unwrap_or(reach));
+                self.write(last, None)?.context("writing the last of the sound")?;
+            }
         }
         // The last picture shown, where it is still waiting: up until the
         // pictures end. See [`Writer::ends`].
@@ -2758,9 +2825,21 @@ impl Writer {
                 }
             }
         }
-        let clashes = self.audio[track].last_out.is_some_and(|last| {
-            pts < last || (strict && pts == last && (self.into_ts || last != 0))
-        });
+        let clash = |last: i64, pts: i64| pts < last || (strict && pts == last && (self.into_ts || last != 0));
+        // **A Vorbis range can open on a block longer than the one the range
+        // before ended in.** It opens on the block nearest where the sound
+        // has reached, up to half of it before that, and where the last one
+        // written is a short one (3 ms beside 21, or 64 at a low rate) that
+        // is before the short one began: left out as damage, a clean
+        // recording lost up to 33 ms at the cut. It is laid where the sound
+        // has reached; the ones after it go at their own instants.
+        if let (Some(last), Some(end), None) = (self.audio[track].last_out, self.audio[track].end, self.audio[track].head)
+        {
+            if self.audio[track].info.codec == "vorbis" && clash(last, pts) && out_start + out_dur / 2.0 >= end - tb {
+                pts = ((end / tb).round() as i64).max(last + 1);
+            }
+        }
+        let clashes = self.audio[track].last_out.is_some_and(|last| clash(last, pts));
         // Not counted where the frame is one of the sound the cut took
         // away, claimed only because the track looked behind: see
         // `cut_away` in [`take_audio`]. Left out, it is what the cut asked
@@ -2808,6 +2887,10 @@ impl Writer {
         let tolerated = (!self.into_ts && self.audio[track].adts.is_some()).then_some(track);
         let packet = self.audio[track].opening(packet);
         let opens = self.audio[track].opens_on_pce(&packet);
+        let Some(packet) = self.ends_vorbis(track, packet)? else {
+            self.sounded(track, out_start, out_dur, pts, opens);
+            return Ok(());
+        };
         match self.write(packet, tolerated)? {
             // An MP4 or Matroska muxer runs AAC through aac_adtstoasc, which
             // turns away a frame whose ADTS header is damaged -- one bad
@@ -2823,12 +2906,70 @@ impl Writer {
                 format!("writing sound on {named} at {out_start:.4}s (pts {pts})")
             })?,
         }
+        self.sounded(track, out_start, out_dur, pts, opens);
+        Ok(())
+    }
+
+    /// The sound's last page in an Ogg file may not end before its last
+    /// block begins.
+    ///
+    /// **Ogg states no block's time, only where each page ends**, and a
+    /// reader takes the last block for what is left of the last page once
+    /// the blocks before it are counted off by their lengths. Where a range
+    /// opened a few milliseconds before the sound had reached, the blocks
+    /// come to that much more than the stamps, and a file ending in blocks
+    /// shorter than that (3 ms) had less than nothing left: libavformat read
+    /// 2^32 samples, a last block 89478 s long. A block that falls so short
+    /// is kept back: written as it is once another follows, and as far as
+    /// the blocks reach where it is the last. `None` where it is kept.
+    ///
+    /// The lengths are the reader's: each block overlapped with the one in
+    /// front of it in the output, which at a cut is not the recording's.
+    fn ends_vorbis(&mut self, track: usize, packet: ff::Packet) -> Result<Option<ff::Packet>> {
+        if self.takes_repeats_in() || self.audio[track].info.codec != "vorbis" {
+            return Ok(Some(packet));
+        }
+        let (index, tb) = (self.audio[track].out_index, self.audio[track].out_tb);
+        let mut end = self.vorbis.remove(&track).unwrap_or_else(|| VorbisEnd {
+            lengths: crate::sound::Lengths::new(self.octx.stream(index).map(|s| s.parameters())),
+            page: Default::default(),
+            kept: None,
+        });
+        if let Some(kept) = end.kept.take() {
+            self.write(kept, None)?.context("writing sound kept back at a range's end")?;
+        }
+        let ends = packet.pts().unwrap_or(0) + packet.duration();
+        let short = !end.page.is_empty() && ends <= end.reach();
+        let length = end.lengths.own(&packet).map_or(packet.duration(), |own| (own / tb).round() as i64);
+        end.page.push_back((ends, length));
+        while end.page.front().is_some_and(|&(first, _)| ((ends - first) as f64) * tb > VORBIS_PAGE) {
+            end.page.pop_front();
+        }
+        let now = if short {
+            end.kept = Some(packet);
+            None
+        } else {
+            Some(packet)
+        };
+        self.vorbis.insert(track, end);
+        Ok(now)
+    }
+
+    /// Whether the file keeps a hole in its sound as one.
+    fn keeps_holes(&self) -> bool {
+        crate::sound::keeps_times(self.octx.format().name())
+    }
+
+    /// What a frame of sound just written leaves the track at.
+    fn sounded(&mut self, track: usize, out_start: f64, out_dur: f64, pts: i64, opens: bool) {
         let t = &mut self.audio[track];
         t.written += 1;
         if opens {
             t.pce = None;
         }
         t.last_out = Some(pts);
+        t.upto = Some(out_start + out_dur);
+        t.broke_off = false;
         self.laid.insert(track, out_start);
         // On a track laid end to end, from where this frame was laid: the
         // later of its own instant and where the sound had reached. Summed
@@ -2884,7 +3025,6 @@ impl Writer {
             Some(late) => t.head.unwrap_or(late),
             None => out_start.min(0.0),
         });
-        Ok(())
     }
 
     /// Write one caption statement at the output time it now belongs at.
@@ -4554,6 +4694,12 @@ fn take_audio(
     } else {
         t >= seg.start
     };
+    // The range is over, and its sound may have been over well before.
+    if past_end && seg.end >= audio.planned_out {
+        let track = &mut writer.audio[audio.track];
+        let reach = track.upto.map_or(audio.range_in, |at| (at - audio.offset).max(audio.range_in));
+        track.broke_off |= crate::sound::breaks_off(reach, seg_end, dur);
+    }
     if !claimed || past_end {
         return Ok(past_end);
     }
@@ -7232,7 +7378,11 @@ fn read_graphics_before(
     // Nor is failing to look back a reason to fail the cut here: what it
     // costs is the subtitle up at the opening.
     if seek_to(&mut ictx, src, until - crate::pgs::LOOKBACK).is_err() {
-        return Ok(GraphicsBefore { late: Vec::new(), opening: vec![None; writer.graphics.len()] });
+        return Ok(GraphicsBefore {
+            late: Vec::new(),
+            opening: vec![None; writer.graphics.len()],
+            next: vec![f64::INFINITY; writer.graphics.len()],
+        });
     }
     // The graphics, and the pictures as the clock: a track with no display
     // set after the range begins -- forced subtitles only, or a range past
@@ -7243,6 +7393,7 @@ fn read_graphics_before(
     let mut done = vec![false; writer.graphics.len()];
     let mut before: Vec<Option<crate::pgs::Plane>> = vec![None; writer.graphics.len()];
     let mut opening: Vec<Option<crate::pgs::Plane>> = vec![None; writer.graphics.len()];
+    let mut next = vec![f64::INFINITY; writer.graphics.len()];
     let mut late = Vec::new();
     let mut past_stop = crate::index::PastStop::default();
     for (stream, packet) in ictx.read_packets() {
@@ -7274,6 +7425,7 @@ fn read_graphics_before(
         }
         if settled(through) {
             done[k] = true;
+            next[k] = t;
             if done.iter().all(|&d| d) {
                 break;
             }
@@ -7305,7 +7457,7 @@ fn read_graphics_before(
             }
         }
     }
-    Ok(GraphicsBefore { late, opening })
+    Ok(GraphicsBefore { late, opening, next })
 }
 
 /// What [`read_graphics_before`] hands back.
@@ -7316,6 +7468,9 @@ struct GraphicsBefore {
     /// past it; `None` where it never got there, and the writer's plane is
     /// the answer.
     opening: Vec<Option<crate::pgs::Plane>>,
+    /// Per track, when the first set the segments are to carry is shown;
+    /// infinite where none was met.
+    next: Vec<f64>,
 }
 
 // Writing one reel's pictures into another's shape. A submodule rather than
@@ -8577,17 +8732,21 @@ struct SeamEncoder {
 /// shape and a range too short to copy were all upside down in it, with
 /// nothing said. So they are handed to it last row first; see
 /// [`SeamEncoder::send_frame`]. Of one stored with colour masks
-/// (`BI_BITFIELDS`, 16-bit 5:6:5 above all) only the fourcc says it; see
-/// [`say_upward`].
+/// (`BI_BITFIELDS`, 16-bit 5:6:5 above all), and of one under the fourcc
+/// `WRAW`, only the fourcc says it; see [`say_upward`].
 fn stored_upward(params: &ff::codec::Parameters) -> bool {
     params.id() == ff::codec::Id::RAWVIDEO
         // SAFETY: the parameters' own fields, read while they are borrowed.
-        && (unsafe { (*params.as_ptr()).codec_tag } == BI_BITFIELDS || says_upward(params))
+        && (matches!(unsafe { (*params.as_ptr()).codec_tag }, BI_BITFIELDS | WRAW) || says_upward(params))
 }
 
 /// The fourcc of an uncompressed `.avi` with colour masks, whose pictures
 /// libavcodec turns over by the fourcc alone.
 const BI_BITFIELDS: u32 = 3;
+
+/// The other one it turns over by the fourcc alone. libavformat writes it
+/// into an `.avi` as no fourcc at all, so there the record has to say it.
+const WRAW: u32 = u32::from_le_bytes(*b"WRAW");
 
 /// Whether the record ends in libavformat's `BottomUp`.
 fn says_upward(params: &ff::codec::Parameters) -> bool {
@@ -8654,6 +8813,11 @@ mod upward_tests {
         say_upward(&source, &mut other);
         say_upward(&source, &mut other);
         assert!(says_upward(&other) && unsafe { (*other.as_ptr()).extradata_size } == 9);
+        for out in [0, WRAW] {
+            let mut wraw = raw(out);
+            say_upward(&raw(WRAW), &mut wraw);
+            assert!(says_upward(&wraw));
+        }
         let mut plain = raw(0);
         say_upward(&raw(0), &mut plain);
         assert!(!says_upward(&plain));
@@ -11762,7 +11926,17 @@ fn open_encoder_as(
     // The output timeline is still counted in fields; the pictures handed to
     // the encoder simply carry their own index, and where each belongs is
     // remembered alongside.
-    let (num, den) = frame_rate_parts(v.frame_rate);
+    let (mut num, mut den) = frame_rate_parts(v.frame_rate);
+    // **MPEG-4 Part 2 counts a second in 16 bits**, and its encoder refuses
+    // a finer rate: an average that comes to no round number (a phone's
+    // `.3gp`, a Matroska remuxed into an `.mp4`) stopped every cut at a bare
+    // "cannot open encoder: Invalid argument". The nearest it can state.
+    if params.id() == ff::codec::Id::MPEG4 && num > 65_535 {
+        let (mut n, mut d) = (0i32, 0i32);
+        // SAFETY: two integers of ours, written before they are read.
+        unsafe { ff::ffi::av_reduce(&mut n, &mut d, num, den, 65_535) };
+        (num, den) = (i64::from(n).max(1), i64::from(d).max(1));
+    }
     enc.set_time_base(ff::Rational::new(den as i32, num as i32));
     enc.set_frame_rate(Some(ff::Rational::new(num as i32, den as i32)));
 
@@ -12144,6 +12318,12 @@ fn open_encoder_as(
     }
     if codec.name() == "libx265" {
         let mut x265: Vec<String> = Vec::new();
+        // One frame at a time: with two or more in hand, x265's flush can
+        // miss its own wake-up and never return, and the run stood still for
+        // good at the end of a seam (one cut in some 150 on a busy machine;
+        // `RateControl::setFinalFrameCount`, x265 4.1 and later). The rows
+        // of a picture are still coded side by side.
+        x265.push("frame-threads=1".into());
         // x265 writes its banner and its statistics to the terminal itself,
         // rather than through libav's logging, so quietening libav does not
         // quieten it -- forty-odd lines about an encoder the person running
@@ -12610,6 +12790,66 @@ fn rate_to_state(reels: &[Reel], grid: Grid) -> Option<(i32, i32)> {
     (all && grid.sub == 1 && (rate / first.frame_rate - 1.0).abs() <= 1e-4)
         .then(|| (i32::try_from(grid.num).ok(), i32::try_from(grid.den).ok()))
         .and_then(|(n, d)| Some((n?, d?)))
+}
+
+/// The clock an `.avi`'s pictures are counted on, where every one of them
+/// lies on a whole frame of one rate: that frame.
+///
+/// **An AVI has no times.** It states a rate and holds one chunk a tick of
+/// it, and libavformat takes the stream's clock for that rate and writes an
+/// empty chunk for every tick with no picture. Handed the grid's, which
+/// counts fields or finer, a 30 fps recording stated 60 and a 25 fps one 600
+/// (the finest the muxer states), nearly all of its chunks empty; the
+/// pictures were shown when they should be, and everything that goes by the
+/// stated rate was wrong.
+///
+/// `None`, and the grid's clock as before, where a picture may lie between
+/// two frames: pulldown and fields, a recording that varies, reels of
+/// different rates, decode times an odd number of fields ahead (`depth`); and
+/// where the pictures come faster than the rate says ([`outruns`]).
+/// One that varies by whole frames is fine, which is what an `.avi` with
+/// empty chunks of its own does: its clock is the frame.
+fn avi_clock(reels: &[Reel], grid: Grid, depth: i64) -> Option<ff::Rational> {
+    let first = &reels.first()?.src.video;
+    let rate = first.frame_rate;
+    let near = |a: f64, b: f64| b > 0.0 && (a / b - 1.0).abs() <= 1e-4;
+    let whole = |v: &crate::VideoInfo| {
+        near(v.frame_rate, rate)
+            && (near(v.time_base * rate, 1.0)
+                || (near(v.base_rate, rate) && !v.interlaced() && !crate::plan::pictures_off_the_grid(v)))
+    };
+    (depth % 2 == 0
+        && rate.is_finite()
+        && near(grid.num as f64 / grid.den as f64, rate)
+        && reels.iter().all(|r| {
+            whole(&r.src.video) && !outruns(r.src.points.iter().map(|p| p.time), rate)
+        }))
+    .then(|| Some(ff::Rational::new(i32::try_from(grid.den).ok()?, i32::try_from(grid.num).ok()?)))
+    .flatten()
+}
+
+/// Whether pictures whose entry points are at `points` come half a frame or
+/// more ahead of `rate` by the end: one chunk each, an `.avi` would play them
+/// that much late. A Matroska 50 parts in a million fast was 0.19 s behind
+/// its sound after an hour. (Slower, there is an empty chunk now and then.)
+fn outruns(points: impl Iterator<Item = f64>, rate: f64) -> bool {
+    let (mut first, mut last, mut frames) = (None, None::<f64>, 0.0);
+    for t in points {
+        frames += last.map_or(0.0, |l| ((t - l) * rate).round());
+        first.get_or_insert(t);
+        last = Some(t);
+    }
+    first.zip(last).is_some_and(|(a, b)| frames - (b - a) * rate > 0.5)
+}
+
+#[cfg(test)]
+#[test]
+fn a_recording_a_little_fast_outruns_its_rate() {
+    let rate = 30000.0 / 1001.0;
+    let keys = |fast: f64| (0..1800).map(move |k| ((k * 60) as f64 / rate * fast * 1e3).round() / 1e3);
+    assert!(!outruns(keys(1.0), rate) && !outruns(keys(1.00008), rate));
+    assert!(outruns(keys(0.99995), rate) && !outruns(keys(0.99995).take(60), rate));
+    assert!(!outruns(std::iter::empty(), rate) && !outruns([5.0].into_iter(), rate));
 }
 
 /// Recover the exact rational frame rate, so 29.97 comes back as 30000/1001
@@ -14676,7 +14916,10 @@ pub fn writable_sound(
 ///
 /// `None` where the packets carry their own durations, which wants nothing
 /// assumed, where one arrives without a timestamp, where the run is too
-/// short to measure over, and where the timestamps do not climb: a run read
+/// short to measure over -- under 32 frames, unless they are long ones and
+/// span a thousand of the container's ticks (WavPack's are half a second, and
+/// a `.mkv` of it under 16 s was refused) -- and where the timestamps do not
+/// climb: a run read
 /// across a discontinuity says nothing about the spacing of anything.
 ///
 /// Reading stops at the first packet with a duration on it, so the ordinary
@@ -14696,15 +14939,46 @@ fn assumed_frame(probe: &mut ff::format::context::Input, info: &crate::AudioInfo
             break;
         }
     }
-    if times.len() < 32 || times.windows(2).any(|pair| pair[1] < pair[0]) {
+    if times.len() < 2 || times.windows(2).any(|pair| pair[1] < pair[0]) {
         return None;
     }
     // In floating point: the stamps are the container's, and two a file is
     // free to write at either end of an `i64` overflow a subtraction of it.
-    let span = (times[times.len() - 1] as f64 - times[0] as f64) * info.time_base;
+    let ticks = times[times.len() - 1] as f64 - times[0] as f64;
+    if times.len() < 32 && ticks < 1000.0 {
+        return None;
+    }
+    let span = ticks * info.time_base;
     let each = span / (times.len() - 1) as f64;
     (each > 0.0).then_some(each)
 }
+
+/// How long this track's frames are, where that is too long to cut between
+/// ([`LONG_FRAME`]) and an encoder here writes them again without loss.
+///
+/// **A copied frame is laid whole, up to half of itself from where it was
+/// asked for.** That is 10 ms of AAC and 45 of a `.mkv`'s PCM, and half a
+/// second of TTA, whose frames are 1.045 s, or a quarter of one of WavPack,
+/// whose are commonly half a second: three ranges of a WavPack `.mkv` had
+/// their sound 0, 102 and 202 ms late, and of a TTA one the first opened on
+/// 0.34 s of silence and the last ran 0.9 s on into sound the cut took away.
+fn long_frames(path: &str, info: &crate::AudioInfo, id: ff::codec::Id, assumed: Option<f64>) -> Result<Option<f64>> {
+    if !matches!(id, ff::codec::Id::WAVPACK | ff::codec::Id::TTA) {
+        return Ok(None);
+    }
+    let mut probe = crate::input::demux(path)?;
+    let stated = probe
+        .read_packets()
+        .take(8192)
+        .filter(|(stream, _)| stream.index() == info.stream_index)
+        .take(8)
+        .map(|(_, packet)| packet.duration() as f64 * info.time_base)
+        .fold(0.0, f64::max);
+    Ok(Some(stated.max(assumed.unwrap_or(0.0))).filter(|&each| each > LONG_FRAME))
+}
+
+/// The longest frame a cut copies sound in, in seconds. See [`long_frames`].
+const LONG_FRAME: f64 = 0.1;
 
 /// Why a join is refused whose master carries lossless sound through as it
 /// is and one of whose other recordings has sound of another shape: that
@@ -15098,6 +15372,23 @@ pub(crate) fn plan_audio(
             }
             AudioMode::Reencode
         }
+    };
+    // And frames too long to cut between are written afresh into a `.mkv`,
+    // which loses nothing: see [`long_frames`]. Copied where that was asked
+    // for by name.
+    let mode = match mode {
+        AudioMode::Smart if into == Some("mkv") => match long_frames(path, info, target, frame_secs)? {
+            Some(each) => {
+                crate::say!(
+                    "note: {target:?}{named} comes in frames of {each:.2} s, which cannot be cut \
+                     between, so the whole track is written afresh. It is lossless sound, and \
+                     nothing of it is lost."
+                );
+                AudioMode::Reencode
+            }
+            None => mode,
+        },
+        _ => mode,
     };
     // Asking for the AAC the recording does not carry only reaches the frames
     // written here -- the copied ones keep the headers they came with -- so
@@ -16396,6 +16687,22 @@ fn states_a_turn(muxer: &str) -> bool {
     matches!(muxer, "mov" | "mp4" | "ipod" | "3gp" | "3g2" | "psp" | "ismv" | "f4v" | "matroska" | "webm")
 }
 
+/// Whether an AVI's sound in this codec is one frame a chunk, and no size of
+/// block may be handed to its muxer.
+///
+/// The muxer takes the block size for the size every sample has. What a WAVE
+/// header states there for these is no such thing -- the most a frame can
+/// come to (AC-3's 3840, AAC's 1536), or a byte (`1`, as many a DivX `.avi`
+/// has it) -- and copied from one `.avi` into the next, the sound was timed
+/// by its bytes: a 768-byte AC-3 frame counted as a fifth of one and the
+/// track was over in a fifth of the cut, and an MP3 track of 2.2 s was stated
+/// as 848 s long. With none, a chunk is a frame, as it is out of any other
+/// container (`ffmpeg -c copy` clears it for AC-3 and MP3 too).
+fn framed_sound(id: ff::codec::Id) -> bool {
+    use ff::codec::Id;
+    matches!(id, Id::MP1 | Id::MP2 | Id::MP3 | Id::AC3 | Id::AAC)
+}
+
 /// Whether a codec's pictures are always coded in the order they are shown,
 /// by libavcodec's own description of it.
 fn never_reorders(id: ff::codec::Id) -> bool {
@@ -16653,6 +16960,9 @@ fn ranges_with_transitions(
         .enumerate()
         .map(|(n, reel)| {
             let head_given = given.take();
+            // The clip on the clock its times were kept in, which for a
+            // Matroska remuxed into another container is not that one's.
+            let video = crate::plan::on_its_own_clock(reel.src);
             // What the reel before this one gives way with, which is what
             // takes from this reel's head. The first reel has nothing in
             // front of it.
@@ -16717,10 +17027,21 @@ fn ranges_with_transitions(
                                 crate::plan::picture_after(
                                     reel.src,
                                     plan.t_in + (shown - 1) as f64 * step,
-                                    conformed::far_slack(reel.src.video.time_base, step),
+                                    conformed::far_slack(video.time_base, step),
                                 )
                             })
-                            .flatten();
+                            .flatten()
+                            // A bound on it as the planner states one, where
+                            // the picture's time is a remuxed Matroska's.
+                            .map(|p| match &video {
+                                std::borrow::Cow::Owned(v) => crate::plan::on_a_picture(
+                                    v,
+                                    reel.src.duration,
+                                    &reel.src.points,
+                                    p,
+                                ),
+                                std::borrow::Cow::Borrowed(_) => p,
+                            });
                             // Where the pictures could not be read (a DVD's
                             // reference pictures carry no time), on the
                             // frames the crossing read this clip on, as the
@@ -16737,7 +17058,7 @@ fn ranges_with_transitions(
                                     plan.t_in + given
                                 };
                                 crate::plan::on_a_picture(
-                                    &reel.src.video,
+                                    &video,
                                     reel.src.duration,
                                     &reel.src.points,
                                     resume,
@@ -16790,13 +17111,13 @@ fn ranges_with_transitions(
                         .flatten()
                         .map(|p| if t - p > reach { t } else { p })
                         .unwrap_or_else(|| {
-                            crate::plan::on_screen_at(&reel.src.video, &reel.src.points, t)
+                            crate::plan::on_screen_at(&video, &reel.src.points, t)
                         })
                 };
                 // How near the end of a stretch written afresh an instant
                 // can come and still have a frame laid there; see
                 // `cut_conform::pictures_afresh`.
-                let slack = conformed::far_slack(reel.src.video.time_base, step);
+                let slack = conformed::far_slack(video.time_base, step);
                 // A reel written afresh is laid out on the output's frames,
                 // counted off from each segment's own start (see
                 // `cut_conform::pictures_afresh`), so its segments meet only
@@ -16911,9 +17232,9 @@ fn ranges_with_transitions(
                     let body = if fits[n].video {
                         crate::plan::reencode_range(&reel.src.points, body_start, body_end)
                     } else {
-                        let mut body = crate::plan::plan_range(
-                            &reel.src.video,
-                            reel.src.duration,
+                        let mut body = crate::plan::plan_range_on(
+                            reel.src,
+                            &video,
                             &reel.src.points,
                             body_start,
                             body_end,
@@ -17133,6 +17454,63 @@ pub(crate) fn stills_secs(reels: &[Reel], master: usize, opts: &CutOptions) -> V
         .enumerate()
         .map(|(n, p)| (p.first().and_then(|p| secs(n, p)), p.last().and_then(|p| secs(n, p))))
         .collect()
+}
+
+/// Where the cut ends each reel's last range, on that reel's own clock, where
+/// a fade leaves it: for a file of the join's sound alone ([`crate::sound`]).
+/// `None` where no fade does, and where the reel is written afresh whole.
+///
+/// **The faded stretch is whole frames from the picture it begins on**, so
+/// it runs up to a frame past the range's end: twelve clips of 29.97 whose
+/// sound outlasts their pictures by 3.5 ms, faded one into the next, were
+/// 0.36 s longer in the cut than their ranges end to end. But no longer than
+/// itself where it is fitted to its stretch (`fitted_fade` in
+/// `cut_conform::pictures_afresh`).
+pub(crate) fn faded_ends(reels: &[Reel], master: usize, opts: &CutOptions) -> Vec<Option<f64>> {
+    let none = vec![None; reels.len()];
+    let Some(shape) = reels.get(master).map(|r| r.src) else { return none };
+    if !reels.iter().any(|r| matches!(r.after.kind, crate::transition::Crossing::Fade(_))) {
+        return none;
+    }
+    let fits = fits_of(reels, master, &unlike_records(reels, master));
+    let step = conformed::crossing_step(&shape.video);
+    let plans = ranges_with_transitions(reels, master, &fits, opts);
+    let ends = |n: usize| {
+        let (src, plan) = (reels[n].src, plans[n].last()?);
+        let tint = plan.segments.last()?;
+        if fits[n].video
+            || !matches!(tint.retouch, Some(crate::plan::Retouch::Tint { going_in: true, .. }))
+        {
+            return None;
+        }
+        // What comes before it, on the timeline it is written to.
+        let from = sound_span(src, plan, false).0;
+        let unit = Grid::of(shape).unit();
+        let secs = conformed::afresh_secs(src, shape, tint.start, tint.end)
+            .unwrap_or_else(|| conformed::instants(src, step, tint.start, tint.end) as f64 * step);
+        let fitted = (src.video.variable_rate || conformed::own_instants(&shape.video))
+            && (step / unit).round() > 2.0;
+        let until = if src.duration > 0.0 { tint.end.min(src.duration) } else { tint.end };
+        let secs = if fitted { secs.min(until - tint.start) } else { secs };
+        Some(faded_end(from, tint.start, unit, secs)).filter(|end| end.is_finite())
+    };
+    (0..reels.len()).map(ends).collect()
+}
+
+/// [`faded_ends`], in numbers: what comes before the fade is laid on the
+/// output's grid, and the fade's `secs` after it.
+fn faded_end(from: f64, fade: f64, unit: f64, secs: f64) -> f64 {
+    from + ((fade - from) / unit).round() * unit + secs
+}
+
+#[cfg(test)]
+#[test]
+fn a_faded_range_ends_with_the_fades_last_frame() {
+    // 2.4059 s of 29.97 whose fade begins on picture 57 of 72: fifteen
+    // frames asked for, a sixteenth for the 3.5 ms past the last.
+    let frame = 1001.0 / 30000.0;
+    let end = faded_end(0.0, 57.0 * frame + 2e-4, frame / 2.0, 16.0 * frame);
+    assert!((end - 73.0 * frame).abs() < 1e-9, "{end}");
 }
 
 /// Re-encode the head of a joined H.264 recording that opens its copy on a
@@ -18475,6 +18853,16 @@ fn cut_into(
             if !crate::carry::holds(family, &codec) {
                 return Err(refuse(&codec, "sound"));
             }
+            // The one it refuses by the rate: "muxing mp3 at 11025hz is not
+            // standard", and a bare "Invalid argument" to the caller.
+            if family == "mp4" && codec == "mp3" && setup.sample_rate < 16_000 {
+                return Err(anyhow!(
+                    "a .{ext} cannot carry mp3 sound at {} Hz: it holds none under 16000 Hz. A .mkv \
+                     or a .mov holds it as it is, and --audio-codec aac writes it as AAC, which a \
+                     .{ext} holds",
+                    setup.sample_rate
+                ));
+            }
         }
     }
 
@@ -18875,6 +19263,32 @@ fn cut_into(
     // The containers that keep a ProRes or HAP fourcc. See `source_tag`.
     let keeps_fourcc = matches!(octx.format().name(), "mov" | "matroska");
     let into_avi = octx.format().name() == "avi";
+    // DTS trails PTS by the stream's reorder depth. Being generous costs
+    // nothing: the muxer writes an edit list for the negative lead-in,
+    // just as it would for any encoder's output.
+    //
+    // The deepest of every reel's, not the master's alone: a recording
+    // copied in after a master that reorders less had its B pictures
+    // arrive after pictures shown later than them, and each was dropped
+    // as though the recording were damaged.
+    //
+    // Into VC-1, only a reel that is copied in: one written afresh comes
+    // from the encoder here, which writes no B pictures, and Matroska
+    // stamps VC-1 with its decode times alone. An H.264 recording with a
+    // B pyramid joined onto a VC-1 disc's put every picture of the `.mkv`
+    // 63 ms further ahead of its sound than the disc's own cut has it.
+    // H.263 (a `.3gp`) is stamped and encoded the same way: 120 ms.
+    let depth = opts.reorder_depth.unwrap_or(
+        reels
+            .iter()
+            .zip(&fits)
+            .filter(|(_, fit)| !(fit.video && matches!(src.video.codec.as_str(), "vc1" | "wmv3" | "h263" | "h263p" | "h263i")))
+            .map(|(r, _)| r.src.video.has_b_frames.max(0) as i64)
+            .chain(std::iter::once(src.video.has_b_frames.max(0) as i64))
+            .max()
+            .unwrap_or(0),
+    );
+    let avi_clock = into_avi.then(|| avi_clock(reels, grid, depth)).flatten();
     // See [`ogg_key_shift`].
     let key_shift = matches!(octx.format().name(), "ogg" | "ogv" | "oga")
         .then(|| ogg_key_shift(&params, reels, &reel_plans, master, &fits))
@@ -18882,7 +19296,7 @@ fn cut_into(
     {
         let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None))?;
         ost.set_parameters(params.clone());
-        ost.set_time_base(grid.time_base());
+        ost.set_time_base(avi_clock.unwrap_or(grid.time_base()));
         // SAFETY: the output stream's own record, copied from the master's
         // just above and not yet handed to the muxer; replaced whole, with
         // the padding libav reads past a record's end.
@@ -19093,7 +19507,7 @@ fn cut_into(
             .parameters();
         // Built before the stream is declared, because when it exists the
         // stream must describe *it* rather than the source.
-        let reencoder = match setup.mode {
+        let mut reencoder = match setup.mode {
             // Given the track's channels where its frames name them only
             // now and then. See [`crate::aac::decodable`].
             AudioMode::Reencode => Some(crate::audio::Reencoder::new(
@@ -19108,6 +19522,12 @@ fn cut_into(
             )?),
             _ => None,
         };
+        if let Some(re) = reencoder.as_mut() {
+            // Matroska has nowhere for the length of a short last frame.
+            if matches!(octx.format().name(), "matroska" | "webm") {
+                re.whole_frames_only();
+            }
+        }
         let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None))?;
         match reencoder.as_ref() {
             // Framed frames are the same shape the recording's were, so the
@@ -19140,7 +19560,8 @@ fn cut_into(
             // channel layout 2 channels"), where a re-encode, which the
             // encoder hands a layout, went through.
             let unnamed = (*p).ch_layout.order == ff::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC
-                && crate::audio::uncompressed(setup.target);
+                && (crate::audio::uncompressed(setup.target)
+                    || matches!(setup.target, ff::codec::Id::PCM_F64LE | ff::codec::Id::PCM_F64BE));
             if (*p).ch_layout.nb_channels != i32::from(setup.channels) || unnamed {
                 ff::ffi::av_channel_layout_uninit(&mut (*p).ch_layout);
                 ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, i32::from(setup.channels));
@@ -19165,6 +19586,9 @@ fn cut_into(
         let out_index = ost.index();
         unsafe {
             (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+            if into_avi && framed_sound(setup.target) {
+                (*ost.parameters().as_mut_ptr()).block_align = 0;
+            }
             set_pid(&mut ost, to_ts, pids.audio(nth, setup.info.pid));
         }
         audio_pending.push((out_index, reencoder));
@@ -19690,6 +20114,8 @@ fn cut_into(
             no_length: 0,
             refused: 0,
             unsounded: 0.0,
+            upto: None,
+            broke_off: false,
             end_doubted: false,
             came: None,
             fed_to: None,
@@ -19966,31 +20392,8 @@ fn cut_into(
         sub: grid.sub,
         our_tb: grid.time_base(),
         out_tb,
-        // DTS trails PTS by the stream's reorder depth. Being generous costs
-        // nothing: the muxer writes an edit list for the negative lead-in,
-        // just as it would for any encoder's output.
-        //
-        // The deepest of every reel's, not the master's alone: a recording
-        // copied in after a master that reorders less had its B pictures
-        // arrive after pictures shown later than them, and each was dropped
-        // as though the recording were damaged.
-        //
-        // Into VC-1, only a reel that is copied in: one written afresh comes
-        // from the encoder here, which writes no B pictures, and Matroska
-        // stamps VC-1 with its decode times alone. An H.264 recording with a
-        // B pyramid joined onto a VC-1 disc's put every picture of the `.mkv`
-        // 63 ms further ahead of its sound than the disc's own cut has it.
-        // H.263 (a `.3gp`) is stamped and encoded the same way: 120 ms.
-        depth: opts.reorder_depth.unwrap_or(
-            reels
-                .iter()
-                .zip(&fits)
-                .filter(|(_, fit)| !(fit.video && matches!(src.video.codec.as_str(), "vc1" | "wmv3" | "h263" | "h263p" | "h263i")))
-                .map(|(r, _)| r.src.video.has_b_frames.max(0) as i64)
-                .chain(std::iter::once(src.video.has_b_frames.max(0) as i64))
-                .max()
-                .unwrap_or(0),
-        ),
+        avi_frame: avi_clock.map(|_| -1),
+        depth,
         pending: Default::default(),
         seen: Default::default(),
         shown: Default::default(),
@@ -20003,7 +20406,7 @@ fn cut_into(
         halves: 0,
         audio: audio_tracks,
         lengths: Default::default(),
-        laid: Default::default(),
+        laid: Default::default(), vorbis: Default::default(),
         captions: caption_tracks,
         graphics: graphics_tracks,
         subpictures,
@@ -20201,6 +20604,25 @@ fn cut_into(
             range_starts.push(target_start);
         } else {
             other_starts.push((reel_no, plan_no, range_starts.len(), target_start));
+        }
+        // **Sound that broke off before the end of the range before** is no
+        // drift either, however short the hole: what is left of it is the
+        // file's silence, and the count goes on from this range's start. Read
+        // as sound still owed, up to half a second of what the cut took away
+        // was laid there. Only where the file can keep a hole.
+        //
+        // Nor is a recording joined on that has none of the track: a clip of
+        // 0.4 s without sound had the one after it open 0.4 s early.
+        for (k, t) in writer.audio.iter_mut().enumerate() {
+            t.broke_off |= thread.audio[k].is_none();
+        }
+        if writer.keeps_holes() {
+            for t in writer.audio.iter_mut().filter(|t| t.broke_off && t.mode != AudioMode::Reencode) {
+                if let Some(end) = t.end.filter(|&end| end < target_start) {
+                    t.unsounded += target_start - end;
+                    t.end = Some(target_start);
+                }
+            }
         }
         // How far each track actually laid down runs ahead of or behind where
         // this range's video starts. Zero for the first range, which is
@@ -20571,7 +20993,7 @@ fn cut_into(
         // was put there by a display set the cut left behind, so it is put
         // up again here. See [`crate::pgs`].
         if thread.graphics && !writer.graphics.is_empty() {
-            let GraphicsBefore { late, opening } = read_graphics_before(
+            let GraphicsBefore { late, opening, next } = read_graphics_before(
                 rsrc,
                 look,
                 crossed.map_or(look, |_| claims_from),
@@ -20589,10 +21011,19 @@ fn cut_into(
             // set that goes up sooner than that would have the older line
             // drawn over it; that track's replay is left out, since the late
             // set replaces what it would have shown within a frame or two.
-            let mut late_from = vec![f64::INFINITY; writer.graphics.len()];
+            //
+            // **Unless it only changes that line** (a fade's step, say): it
+            // draws nothing without the line, which then goes up at once --
+            // as it does where the first set the segments carry is shown
+            // sooner than the replay would be. See
+            // [`crate::pgs::Plane::replay_at_once`].
+            let mut late_from = vec![(f64::INFINITY, false); writer.graphics.len()];
             for (track, set) in &late {
-                if let (Some(first), Some(at)) = (set.first(), late_from.get_mut(*track)) {
-                    *at = at.min(first.pts + moved(set));
+                if let (Some(first), Some(from)) = (set.first(), late_from.get_mut(*track)) {
+                    let at = first.pts + moved(set);
+                    if at < from.0 {
+                        *from = (at, crate::pgs::builds_on_another(set));
+                    }
                 }
             }
             for track in 0..writer.graphics.len() {
@@ -20602,9 +21033,14 @@ fn cut_into(
                     Some(Some(p)) if crossed.is_some() => p,
                     _ => &writer.graphics[track].plane,
                 };
-                let replay = plane.replay(head);
-                if replay.iter().any(|h| h.pts >= late_from[track]) {
+                let mut replay = plane.replay(head);
+                let shown = replay.iter().map(|h| h.pts).fold(f64::NEG_INFINITY, f64::max);
+                let (late_at, changes) = late_from[track];
+                if shown >= late_at && !changes {
                     continue;
+                }
+                if shown >= late_at.min(next[track] + shift) {
+                    replay = plane.replay_at_once(head);
                 }
                 for held in replay {
                     writer.push_graphics(track, &held, 0.0, true)?;
@@ -21565,10 +22001,10 @@ mod tests {
         let out_tb = output.stream(0).unwrap().time_base();
         let mut writer = Writer {
             octx: output, av1_mp4: None, on_a_ts: false, into_ts: false,
-            field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, depth: 2,
+            field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, avi_frame: None, depth: 2,
             pending: Default::default(), seen: Default::default(), shown: Default::default(),
             first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
-            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
+            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
             keep_last: true, hold_latest: true, ends: None, top_written: None, until_written: None, h264_sets: None,
@@ -21626,10 +22062,10 @@ mod tests {
         let out_tb = output.stream(0).unwrap().time_base();
         let mut writer = Writer {
             octx: output, av1_mp4: None, on_a_ts: false, into_ts: false,
-            field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, depth: 0,
+            field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, avi_frame: None, depth: 0,
             pending: Default::default(), seen: Default::default(), shown: Default::default(),
             first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
-            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), captions: Vec::new(),
+            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
             keep_last: false, hold_latest: false, ends: None, top_written: None, until_written: None, h264_sets: None,

@@ -270,8 +270,9 @@ so joining twenty recordings costs what cutting twenty of them costs.
 A recording that does *not* match — another size, another rate, another codec,
 another sound — is written afresh to fit the one you chose as the **master**,
 which is what makes a list of clips off different sources joinable at all.
-Only that recording is re-encoded, and the run says which of them and why
-before it writes a byte.
+Only that recording's pictures are re-encoded -- where it is the sound that
+differs, the joined file's sound is, from end to end -- and the run says which
+of them and why before it writes a byte.
 
 **Transitions** can go at the joins: a fade through black or white, a dissolve,
 a wipe or a slide from any of the four sides, over as long as you like up to

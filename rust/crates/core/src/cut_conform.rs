@@ -350,7 +350,7 @@ fn pictures_afresh(
         into.video.frame_duration()
     };
     let per_frame = ((step / field).round() as i64).max(1);
-    let slack = on_screen_slack(in_tb, step).unwrap_or(step * 1e-3);
+    let slack = far_slack(crate::plan::on_its_own_clock(src).time_base, step);
     // **Laid at their own instants, a reel's pictures are never held to
     // more than a third of their own frame.** There the master's frame is
     // its average, and a slide show that holds a picture for a minute
@@ -485,8 +485,13 @@ fn pictures_afresh(
     // picture it was, share out the stretch it really has, on a master whose
     // timeline is divided finely enough to state it (see `Grid`). Worked out
     // once, where the first picture lands: `(frames, units)`.
+    //
+    // And a reel of any rate where the master's frame is only its average: a
+    // 30p clip faded in and out of a screen recording averaging 18 had its
+    // pictures 43 ms behind its sound after the one and 78 more by the end of
+    // the other.
     let fitted_fade = matches!(retouch, Some(crate::plan::Retouch::Tint { .. }))
-        && src.video.variable_rate
+        && (src.video.variable_rate || self::own_instants(into.video))
         && per_frame > 2;
     let mut fitted: Option<Option<(i64, i64)>> = None;
     // **On a constant-rate master of stills the last frame stops where the
@@ -1014,7 +1019,7 @@ pub(crate) fn instants(src: &Source, step: f64, start: f64, end: f64) -> i64 {
         return 0;
     }
     let until = if src.duration > 0.0 { end.min(src.duration) } else { end };
-    let slack = far_slack(src.video.time_base, step);
+    let slack = far_slack(crate::plan::on_its_own_clock(src).time_base, step);
     let mut made = 0i64;
     while start + made as f64 * step < until - slack {
         made += 1;
@@ -1227,6 +1232,9 @@ struct FarSide<'s> {
     ist: usize,
     decoder: ff::decoder::Video,
     in_tb: f64,
+    /// The tick its pictures' times were kept in, which is coarser where
+    /// they were remuxed out of a Matroska: [`crate::plan::on_its_own_clock`].
+    kept_in: f64,
     start_time: f64,
     /// Where the clip's own pictures start, on its own clock.
     from: f64,
@@ -1301,6 +1309,7 @@ impl<'s> FarSide<'s> {
             ist,
             decoder,
             in_tb,
+            kept_in: crate::plan::on_its_own_clock(src).time_base,
             start_time: src.start_time,
             from,
             // Aimed at the clip's last entry point at or before `from`,
@@ -1386,7 +1395,7 @@ impl<'s> FarSide<'s> {
         let want = self.from + elapsed;
         // The clip's own clock may be too coarse to put a picture exactly on
         // the instant it belongs to; see [`on_screen_slack`].
-        let slack = far_slack(self.in_tb, crossing_step(into.video));
+        let slack = far_slack(self.kept_in, crossing_step(into.video));
         loop {
             match self.ahead.take() {
                 Some((t, frame)) if t <= want + slack => self.held = Some(frame),

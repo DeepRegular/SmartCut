@@ -1311,7 +1311,10 @@ mod tests {
         enc.set_time_base(ff::Rational::new(1, 25));
         enc.set_frame_rate(Some(ff::Rational::new(25, 1)));
         let mut opts = ff::Dictionary::new();
-        opts.set("x265-params", &format!("log-level=none:{params}"));
+        // One frame thread: with more, libx265 now and then never comes back
+        // from the flush at the end of an encode (a wake-up lost between
+        // `setFinalFrameCount` and `rateControlEnd`).
+        opts.set("x265-params", &format!("log-level=none:frame-threads=1:{params}"));
         let mut enc = enc.open_as_with(codec, opts).ok()?;
         let mut out = Vec::new();
         let drain = |enc: &mut ff::encoder::video::Encoder, out: &mut Vec<ff::Packet>| {

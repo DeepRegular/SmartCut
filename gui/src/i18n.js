@@ -755,7 +755,7 @@ const CATALOG = {
     "outset.masterLooking": "調べています…",
     "outset.masterFits": "ほかの {n} 本は同じ形式なので、そのままコピーされます",
     "outset.masterSound":
-      "映像はどれも同じ形式です。{of} 本中 {n} 本は音声の形式や設定が基準クリップと違うので、音声だけ再エンコードします",
+      "映像はどれも同じ形式です。{of} 本中 {n} 本は音声の形式や設定が基準クリップと違うので、結合後のファイルではその音声を最初から最後まで再エンコードします",
     "outset.masterDiffer":
       "{of} 本中 {n} 本が基準クリップと形式が違うので、全編再エンコードになります",
     "outset.masterWhy": "{n}: {clip} — {why}",
@@ -1592,16 +1592,55 @@ const CATALOG = {
     "engine.gapsClosed":
       "注意: {path} には音声の途切れ（パケットが欠けた箇所）を無音のまま残す仕組みがないため、範囲内の途切れ（合計 {secs} 秒）を詰めて書き出しました。" +
       "途切れより後ろの音声は、その分だけ早く鳴ります。.mka で出力するか、音声を再エンコードすれば、途切れは無音として残ります。",
-    // Sound-only where no range kept holds any of the track (its sound
-    // begins after them): the file is written with nothing in it.
     // A clip of a sound-only join that carries no sound.
     "engine.noSoundJoined": "注意: {path} には音声がないので、結合した音声ファイルには入っていません",
     // An iPhone's spatial sound, which no libav here has a name for.
     "engine.soundUnknown":
       "注意: {path} の音声（{track}{tag}）は、SmartCut の知らないコーデックなので出力に入りません。ほかの映像と音声には影響ありません",
+    "engine.mp3Rate":
+      "{ext} には、サンプリング周波数が 16000 Hz に満たない MP3 の音声（この録画は {hz} Hz）を入れられません。" +
+      "出力設定の「コンテナタイプ」を .mkv か .mov にするか、「音声」を「すべて再エンコード」にして「音声コーデック」で AAC を選んでください",
     "engine.noLength": "{path}: 長さを読み取れなかったので、結合できません",
     "engine.hapNoWrite":
       "この映像は、読み込めても書き出せない種類の HAP なので、再エンコードできません。同じ形式の録画だけを、トランジションなしで結合してください",
+    // A join refused for its sound: the engine names command-line options,
+    // these the controls of the window. {why} is `engine.soundUnlike` lines.
+    "engine.soundUnlike": "{what}: 基準クリップ {master}、このクリップ {theirs}",
+    "engine.soundRecord": "音声コーデックの設定",
+    "engine.joinNoEncoder":
+      "{reel} は、このままでは基準クリップ {master} に結合できません。音声の形式が違いますが（{why}）、" +
+      "SmartCut は基準クリップの形式（{codec}）の音声を作れないので、再エンコードしてそろえることもできません。" +
+      "出力設定の「音声」を「すべて再エンコード」にして「音声コーデック」を選ぶか、基準クリップの「トラック」でこの音声を外してください",
+    "engine.joinCarried":
+      "{reel} は、このままでは基準クリップ {master} に結合できません。音声の形式が違いますが（{why}）、" +
+      "基準クリップの音声（{codec}）はそのままコピーするしかない形式なので、再エンコードしてそろえることもできません。" +
+      "{swap}出力設定の「音声」を「すべて再エンコード」にして「音声コーデック」を選んでください",
+    "engine.joinCarriedSwap": "基準クリップを {reel} に変えるか、",
+    "engine.joinCarriedOnly": "",
+    "engine.aacs":
+      "{path}: この録画は AACS で暗号化されていて、SmartCut では解除できません。一覧に出るのは、ディスクの管理情報が暗号化されていないためです。" +
+      "暗号化を外して作ったイメージなら、ほかのディスクと同じように開けます（{e}）",
+    "engine.discMenu": "{path} はディスクのメニューです。メニューの画像だけで映像が入っていないので、カットできません",
+    "engine.noVideo": "{path} には映像が入っていません",
+    "engine.psLengths":
+      "{path}: 映像が .mp4 や .mkv の形のまま MPEG-PS に入っていて、デコードに必要な情報も欠けているので、読み込めません。" +
+      ".mp4 の H.264 や HEVC を ffmpeg -c copy -f vob（または -f mpeg）でそのまま移すと、こうなります。" +
+      "元の録画を開くか、-bsf:v h264_mp4toannexb（HEVC なら hevc_mp4toannexb）を付けて .mpg を作り直してください",
+    "engine.psUnseen":
+      "{path}: MPEG-PS に入っている映像のコーデックを判別できないので、読み込めません" +
+      "（H.264 や HEVC を .mpg や .vob に入れると、音声と見なされることがあります）。" +
+      "元の録画か、同じ映像を .ts や .mkv に入れたファイルなら開けます",
+    "engine.soundNotWritten":
+      "音声（{track}）を 1 フレームも書き出せなかったので、出力を中止しました（{why}）。" +
+      "「トラック」でこの音声を外せば、残りは書き出せます",
+    "engine.soundNot.none": "残した範囲に、この音声がありません",
+    "engine.soundNot.noLength": "{n} フレームの長さが記録されておらず、時刻の間隔からも割り出せませんでした",
+    "engine.soundNot.refused": "{n} フレームすべてが、壊れたフレームとしてコンテナに受け付けられませんでした",
+    "engine.nothingDecoded": "{a} 秒〜{b} 秒を再エンコードできませんでした。デコードできるピクチャがありません",
+    "engine.nothingDecodedDamaged":
+      "{a} 秒〜{b} 秒を再エンコードできませんでした。壊れたパケットが {n} 個あり、残りからデコードできるピクチャがありません",
+    // Sound-only where no range kept holds any of the track (its sound
+    // begins after them): the file is written with nothing in it.
     "engine.noSoundKept": "注意: 残した範囲には音声がないため、{path} には音声が入っていません",
     // The damaged frames of a copied track, left out of the file: with
     // silence in their place, or with none.
@@ -2338,7 +2377,7 @@ const CATALOG = {
     "outset.masterLooking": "Working it out…",
     "outset.masterFits": "The other {n} clip{n?s} are this shape, so they are copied",
     "outset.masterSound":
-      "The pictures are all this shape. {n} of {of} clips have sound in another format or setting, so their sound is re-encoded",
+      "The pictures are all this shape. {n} of {of} clips have sound in another format or setting, so that sound is re-encoded through the whole joined file",
     "outset.masterDiffer":
       "{n} of {of} clips are not this shape, so every picture of them is written afresh",
     "outset.masterWhy": "{n}: {clip} — {why}",
@@ -3129,10 +3168,55 @@ const CATALOG = {
     "engine.soundUnknown":
       "note: the sound on {track} of {path}{tag} is in a codec this program does not know. It is left out; the rest " +
       "of the recording is unaffected.",
+    "engine.mp3Rate":
+      "{ext} cannot carry MP3 sound at {hz} Hz: it holds none under 16000 Hz. Set the container to .mkv or .mov on the " +
+      "output settings screen, or \"Audio\" to \"Re-encode everything\" with AAC as the \"Audio codec\"",
     "engine.noLength": "{path}: its length could not be read, so it cannot be joined",
     "engine.hapNoWrite":
       "these pictures are a kind of HAP that can be read but not written, so none can be written afresh: join " +
       "recordings of one shape, with no transition",
+    // Worded for the window, where the engine names command-line options.
+    "engine.soundUnlike": "{what}: {master} vs {theirs}",
+    "engine.soundRecord": "audio codec settings",
+    "engine.joinNoEncoder":
+      "{reel} cannot be joined onto the master clip {master} as it stands: its sound is not the shape of the master's " +
+      "({why}), and SmartCut cannot write {codec} sound, so it could not be re-encoded to fit. Set " +
+      "\"Audio\" to \"Re-encode everything\" on the output settings screen and choose an \"Audio codec\", or switch this sound off under \"Tracks\" on the master clip",
+    "engine.joinCarried":
+      "{reel} cannot be joined onto the master clip {master} as it stands: its sound is not the shape of the master's " +
+      "({why}), and the master's {codec} sound can only be copied as it is, so nothing can be re-encoded to fit it. " +
+      "{swap} \"Audio\" to \"Re-encode everything\" on the output settings screen and choose an \"Audio codec\"",
+    "engine.joinCarriedSwap": "Make {reel} the master clip instead, or set",
+    "engine.joinCarriedOnly": "Set",
+    "engine.aacs":
+      "{path}: this recording is encrypted with AACS, which this program does not decrypt. The disc's index is not " +
+      "encrypted, which is why its recordings could be listed at all; an image made with the encryption taken off " +
+      "opens as any other disc does. ({e})",
+    "engine.discMenu":
+      "{path} is one of the disc's menus: it carries a menu's graphics and no pictures, so there is nothing here to cut",
+    "engine.noVideo": "no video stream in {path}",
+    "engine.psLengths":
+      "no video stream in {path}: it is a program stream whose pictures were written into it as an .mp4 or .mkv holds " +
+      "them (NAL units with lengths, not start codes, and the parameter sets left in that file's header), so no decoder " +
+      "can read them. This is what `ffmpeg -c copy -f vob` (or -f mpeg) does to an .mp4's H.264 or HEVC without " +
+      "`-bsf:v h264_mp4toannexb` (or hevc_mp4toannexb). The recording it was made from can be cut, or the .mpg made " +
+      "again with that option",
+    "engine.psUnseen":
+      "no video stream in {path}: it is a program stream whose pictures are in a codec libav does not recognise there " +
+      "(H.264 or HEVC put into a .mpg or .vob reads as sound), so there are no pictures this program can read. The " +
+      "recording it was made from, or the same pictures in a .ts or .mkv, can be cut",
+    "engine.soundNotWritten":
+      "the sound on {track} is declared in the cut and not one frame of it was written ({why}). Switch it off under " +
+      "\"Tracks\" to write the rest",
+    "engine.soundNot.none": "the kept ranges hold none of it",
+    "engine.soundNot.noLength":
+      "{n} frame(s) of it carry no length of their own, and the spacing of this track's timestamps could not be " +
+      "measured either",
+    "engine.soundNot.refused": "the container's muxer turned away all {n} frame(s) of it as damaged",
+    "engine.nothingDecoded": "segment {a}-{b}: no pictures decoded",
+    "engine.nothingDecodedDamaged":
+      "segment {a}-{b}: no pictures decoded -- {n} packet(s) here are damaged and none of what is left is a picture " +
+      "this can re-encode",
     "engine.noSoundKept": "note: there is no sound in the ranges kept; {path} holds none",
     "engine.damagedFilled":
       "note: {n} damaged frame(s) of the cut's sound were left out of {path}; silence is in their place.",
@@ -3302,13 +3386,47 @@ function spanSaid(clip, m) {
   };
 }
 
+/// A track as the engine names it ("pid 0x0110", "stream 2").
+const trackSaid = (name) => name.replace(/^stream /, t("engine.streamNo")).replace(/^pid /, "PID ");
+
+/// A codec as the engine's sentences name it, which is libav's identifier.
+const CODEC_SAID = {
+  WMAPRO: "WMA Pro",
+  WMAVOICE: "WMA Voice",
+  WMALOSSLESS: "WMA Lossless",
+  APE: "Monkey's Audio",
+  TRUEHD: "TrueHD",
+};
+const codecSaid = (id) => CODEC_SAID[id] || id;
+
+/// What differs between a clip's sound and the master's, out of the engine's
+/// "channels: 2 vs 6; sample rate: 48000 Hz vs 44100 Hz": the master's value
+/// first. A piece it words otherwise is left as it came.
+const UNLIKE_SAID = {
+  "audio codec": "fit.audioCodec",
+  "audio codec settings": "engine.soundRecord",
+  "sample rate": "fit.audioRate",
+  channels: "fit.audioChannels",
+};
+function unlikeSaid(why) {
+  return why
+    .split("; ")
+    .map((one) => {
+      const m = /^([a-z ]+): ([\s\S]*) vs ([\s\S]*)$/.exec(one);
+      const what = m && UNLIKE_SAID[m[1]];
+      return what ? t("engine.soundUnlike", { what: t(what), master: m[2], theirs: m[3] }) : one;
+    })
+    .join(t("sep"));
+}
+
 /// The engine's refusals to open a recording, which are written in English
 /// on that side (`smartcut_core`), as the command line prints them, and
 /// reach a window as the text of an error: the row's line, or the `{e}` of a
 /// sentence of ours. Each is recognised by its own words and said again from
 /// the catalogue, so that a Japanese screen does not stand an English
 /// paragraph under a Japanese name. The English lines are the engine's word
-/// for word, so nothing changes for an English screen.
+/// for word, so nothing changes for an English screen -- but for those that
+/// name command-line options, which are said with this window's controls.
 ///
 /// Matched whole, not by a fragment: a sentence the engine words otherwise
 /// one day is shown as it comes rather than half-translated.
@@ -3441,7 +3559,7 @@ const ENGINE = [
   [
     /^note: the sound on (pid 0x[0-9a-f]+|stream \d+) of ([\s\S]*?)( \((?:stream type 0x[0-9a-f]+|0x[0-9a-f]{8}|[ -~]{1,4})\))? is in a codec this program does not know\. It is left out; the rest of the recording is unaffected\.$/,
     "engine.soundUnknown",
-    (m) => ({ track: m[1].replace(/^stream /, t("engine.streamNo")).replace(/^pid /, "PID "), path: m[2], tag: m[3] || "" }),
+    (m) => ({ track: trackSaid(m[1]), path: m[2], tag: m[3] || "" }),
   ],
   [
     /^([\s\S]*): its length could not be read, so it cannot be joined$/,
@@ -3452,6 +3570,76 @@ const ENGINE = [
     /^(?:[\s\S]*: )?these pictures are a kind of HAP that can be read but not written, so none can be written afresh: join recordings of one shape, with no transition$/,
     "engine.hapNoWrite",
     () => ({}),
+  ],
+  // A join refused for its sound: a master whose codec nothing here writes,
+  // and one whose sound is carried through as it is (`no_encoder_refusal`
+  // and `lossless_master_refusal` in cut.rs, for the cut and for sound alone).
+  [
+    /^([\s\S]*) cannot be joined onto ([\s\S]*) as it stands: its sound is not the shape of the master's \(([\s\S]*)\), and no encoder here writes (\w+), so it could not be written afresh to fit it\. Name a codec for the whole track \(--audio-codec\), or leave the track out \(--drop-stream\)$/,
+    "engine.joinNoEncoder",
+    (m) => ({ reel: m[1], master: m[2], why: unlikeSaid(m[3]), codec: codecSaid(m[4]) }),
+  ],
+  [
+    /^([\s\S]*) cannot be joined onto ([\s\S]*) as it stands: its sound is not the shape of the master's \(([\s\S]*)\), and the master's (\w+) is lossless sound that is carried through as it is -- no encoder here writes it -- so [\s\S]*'s sound could be neither copied into that track nor written afresh to fit it\. (Take [\s\S]* as the master instead \(--master \d+, or the master clip in the window\), and the \w+ is written afresh to fit it; or name|Name) a codec for the whole track \(--audio-codec\)$/,
+    "engine.joinCarried",
+    (m) => ({
+      reel: m[1],
+      master: m[2],
+      why: unlikeSaid(m[3]),
+      codec: codecSaid(m[4]),
+      swap: m[5] === "Name" ? t("engine.joinCarriedOnly") : t("engine.joinCarriedSwap", { reel: m[1] }),
+    }),
+  ],
+  [
+    /^([\s\S]*): this recording is encrypted with AACS, which this program does not decrypt\. [\s\S]* opens as any other disc does\. \(([\s\S]*)\)$/,
+    "engine.aacs",
+    (m) => ({ path: m[1], e: m[2] }),
+  ],
+  [
+    /^([\s\S]*) is one of the disc's menus: it carries a menu's graphics and no pictures, so there is nothing here to cut$/,
+    "engine.discMenu",
+    (m) => ({ path: m[1] }),
+  ],
+  // The two that say more first: the bare one would take the rest of the
+  // sentence for the file's name.
+  [
+    /^no video stream in ([\s\S]*): it is a program stream whose pictures were written into it as an \.mp4 or \.mkv holds them [\s\S]* or the \.mpg made again with that option$/,
+    "engine.psLengths",
+    (m) => ({ path: m[1] }),
+  ],
+  [
+    /^no video stream in ([\s\S]*): it is a program stream whose pictures are in a codec libav does not recognise there [\s\S]* or the same pictures in a \.ts or \.mkv, can be cut$/,
+    "engine.psUnseen",
+    (m) => ({ path: m[1] }),
+  ],
+  [/^no video stream in ([\s\S]+)$/, "engine.noVideo", (m) => ({ path: m[1] })],
+  [
+    /^the sound on (pid 0x[0-9a-f]+|stream \d+) is declared in the cut and not one frame of it was written(?:: (\d+) frame\(s\) of it carry no length of their own, and the spacing of this track's timestamps could not be measured either|: the container's muxer turned away all (\d+) frame\(s\) of it as damaged|, and the kept ranges hold none of it)\. Leaving the track out of the cut is how to write the rest of it$/,
+    "engine.soundNotWritten",
+    (m) => ({
+      track: trackSaid(m[1]),
+      why: m[2]
+        ? t("engine.soundNot.noLength", { n: m[2] })
+        : m[3]
+          ? t("engine.soundNot.refused", { n: m[3] })
+          : t("engine.soundNot.none"),
+    }),
+  ],
+  [
+    /^segment (-?[\d.]+)-(-?[\d.]+): no pictures decoded$/,
+    "engine.nothingDecoded",
+    (m) => ({ a: m[1], b: m[2] }),
+  ],
+  [
+    /^segment (-?[\d.]+)-(-?[\d.]+): no pictures decoded -- (\d+) packet\(s\) here are damaged and none of what is left is a picture this can re-encode$/,
+    "engine.nothingDecodedDamaged",
+    (m) => ({ a: m[1], b: m[2], n: m[3] }),
+  ],
+  // An .mp4 asked to hold MP3 of a rate MPEG-4 has no place for.
+  [
+    /^a (\.\w+) cannot carry mp3 sound at (\d+) Hz: it holds none under 16000 Hz\. A \.mkv or a \.mov holds it as it is, and --audio-codec aac writes it as AAC, which a \.\w+ holds$/,
+    "engine.mp3Rate",
+    (m) => ({ ext: m[1], hz: m[2] }),
   ],
   // The filled one first: the other would take "x; silence is in their
   // place" for the file's name.

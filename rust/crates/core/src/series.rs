@@ -365,16 +365,36 @@ fn before_episode(name: &str) -> String {
         if episode_at(&raw, &folded, i) {
             // And the bracket the episode was written in: `X（第3話）` is
             // `X` and not `X（`.
-            return raw[..i]
-                .iter()
-                .collect::<String>()
-                .trim_end_matches(|c: char| {
-                    fold(c).is_whitespace() || matches!(fold(c), '(' | '「' | '『')
-                })
-                .to_string();
+            let kept = raw[..i].iter().collect::<String>();
+            return closed(kept.trim_end_matches(|c: char| {
+                fold(c).is_whitespace() || matches!(fold(c), '(' | '「' | '『')
+            }));
         }
     }
     name.to_string()
+}
+
+/// The name with every bracket it opens closed: an episode numbered inside
+/// the series' own bracket, `枠「X　第1回　Y」`, is cut to `枠「X`, and what
+/// goes on the disc is `枠「X」`.
+fn closed(name: &str) -> String {
+    let mut out = name.to_string();
+    let mut open: Vec<char> = Vec::new();
+    for c in name.chars() {
+        match c {
+            '「' => open.push('」'),
+            '『' => open.push('』'),
+            '（' => open.push('）'),
+            '(' => open.push(')'),
+            // Either width closes either: listings mix them.
+            _ if open.last().is_some_and(|&want| fold(want) == fold(c)) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    out.extend(open.iter().rev());
+    out
 }
 
 /// Whether one of the shapes [`before_episode`] cuts at begins at `i`.
@@ -707,6 +727,11 @@ mod tests {
         assert_eq!(of("灯台守の休日（第3話）"), "灯台守の休日");
         assert_eq!(of("灯台守の休日「全12話一挙放送」"), "灯台守の休日");
         assert_eq!(of("（第3話）灯台守の休日"), "（第3話）灯台守の休日");
+        // And one the series' name was in as well is closed again.
+        assert_eq!(of("日曜枠「灯台守の休日　第1回　霧の朝」"), "日曜枠「灯台守の休日」");
+        assert_eq!(of("灯台守の休日（Season2 #3）"), "灯台守の休日（Season2）");
+        assert_eq!(of("日曜枠『灯台守「夏」第2話』"), "日曜枠『灯台守「夏」』");
+        assert_eq!(of("灯台守の休日（再) #3"), "灯台守の休日（再)");
         assert_eq!(of("灯台守の休日 第1～2期"), "灯台守の休日 第1～2期");
         assert_eq!(of("▼＜アニメギルド＞灯台守の休日"), "灯台守の休日");
         // Brackets in front of the number are the series', behind it the

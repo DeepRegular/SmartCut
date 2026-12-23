@@ -40,6 +40,18 @@ fn fmt_hms(t: f64) -> String {
     )
 }
 
+/// [`fmt_hms`] of a picture's own time, printed to be typed back as a bound:
+/// never after the picture it names.
+///
+/// To the nearest millisecond, half of them read up to half of one after it,
+/// and a bound there is inside that picture: a commercial break typed into
+/// `--keep` as `--detect-cm` printed it kept the commercial's first picture,
+/// or lost the programme's. The microsecond is for a time that is a whole
+/// number of milliseconds and stands a hair under it in binary.
+fn fmt_mark(t: f64) -> String {
+    fmt_hms((t * 1000.0 + 1e-3).floor() / 1000.0)
+}
+
 /// A time on the recording's clock, in seconds or as 1:23:45.6.
 ///
 /// Every field a number of seconds, minutes or hours at or past nought.
@@ -2507,7 +2519,7 @@ fn run() -> Result<()> {
         }
         for w in [0.5, 1.0, 2.0] {
             let t = smartcut_core::thumbs::cut_near(&src, at, w, 0.08)?;
-            tell!("  ±{w:.1}s window: {}  ({:+.3}s)", fmt_hms(t), t - at);
+            tell!("  ±{w:.1}s window: {}  ({:+.3}s)", fmt_mark(t), t - at);
         }
         return Ok(());
     }
@@ -2607,7 +2619,7 @@ fn run() -> Result<()> {
             tell!(
                 "   {}  →  精密化 {}  ({:.0}ms)",
                 fmt_hms(*t),
-                fmt_hms(exact),
+                fmt_mark(exact),
                 began.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -2715,8 +2727,8 @@ fn run() -> Result<()> {
         for b in &blocks {
             tell!(
                 "   {}  →  {}   ({:6.1}s, 継ぎ目 {} 箇所, score {:.2})",
-                fmt_hms(b.start),
-                fmt_hms(b.end),
+                fmt_mark(b.start),
+                fmt_mark(b.end),
                 b.duration(),
                 b.junctions,
                 b.score
@@ -4213,10 +4225,10 @@ fn run() -> Result<()> {
                 let into = match afresh(&src) {
                     Some(step) => kept_length(
                         &src,
-                        &smartcut_core::RangePlan { t_out: s, ..plan.clone() },
+                        &smartcut_core::RangePlan { t_out: off_the_rounding(&src, s), ..plan.clone() },
                         Some(step),
                     ),
-                    None => (on_picture(s) - on_picture(plan.t_in)).max(0.0),
+                    None => (on_picture(off_the_rounding(&src, s)) - on_picture(plan.t_in)).max(0.0),
                 };
                 chapters.push(at_out + into);
             }
@@ -4283,10 +4295,10 @@ fn run() -> Result<()> {
                     let into = match afresh(s) {
                         Some(step) => kept_length(
                             s,
-                            &smartcut_core::RangePlan { t_out: t, ..plan.clone() },
+                            &smartcut_core::RangePlan { t_out: off_the_rounding(s, t), ..plan.clone() },
                             Some(step),
                         ),
-                        None => (shown_at(s, t) - shown_at(s, plan.t_in)).max(0.0),
+                        None => (shown_at(s, off_the_rounding(s, t)) - shown_at(s, plan.t_in)).max(0.0),
                     };
                     joined_chapters.push((at_out + into, k));
                 }
@@ -4929,6 +4941,17 @@ mod tests {
         assert_eq!(fmt_hms(-12.34), "-00:00:12.340");
     }
 
+    /// A picture's time is printed at or before it.
+    #[test]
+    fn a_time_to_cut_at_is_never_after_its_picture() {
+        assert_eq!(fmt_mark(589.8206), "00:09:49.820");
+        assert_eq!(fmt_hms(589.8206), "00:09:49.821");
+        // Times that are whole milliseconds stay themselves.
+        for ms in [0, 1, 33, 1001, 90_090, 588_453, 7_199_999] {
+            assert_eq!(fmt_mark(ms as f64 / 1000.0), fmt_hms(ms as f64 / 1000.0));
+        }
+    }
+
     #[test]
     fn a_range_has_to_be_one() {
         assert_eq!(parse_range("3-9").unwrap(), (3.0, 9.0));
@@ -5066,6 +5089,24 @@ fn shown_at(src: &smartcut_core::Source, t: f64) -> f64 {
         .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
         .unwrap_or(0.0);
     phase + ((t - phase - tick) / frame - 1e-6).ceil() * frame
+}
+
+/// A chapter the recording came with, `t`, on the picture it was put on
+/// where that is what its container rounded: a chapter list counts in
+/// milliseconds, in an MP4 whose pictures are on a clock of 90 kHz as well,
+/// so a chapter put on a picture is stored up to half of one after it -- and
+/// a remux of a Matroska file has the picture up to half of one before. Taken
+/// as it is stored, every third chapter of an `.mp4` cut a second time was a
+/// picture late, and later by another the time after. Any further from a
+/// picture is where somebody put it, and `t` as it is; so is a time in a
+/// recording whose pictures come at no rate (`shown_at`).
+fn off_the_rounding(src: &smartcut_core::Source, t: f64) -> f64 {
+    if src.video.variable_rate {
+        return t;
+    }
+    let rounded = (src.video.frame_duration() / 12.0).min(1e-3);
+    let picture = shown_at(src, t - rounded);
+    if (picture - t).abs() <= rounded { picture } else { t }
 }
 
 /// Whether a time asked for lies past the recording's end, as the two are

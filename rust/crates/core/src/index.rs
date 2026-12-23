@@ -493,7 +493,10 @@ pub fn walk(
 /// recording of half a minute hours long. A packet more than [`Self::APART`]
 /// from the end of the one before it, either way, begins another stretch, and
 /// a stretch is followed only from where the recording is known to have got
-/// to, and only over a silence it is not dwarfed by.
+/// to, and only over a silence it is not dwarfed by -- unless the sound goes
+/// on from it: what is read after a wrong stamp is back in front of it. (A
+/// recorder that sends nothing for a muted microphone leaves such stretches:
+/// a few words after a quarter of a minute of nothing.)
 #[derive(Clone, Default)]
 struct SoundRuns(Vec<(f64, f64)>);
 
@@ -503,6 +506,9 @@ impl SoundRuns {
     const APART: f64 = 1.0;
     /// The silence a stretch of any length is followed over.
     const SILENCE: f64 = STRAY;
+    /// The silence the last stretch is followed over where it is more than a
+    /// packet or two ([`Self::APART`]): nothing is read after it to say.
+    const PAUSE: f64 = 60.0;
     /// The stretch that is followed over any silence: longer than a Matroska
     /// cluster can be (its blocks count 32.8 s from its time at most).
     const LONG: f64 = 35.0;
@@ -517,9 +523,13 @@ impl SoundRuns {
     /// Where the sound ends, `pictures` being where the pictures do; that
     /// where the sound is over by then.
     fn end_past(&self, pictures: f64) -> f64 {
-        self.0.iter().fold(pictures, |reached, &(from, to)| {
+        self.0.iter().enumerate().fold(pictures, |reached, (i, &(from, to))| {
             let (silence, lasts) = (from - reached, to - from);
-            if silence <= Self::SILENCE.max(lasts) || lasts >= Self::LONG {
+            let gone_on = match self.0.get(i + 1) {
+                Some(&(next, _)) => next >= to,
+                None => lasts >= Self::APART && silence <= Self::PAUSE,
+            };
+            if silence <= Self::SILENCE.max(lasts) || lasts >= Self::LONG || gone_on {
                 reached.max(to)
             } else {
                 reached
@@ -535,8 +545,20 @@ impl SoundRuns {
 /// whose clock restarts) the length is settled off the seams. An FLV written
 /// live is not seen here either: libavformat takes its last tag's time.
 fn states_no_length(ictx: &crate::input::Demux) -> bool {
-    crate::container_duration(ictx) <= 0.0
+    (crate::container_duration(ictx) <= 0.0 || length_guessed(ictx))
         && !ictx.format().name().split(',').any(|n| matches!(n.trim(), "mpeg" | "mpegts"))
+}
+
+/// Whether the length libavformat gives is its guess off the bit rates the
+/// codecs name, the container having stated none. The rate is a codec's
+/// nominal one, not what was written: 40 s of a Matroska written live came to
+/// 110 s in MJPEG, 305 s in ProRes and half a second in MPEG-1 (whose header
+/// said "variable" as a rate). No better than no length at all.
+pub(crate) fn length_guessed(ictx: &crate::input::Demux) -> bool {
+    unsafe {
+        (*ictx.as_ptr()).duration_estimation_method
+            == ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE
+    }
 }
 
 /// How far, in seconds, a picture has to be shown after (or before) both of
@@ -1291,10 +1313,12 @@ impl IndexSource for ContainerIndex {
         }
         // How long the recording is, by the container's own reckoning, to ask
         // whether the table below covers it. One that will not say has no
-        // table that can be shown to: see [`covers`].
+        // table that can be shown to: see [`covers`]. Nor has one whose length
+        // is libavformat's guess: see [`length_guessed`].
+        let guessed = length_guessed(&ictx);
         let duration = unsafe {
             let d = (*ictx.as_ptr()).duration;
-            (d != ff::ffi::AV_NOPTS_VALUE)
+            (d != ff::ffi::AV_NOPTS_VALUE && !guessed)
                 .then(|| d as f64 / ff::ffi::AV_TIME_BASE as f64)
                 .filter(|d| *d > 0.0)
         };
@@ -3624,6 +3648,10 @@ mod tests {
         assert_eq!(ends(&[(0.0, 40.0), (0.0, 0.02)], 25.0), 40.0);
         assert_eq!(ends(&[(0.0, 30.0), (9000.0, 9000.02), (30.02, 40.0)], 25.0), 40.0);
         assert_eq!(ends(&[(9000.0, 9000.02), (0.02, 40.0)], 25.0), 40.0);
+        // A few words now and then after the pictures, the last of them too.
+        assert_eq!(ends(&[(0.0, 26.0), (40.0, 45.0), (60.0, 62.0)], 25.0), 62.0);
+        assert_eq!(ends(&[(0.0, 26.0), (300.0, 301.0), (320.0, 322.0)], 25.0), 322.0);
+        assert_eq!(ends(&[(0.0, 26.0), (40.0, 40.02)], 25.0), 26.0);
         // The last cluster hours on, with every block in it.
         assert_eq!(ends(&[(0.0, 35.0), (9035.0, 9040.0)], 25.0), 35.0);
     }

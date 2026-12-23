@@ -286,15 +286,32 @@ fn open_encoder(
     bit_rate: usize,
     quiet: bool,
 ) -> Result<ff::encoder::Audio> {
+    open_encoder_saying(id, like, rate, channels, keep, bit_rate, quiet, None)
+}
+
+/// [`open_encoder`], for frames that go in among the recording's own and are
+/// to say what those say about their level. See [`Ac3Said`].
+#[allow(clippy::too_many_arguments)]
+fn open_encoder_saying(
+    id: ff::codec::Id,
+    like: ff::format::Sample,
+    rate: u32,
+    channels: u16,
+    keep: Option<&ff::channel_layout::ChannelLayout>,
+    bit_rate: usize,
+    quiet: bool,
+    said: Option<Ac3Said>,
+) -> Result<ff::encoder::Audio> {
     let plain = ff::channel_layout::ChannelLayout::default(channels as i32);
     if let Some(keep) = keep.filter(|l| **l != plain && l.channels() == channels as i32) {
-        if let Ok(enc) = open_encoder_as(id, like, rate, channels, Some(keep), bit_rate, true) {
+        if let Ok(enc) = open_encoder_as(id, like, rate, channels, Some(keep), bit_rate, true, said) {
             return Ok(enc);
         }
     }
-    open_encoder_as(id, like, rate, channels, None, bit_rate, quiet)
+    open_encoder_as(id, like, rate, channels, None, bit_rate, quiet, said)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_encoder_as(
     id: ff::codec::Id,
     like: ff::format::Sample,
@@ -303,6 +320,7 @@ fn open_encoder_as(
     keep: Option<&ff::channel_layout::ChannelLayout>,
     bit_rate: usize,
     quiet: bool,
+    said: Option<Ac3Said>,
 ) -> Result<ff::encoder::Audio> {
     // Every caller, not only the patches: a whole-track re-encode of a 4K
     // recording's LATM track, and the window asking whether one can be
@@ -350,8 +368,97 @@ fn open_encoder_as(
     if id == ff::codec::Id::DTS {
         eopts.set("strict", "experimental");
     }
+    if let Some(said) = said.filter(|_| matches!(id, ff::codec::Id::AC3 | ff::codec::Id::EAC3)) {
+        said.onto(&mut eopts);
+    }
     enc.open_as_with(codec, eopts)
         .map_err(|e| anyhow!("cannot open audio encoder: {e}"))
+}
+
+/// What an AC-3 or E-AC-3 frame says about how loud it is to be played.
+///
+/// **A receiver turns each frame down by what the frame itself says.** The
+/// dialogue level is in every frame, and a Dolby decoder plays one saying
+/// -27 dB 4 dB quieter than one saying -31. Discs and broadcasts say -27 as
+/// often as not, and the encoder here says -31 unless told: the two frames
+/// written at each edge of a cut were 4 dB louder than the recording around
+/// them on anything that decodes the bitstream. libavcodec's decoder leaves
+/// the level alone, so nothing here heard it. The levels a decoder folds the
+/// centre and the surrounds down at, and whether a stereo track is Dolby
+/// Surround, are the frame's own in the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ac3Said {
+    /// The dialogue level, 1 to 31 dB below full scale.
+    dialogue: u32,
+    centre: Option<&'static str>,
+    surround: Option<&'static str>,
+    /// `dsurmod`, of a stereo frame.
+    dolby: Option<u32>,
+}
+
+impl Ac3Said {
+    /// Off the frame's header (ATSC A/52, 5.3 and E.2.2). `None` for any
+    /// other codec and for a frame that is not one.
+    fn of(id: ff::codec::Id, data: &[u8]) -> Option<Self> {
+        if data.len() < 8 || data[..2] != [0x0B, 0x77] {
+            return None;
+        }
+        let head = data[..8].iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+        let mut at = 16;
+        let mut take = |n: u32| {
+            at += n;
+            ((head >> (64 - at)) & ((1 << n) - 1)) as u32
+        };
+        let (mut centre, mut surround, mut dolby) = (None, None, None);
+        match id {
+            ff::codec::Id::AC3 => {
+                // crc1, fscod, frmsizecod; bsid, bsmod.
+                take(24);
+                if take(5) > 10 {
+                    return None;
+                }
+                take(3);
+                let mode = take(3);
+                if mode & 1 != 0 && mode != 1 {
+                    centre = ["0.707", "0.595", "0.5"].get(take(2) as usize).copied();
+                }
+                if mode & 4 != 0 {
+                    surround = ["0.707", "0.5", "0"].get(take(2) as usize).copied();
+                }
+                if mode == 2 {
+                    dolby = Some(take(2)).filter(|&d| d < 3);
+                }
+                take(1);
+            }
+            ff::codec::Id::EAC3 => {
+                // strmtyp, substreamid, frmsiz, fscod, numblkscod, acmod, lfeon.
+                take(24);
+                if !(11..=16).contains(&take(5)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        // Nought is reserved, and read as 31.
+        let dialogue = match take(5) {
+            0 => 31,
+            d => d,
+        };
+        Some(Self { dialogue, centre, surround, dolby })
+    }
+
+    fn onto(self, opts: &mut ff::Dictionary) {
+        opts.set("dialnorm", &format!("-{}", self.dialogue));
+        if let Some(v) = self.centre {
+            opts.set("center_mixlev", v);
+        }
+        if let Some(v) = self.surround {
+            opts.set("surround_mixlev", v);
+        }
+        if let Some(v) = self.dolby {
+            opts.set("dsur_mode", &v.to_string());
+        }
+    }
 }
 
 /// Whether a track can be written this way at all.
@@ -1089,6 +1196,22 @@ impl Reencoder {
             reach: 0,
             ran_to: 0,
         })
+    }
+
+    /// Pad the track's last frame out to a whole one, for a file that cannot
+    /// say how long a short one is.
+    ///
+    /// A TTA frame does not state its length, and Matroska has nowhere for
+    /// it either: libavformat works the last one's out from the file's
+    /// duration, in milliseconds and over every track. A sample out, and the
+    /// decoder turns the frame away -- up to 1.04 s of the end of a TTA
+    /// track re-encoded into an `.mkv`. A `.tta` states its length to the
+    /// sample, and every other lossless codec's frames state their own.
+    pub fn whole_frames_only(&mut self) {
+        // SAFETY: the encoder is open; its context is read, not kept.
+        if unsafe { (*self.encoder.as_ptr()).codec_id } == ff::ffi::AVCodecID::AV_CODEC_ID_TTA {
+            self.short_last = false;
+        }
     }
 
     /// Point this at another recording's track, keeping everything it has
@@ -2888,6 +3011,8 @@ struct Decoded {
     /// own). See [`boundary_patches`].
     names: bool,
     bare: bool,
+    /// What the packet says of its own level. See [`Ac3Said`].
+    said: Option<Ac3Said>,
 }
 
 impl Decoded {
@@ -3266,6 +3391,8 @@ pub fn boundary_patches(
     // rather than this one. See [`foreign_reach`].
     const FOREIGN_CAP: f64 = 10.0;
 
+    // Whether a fade was asked for over sound this track has.
+    let mut fade_wanted = false;
     for (nth, &(w0, w1)) in windows.iter().enumerate() {
         let at = nth_base + nth;
         let fades = fades_for(
@@ -3398,6 +3525,7 @@ pub fn boundary_patches(
             let Some(emit) = run_range(&frames, edge, is_head, reach) else {
                 continue;
             };
+            fade_wanted |= fade_reach > 0;
             // **Not written in the track's shape over frames of another**,
             // into a file that keeps every frame's own shape (a .ts, an
             // .aac: nothing mends there). A range ending -- or opening more
@@ -3496,6 +3624,18 @@ pub fn boundary_patches(
                 &mut out,
             )?;
         }
+    }
+    // The encoder opened and still wrote nothing that could go in: its
+    // frames are not the recording's length (HE-AAC's 2048 samples, 960-sample
+    // AAC), which only [`patch_run`] finds out. Copied is right; the fade
+    // left off without a word was not.
+    if fade_wanted && out.is_empty() {
+        crate::note_once(format!(
+            "note: {:?} audio is copied, boundaries and all: a frame the encoder here writes \
+             cannot stand in for one of the recording's.{}",
+            params.id(),
+            unfaded(fades),
+        ));
     }
     Ok(out)
 }
@@ -3776,6 +3916,7 @@ fn decode_on(
     let mut last_bytes = 0;
     let mut last_names = false;
     let mut last_bare = false;
+    let mut last_said = None;
     // The track's frames as the writers take them: a frame of a program
     // stream stamped with the next one's time is put back where it belongs
     // ([`crate::input::LateFrames`]), so a patch is keyed on the stamp the
@@ -3825,6 +3966,7 @@ fn decode_on(
                 let header = packet.data().and_then(crate::adts::AdtsFormat::parse);
                 last_names = packet.data().and_then(crate::adts::pce_of).is_some();
                 last_bare = header.is_some_and(|h| h.channel_config == 0) && !last_names;
+                last_said = packet.data().and_then(|d| Ac3Said::of(params.id(), d));
                 last_bytes
             }
             None => {
@@ -3901,6 +4043,7 @@ fn decode_on(
                 wide,
                 names: last_names,
                 bare: last_bare,
+                said: last_said,
             });
             if t > at {
                 past += 1;
@@ -4228,8 +4371,13 @@ fn patch_run(
     // the caller was given where they do not -- and the caller's own if the
     // encoder will not open at the recording's, which is a question only
     // `avcodec_open2` can answer.
+    //
+    // And what they say of their level is what the frame beside the edge on
+    // the kept side says. See [`Ac3Said`].
+    let beside = if is_head { (emit_first + 1).min(emit_last) } else { emit_last.saturating_sub(1).max(emit_first) };
+    let said = frames[beside].said.or(frames[straddle].said);
     let open = |rate| {
-        open_encoder(
+        open_encoder_saying(
             encoder_for(params.id()),
             sample_format(params),
             audio.sample_rate,
@@ -4237,6 +4385,7 @@ fn patch_run(
             layout_of(params).as_ref(),
             rate,
             false,
+            said,
         )
     };
     let own = own_bit_rate(params.id(), run, audio.sample_rate, size).filter(|&r| r != bit_rate);
@@ -4682,6 +4831,7 @@ mod tests {
             wide: None,
             names: false,
             bare: false,
+            said: None,
         }
     }
 
@@ -4989,6 +5139,39 @@ mod tests {
         assert_eq!(lead_in(0, 0), 0);
     }
 
+    /// Real headers: a Blu-ray's 5.1 AC-3 (-27 dB, centre and surrounds at
+    /// -3 dB), a disc's stereo one marked not Dolby Surround, and what the
+    /// encoder here writes for each once told.
+    #[test]
+    fn a_frame_written_among_ac3_says_the_level_the_others_say() {
+        use ff::codec::Id::{AAC, AC3, EAC3};
+        // bsid 8, bsmod 0, acmod 7, cmix 0, surmix 0, lfe, dialnorm 27.
+        let surround = [0x0B, 0x77, 0, 0, 0x1E, 0x40, 0xE1, 0xD8];
+        let want = Ac3Said { dialogue: 27, centre: Some("0.707"), surround: Some("0.707"), dolby: None };
+        assert_eq!(Ac3Said::of(AC3, &surround), Some(want));
+        assert_eq!(Ac3Said::of(AAC, &surround), None);
+        assert_eq!(Ac3Said::of(AC3, &surround[..7]), None);
+        let stereo = Ac3Said { dialogue: 24, centre: None, surround: None, dolby: Some(1) };
+        for (id, channels, said) in [(AC3, 6u16, want), (AC3, 2, stereo), (EAC3, 2, stereo)] {
+            let mut enc =
+                open_encoder_saying(id, PLANAR_F32, 48_000, channels, None, 448_000, true, Some(said)).unwrap();
+            let mut frame = ff::frame::Audio::new(PLANAR_F32, 1536, enc.channel_layout());
+            frame.set_rate(48_000);
+            for ch in 0..frame.planes() {
+                channel_mut(&mut frame, ch).fill(0.0);
+            }
+            frame.set_pts(Some(0));
+            enc.send_frame(&frame).unwrap();
+            let mut packet = ff::Packet::empty();
+            enc.receive_packet(&mut packet).unwrap();
+            let got = Ac3Said::of(id, packet.data().unwrap()).expect("a frame");
+            assert_eq!(got.dialogue, said.dialogue, "{id:?}");
+            if id == AC3 {
+                assert_eq!(got, said);
+            }
+        }
+    }
+
     #[test]
     fn reads_a_constant_rate_off_the_frames_themselves() {
         let frame = |bytes| Decoded {
@@ -5001,6 +5184,7 @@ mod tests {
             wide: None,
             names: false,
             bare: false,
+            said: None,
         };
         // 1792 bytes of a 1536 sample frame at 48 kHz is 448 kbit/s, which
         // is what the frames of a 5.1 AC-3 track are.

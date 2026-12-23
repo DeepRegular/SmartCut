@@ -266,11 +266,9 @@ fn run(
     // ranges on either side of them. See [`crate::cut::crossed_sound`].
     // And how long it runs over a range next to a transition, on a slide show.
     // See [`crate::cut::stills_secs`].
-    let slides = crate::cut::comes_as_stills(&shape.src.video);
-    let transition = |kind: crate::transition::Crossing| {
-        kind.overlaps() || (slides && kind != crate::transition::Crossing::None)
-    };
-    let (crossed, stills) = if pieces.iter().any(|p| transition(p.after.kind)) {
+    // And where it ends one that a fade leaves. See [`crate::cut::faded_ends`].
+    let transition = |kind: crate::transition::Crossing| kind != crate::transition::Crossing::None;
+    let (crossed, stills, faded) = if pieces.iter().any(|p| transition(p.after.kind)) {
         let plans: Vec<Vec<crate::RangePlan>> = pieces
             .iter()
             .map(|p| match p.ranges {
@@ -283,9 +281,13 @@ fn run(
             .zip(&plans)
             .map(|(p, plans)| crate::cut::Reel { src: p.src, plans, after: p.after.clone() })
             .collect();
-        (crate::cut::crossed_sound(&reels, master, opts), crate::cut::stills_secs(&reels, master, opts))
+        (
+            crate::cut::crossed_sound(&reels, master, opts),
+            crate::cut::stills_secs(&reels, master, opts),
+            crate::cut::faded_ends(&reels, master, opts),
+        )
     } else {
-        (vec![None; pieces.len()], Vec::new())
+        (vec![None; pieces.len()], Vec::new(), vec![None; pieces.len()])
     };
     // What the cut runs for over range `k` of piece `n`, there.
     let on_stills = |n: usize, k: usize| {
@@ -661,6 +663,8 @@ fn run(
     // Whether the track's first frame has been laid yet. Until it has,
     // nothing is owed: see `head_owed`.
     let mut opened = false;
+    // Whether the sound of the range before broke off. See [`breaks_off`].
+    let mut broke_off = false;
     let mut ranges_done = 0usize;
     // The holes inside ranges the file could not keep and closed up (see
     // [`Gap`]), in seconds over the whole file. See the note at the end.
@@ -728,11 +732,28 @@ fn run(
         let afresh = n != master && written_afresh(shape.src, piece.src);
         let count = ranges.len();
         for (k, range) in ranges.iter_mut().enumerate() {
-            // Not where a transition meets the range: the crossing's own
-            // stretch is left as the picture writer leaves it, and an
-            // overlapping one has moved the range's start already.
+            // Not where an overlapping transition meets the range: the
+            // crossing's own stretch is left as the picture writer leaves it,
+            // and it has moved the range's start already. **A fade keeps the
+            // bounds the cut's plan settled**, as a hard join does: left at
+            // the ones asked for, `--keep 3.2-8.1` of a 25p recording, which
+            // the cut ends on its picture at 8.085, put everything after the
+            // fade a frame late. But on a slide show, whose stretches are
+            // counted from the bounds as they are (`on_stills`), nor where the
+            // pictures vary: the faded stretch is frames counted off from
+            // wherever it begins, not the recording's own pictures.
+            let touches = |after: &crate::transition::Transition| {
+                after.kind.overlaps()
+                    || (after.kind != crate::transition::Crossing::None
+                        && (piece.src.video.variable_rate || on_stills(n, k).is_some()))
+            };
+            // The start as asked after a fade, though: the picture on screen
+            // there is the first the fade shows, where a hard join opens on
+            // the one after it.
             let entered = k == 0 && n > 0 && pieces[n - 1].after.kind != crate::transition::Crossing::None;
-            let leaves = k + 1 == count && n + 1 < pieces.len() && piece.after.kind != crate::transition::Crossing::None;
+            let last = k + 1 == count && n + 1 < pieces.len();
+            let leaves = last && touches(&piece.after);
+            let followed = last && piece.after.kind != crate::transition::Crossing::None;
             let given = piece.ranges.get(k) == Some(&*range);
             // A recording joined on starts on its first picture, crossing or
             // not: an overlapping one takes its stretch from there. See
@@ -743,7 +764,7 @@ fn run(
                 if let Some(&asked) = piece.ranges.first().filter(|_| !leaves) {
                     range.1 = on_its_pictures(piece.src, asked, afresh, &opts.plan).1;
                 }
-            } else if from.is_some() && (!leaves || on_stills(n, k).is_some()) {
+            } else if from.is_some() && (!followed || on_stills(n, k).is_some()) {
                 // The crossing before showed the whole of it (it runs whole
                 // frames of a slide show's): nothing of it is left to lay.
                 // Nor where another transition follows, which has a stretch
@@ -1007,8 +1028,11 @@ fn run(
             // 1.05 s early against the cut. Laid in front of the range's
             // first frame, in its shape (see `take_range`).
             let short = if opened { laid - written } else { 0.0 };
-            let drift = drift_from(written, &mut laid);
-            let owed = if drift == 0.0 && short > 0.5 { short } else { 0.0 };
+            // Not where the file closes its holes up: nothing would stand in
+            // for the sound missing, and what follows it would be early.
+            let broke = broke_off && opened && recoder.is_none() && !gap.closes();
+            let drift = drift_from(written, &mut laid, broke);
+            let owed = if drift == 0.0 && (short > 0.5 || (broke && short > 0.0)) { short } else { 0.0 };
             let ramp = fades_for(
                 fades.get(at).copied().unwrap_or((0.0, 0.0)),
                 track.sample_rate,
@@ -1055,6 +1079,10 @@ fn run(
                 // To the range's own end on a master whose pictures vary,
                 // where the last picture written stops there.
                 on_frames().map_or(range.1, |secs| range.0 + secs)
+            } else if let Some(end) =
+                faded[n].filter(|&end| k + 1 == ranges.len() && n + 1 < pieces.len() && end > range.0)
+            {
+                end
             } else {
                 shown_to(piece.src, range.0, range.1)
             };
@@ -1111,7 +1139,7 @@ fn run(
             let had = recoder.as_ref().map_or(0.0, |re| re.laid_secs());
             let opens = cut_opens(piece.src, range);
             late_start.arm((!opened).then_some((blank, opens)));
-            let (reached, first, holes, kept, lost) = take_range(
+            let (reached, first, holes, kept, lost, broke) = take_range(
                 piece.src,
                 &track,
                 range,
@@ -1135,6 +1163,8 @@ fn run(
             )?;
             closed += lost;
             written = reached;
+            // Still so after a range with none of the track in it.
+            broke_off = broke || (broke_off && first.is_none());
             // The silence kept is where the ranges before put this one. And
             // where a copied range has no sound to lay it in front of (one
             // wholly inside a dropout, the range before it ending in the
@@ -1325,6 +1355,16 @@ fn run(
     Ok(())
 }
 
+/// Where a range of a recording whose pictures vary ends in the cut: at `b`,
+/// or with the frame of the picture `on` screen there where that is later,
+/// and never past the `next` one. Instants of the pictures, not bounds ahead
+/// of them: a picture that starts on the planned end is not in the range, and
+/// one half a millisecond in front of it is, by the cutter's own slack.
+fn last_shown_to(on: Option<f64>, b: f64, planned: f64, fd: f64, next: Option<f64>) -> f64 {
+    let shown = on.filter(|&p| p < planned - fd * 1e-3).map_or(b, |p| b.max(p + fd));
+    shown.min(next.unwrap_or(f64::INFINITY).max(b))
+}
+
 /// Where the cut with pictures lays a range's sound from and to: where the
 /// range's pictures start and end. A range asked for between two pictures
 /// opens on the picture after its start, and the cut starts its sound there
@@ -1383,6 +1423,26 @@ fn on_its_pictures(
     // last picture to the range's own end there, and lays the next range
     // from it. Taken to the next picture, every range came out up to one
     // too long, six of them 0.12 s and thirteen 0.38 s.
+    //
+    // **Nor to the next picture where such a recording states its real rate**
+    // (a browser's .webm, a screen's with pictures dropped): there the cut
+    // shows the last picture for its coded frame, or up to `b` where that is
+    // later (`held_to_the_end` in [`crate::cut`]). Thirteen ranges each ending
+    // inside a held picture were 0.3 s longer than the cut's.
+    let fd = src.video.frame_duration();
+    let seam = src.joins.iter().any(|s| s.ends.min(s.time) - 2.25 * fd < b && b < s.time + 2.0 * fd);
+    if src.video.variable_rate && !afresh && !seam && to >= b && !crate::cut::comes_as_stills(&src.video) {
+        // The two answer with a bound, two ticks ahead of the picture on a
+        // coarse clock, as [`crate::cut::sound_span`] has it.
+        let tick = src.video.time_base.min(fd / 12.0);
+        let ahead = if tick > fd * 0.01 { 2.0 * tick } else { 0.0 };
+        let shown = (!crate::cut::coded_length_unbounded(&src.video))
+            .then(|| crate::plan::picture_on_screen(src, b))
+            .flatten()
+            .map(|s| s + ahead);
+        let next = crate::plan::picture_after(src, b, slack).map(|p| p + ahead);
+        return (from, last_shown_to(shown, b, tail.t_out, fd, next));
+    }
     let to = if moved(b, to) && to > from && !crate::cut::coded_length_unbounded(&src.video) { to } else { b };
     (from, to)
 }
@@ -1397,6 +1457,9 @@ fn on_its_pictures(
 /// few milliseconds past their pictures, joined on end to end, went out by up
 /// to a quarter of a frame each and all the same way: the twentieth of
 /// twenty 25p clips 0.13 to 0.19 s off the cut.
+///
+/// (Not where a fade leaves the range, whose last stretch is whole frames:
+/// see [`crate::cut::faded_ends`].)
 ///
 /// **The cut lays what follows where its pictures end** (`target_start` in
 /// [`crate::cut`]), and a range ending part of the way into the last
@@ -1706,13 +1769,39 @@ fn cut_opens(src: &Source, range: (f64, f64)) -> Option<f64> {
 /// against. Where it is more than half a second behind, the track had a hole
 /// rather than a drift, and the count starts over from where the sound is.
 /// The rule `pick_from` has in [`crate::cut`].
-fn drift_from(written: f64, laid: &mut f64) -> f64 {
+///
+/// **Or where the sound of the range before broke off** (`broke`, see
+/// [`breaks_off`]), however little is missing.
+fn drift_from(written: f64, laid: &mut f64, broke: bool) -> f64 {
     let drift = written - *laid;
-    if drift < -0.5 {
+    if drift < if broke { 0.0 } else { -0.5 } {
         *laid = written;
         return 0.0;
     }
     drift
+}
+
+/// Whether a range's sound broke off before the range's end: its last frame
+/// ended at `reached` (the range's start where it has none), more than a
+/// frame (`dur`) in front of `end`. Asked only once a frame of the track has
+/// come past the end: a track that has run out has nothing more to be early.
+///
+/// **A dropout is not a drift.** Ordinary frames run on to the range's end
+/// and over it, and what the ranges come to in whole frames is taken back by
+/// the next one opening early or late. Less than half a second of sound lost
+/// at a range's end was taken for that as well: the next range opened that
+/// much early, and up to 0.45 s of what the cut had taken away was heard at
+/// the end of the range before.
+///
+/// Never less than 20 ms: frames shorter than that (TrueHD, a short block of
+/// Vorbis) wander by more than one of them on a millisecond clock.
+pub(crate) fn breaks_off(reached: f64, end: f64, dur: f64) -> bool {
+    end - reached > dur.max(0.02) + 1e-3
+}
+
+/// Whether a file of the muxer `name` keeps a time for every frame.
+pub(crate) fn keeps_times(name: &str) -> bool {
+    name.split(',').any(|n| MP4S.contains(&n) || TIMED.contains(&n))
 }
 
 /// What a range is owed before its own length is counted (added to `laid`):
@@ -2202,7 +2291,8 @@ type Opening = (f64, f64, Option<f64>);
 /// or left out waiting for a sync), where it laid one, with where the
 /// track's frame before that one ended, where the read passed one over;
 /// and how much of the range after that first frame the track had no sound
-/// for (see `hole_before`) and the file could not keep (see [`Gap`]).
+/// for (see `hole_before`) and the file could not keep (see [`Gap`]); and
+/// last whether its sound broke off before its end ([`breaks_off`]).
 #[allow(clippy::too_many_arguments)]
 fn take_range(
     src: &Source,
@@ -2243,7 +2333,7 @@ fn take_range(
     headed: bool,
     // The file's first sound, where nothing of the track is laid yet.
     late_start: &mut LateStart,
-) -> Result<(f64, Option<Opening>, f64, bool, f64)> {
+) -> Result<(f64, Option<Opening>, f64, bool, f64, bool)> {
     // **And once more by the sound's own clock, where the first read began
     // inside the range.** A seek is made by the pictures, and lands where
     // their decode times say: in a recording whose sound is not stored
@@ -2352,6 +2442,8 @@ fn take_range(
         // Where a frame was left out as broken, until a frame of the range
         // after it says so. See `whole_adts` below.
         let mut left_out: Vec<f64> = Vec::new();
+        // See [`breaks_off`].
+        let mut broke = false;
         let mut first: Option<Opening> = None;
         // Where the last of the track's frames passed over before the range
         // opens ended. See `head_owed`.
@@ -2559,6 +2651,7 @@ fn take_range(
                 let reach = if recoder.is_some() { fed_to } else { reached.or(before) }.unwrap_or(range.0);
                 let gapped = t - reach > dur / 2.0 + 1e-3;
                 if !gapped || !next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
+                    broke = breaks_off(reached.unwrap_or(range.0), range.1, dur);
                     break;
                 }
                 // Not handed to the encoder, which places by the stamp, and
@@ -3143,7 +3236,7 @@ fn take_range(
         } else {
             trail.get(trail.len() / 2).copied().unwrap_or(0.0).clamp(0.0, closed_holes)
         };
-        return Ok((written, first, holes, kept_owed, lost + closed_head));
+        return Ok((written, first, holes, kept_owed, lost + closed_head, broke));
     }
 }
 
@@ -3430,7 +3523,7 @@ impl Gap {
             return Gap::Closed;
         }
         let format = octx.format();
-        if format.name().split(',').any(|n| MP4S.contains(&n) || TIMED.contains(&n)) {
+        if keeps_times(format.name()) {
             return Gap::Timed;
         }
         let bare = format.flags().contains(ff::format::Flags::NO_TIMESTAMPS);
@@ -4570,8 +4663,9 @@ fn file_pcm(output: &str) -> Option<ff::codec::Id> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adts_samples, asc_shape, bare_adts, behind, cut_start, drift_from, dts_core, flac_block, head_owed, hole_before,
-        lays_silence_first, less, opus_samples, silent_frame, whole_adts, Gap, LateStart,
+        adts_samples, asc_shape, bare_adts, behind, breaks_off, cut_start, drift_from, dts_core, flac_block, head_owed,
+        hole_before, keeps_times, last_shown_to, lays_silence_first, less, opus_samples, silent_frame, whole_adts, Gap,
+        LateStart,
     };
 
     #[test]
@@ -4707,13 +4801,53 @@ mod tests {
     #[test]
     fn the_drift_is_carried_and_a_hole_starts_over() {
         let mut laid = 0.0;
-        assert_eq!(drift_from(0.0, &mut laid), 0.0);
+        assert_eq!(drift_from(0.0, &mut laid, false), 0.0);
         laid = 1.0;
-        assert!((drift_from(1.0107, &mut laid) - 0.0107).abs() < 1e-9);
-        assert!((drift_from(0.7, &mut laid) + 0.3).abs() < 1e-9);
+        assert!((drift_from(1.0107, &mut laid, false) - 0.0107).abs() < 1e-9);
+        assert!((drift_from(0.7, &mut laid, false) + 0.3).abs() < 1e-9);
         assert_eq!(laid, 1.0);
-        assert_eq!(drift_from(0.4, &mut laid), 0.0);
+        assert_eq!(drift_from(0.4, &mut laid, false), 0.0);
         assert_eq!(laid, 0.4);
+        // The range before broke off: started over however little is missing,
+        // and sound running ahead is a drift all the same.
+        laid = 1.0;
+        assert!((drift_from(1.0107, &mut laid, true) - 0.0107).abs() < 1e-9);
+        assert_eq!(laid, 1.0);
+        assert_eq!(drift_from(0.7, &mut laid, true), 0.0);
+        assert_eq!(laid, 0.7);
+    }
+
+    #[test]
+    fn a_varying_range_ends_with_the_picture_the_cut_ends_on() {
+        let fd = 1.0 / 30.0;
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} {b}");
+        // Shown for its frame past the end, and no further than the next.
+        near(last_shown_to(Some(5.51), 5.52, 5.52, fd, None), 5.51 + fd);
+        near(last_shown_to(Some(5.51), 5.52, 5.52, fd, Some(5.53)), 5.53);
+        // Held long before the end: the range's own end.
+        near(last_shown_to(Some(4.0), 5.52, 5.52, fd, Some(6.0)), 5.52);
+        // Half a millisecond in front of the end is written; one that starts
+        // on it is not.
+        near(last_shown_to(Some(5.5195), 5.52, 5.52, fd, None), 5.5195 + fd);
+        near(last_shown_to(Some(5.52), 5.52, 5.52, fd, Some(5.553)), 5.52);
+        near(last_shown_to(None, 5.52, 5.52, fd, Some(5.53)), 5.52);
+    }
+
+    #[test]
+    fn sound_breaks_off_more_than_a_frame_before_the_end() {
+        let aac = 1024.0 / 48000.0;
+        assert!(breaks_off(6.1, 6.5, aac));
+        assert!(breaks_off(6.45, 6.5, aac));
+        // Ordinary sound: its last frame runs over the end, or stops a
+        // little short of it on stamps that wander.
+        assert!(!breaks_off(6.51, 6.5, aac));
+        assert!(!breaks_off(6.5 - aac, 6.5, aac));
+        // Frames shorter than a millisecond clock can tell apart.
+        assert!(!breaks_off(6.497, 6.5, 1.0 / 1200.0));
+        // Half a second of WavPack a frame.
+        assert!(!breaks_off(6.1, 6.5, 0.5));
+        assert!(keeps_times("mov,mp4,m4a,3gp,3g2,mj2") && keeps_times("mpegts") && keeps_times("matroska"));
+        assert!(!keeps_times("avi") && !keeps_times("ogg") && !keeps_times("adts"));
     }
 
     #[test]

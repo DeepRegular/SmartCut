@@ -1325,7 +1325,10 @@ fn feed_from(
             let mut folder: Option<ff::software::resampling::Context> = None;
 
             let mut frame = ff::frame::Audio::empty();
-            for (stream, packet) in ictx.read_packets() {
+            let mut packets = ictx.read_packets();
+            let mut ahead = VecDeque::new();
+            let mut came: Option<f64> = None;
+            while let Some((stream, packet)) = next_in_place(&mut packets, &mut ahead, &mut came, src, idx, in_tb, start) {
                 if stop() {
                     break 'ranges;
                 }
@@ -1482,6 +1485,57 @@ fn feed_from(
         }
     }
     Ok(())
+}
+
+/// The next packet read, `ahead` before `packets`: of the sound track `idx`
+/// of a transport stream, with the frames of one packet of sound stamped
+/// ahead together put back where they belong, as the writers put them (see
+/// [`crate::sound::knocked_together`]). `came` is where the track's last
+/// frame ended, `from` the instant the read is for. [`stray_stamp`] answers
+/// for one frame alone: six stamped 2.9 s ahead played as 2.9 s of silence,
+/// and past the range's end they silenced the rest of it.
+fn next_in_place<'a>(
+    packets: &mut crate::input::Packets<'a>,
+    ahead: &mut VecDeque<(ff::format::stream::Stream<'a>, ff::Packet)>,
+    came: &mut Option<f64>,
+    src: &Source,
+    idx: usize,
+    tb: f64,
+    from: f64,
+) -> Option<(ff::format::stream::Stream<'a>, ff::Packet)> {
+    use crate::sound::{knocked_together, put_back, Knocked};
+    let (stream, mut packet) = ahead.pop_front().or_else(|| packets.next())?;
+    if !src.on_a_ts || stream.index() != idx {
+        return Some((stream, packet));
+    }
+    let time = |p: &ff::Packet| p.pts().map(|q| (q as f64 * tb - src.start_time, p.duration() as f64 * tb));
+    let reach = came.unwrap_or(from);
+    if let Some(here) = time(&packet).filter(|&(t, dur)| dur > 0.0 && t - reach > dur / 2.0 + 1e-3) {
+        let mut run = vec![here];
+        run.extend(ahead.iter().filter(|p| p.0.index() == idx).map_while(|p| time(&p.1)));
+        loop {
+            match knocked_together(*came, &run) {
+                Knocked::Unknown if ahead.len() < 64 * crate::index::REORDERED => {
+                    let Some(item) = packets.next() else { break };
+                    let at = (item.0.index() == idx).then(|| time(&item.1));
+                    ahead.push_back(item);
+                    match at {
+                        Some(Some(at)) => run.push(at),
+                        Some(None) => break,
+                        None => {}
+                    }
+                }
+                Knocked::Back(n, by) => {
+                    let rest = ahead.iter_mut().filter(|p| p.0.index() == idx).map(|p| &mut p.1);
+                    std::iter::once(&mut packet).chain(rest).take(n).for_each(|p| put_back(p, by, tb));
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    *came = time(&packet).map(|(t, dur)| t + dur);
+    Some((stream, packet))
 }
 
 /// A frame ready for the card, held back until the one after it is decoded.
@@ -1708,7 +1762,12 @@ pub fn peaks_at(src: &Source, time: f64, window: f64, fold: &Fold) -> Result<Vec
         // window waiting on the one after it. See `past` in `feed_from`.
         let mut ended: Option<f64> = None;
         let mut past: Option<(Option<f64>, f64, f64)> = None;
-        'packets: for (stream, packet) in ictx.read_packets() {
+        let mut packets = ictx.read_packets();
+        let mut ahead = VecDeque::new();
+        let mut came: Option<f64> = None;
+        'packets: while let Some((stream, packet)) =
+            next_in_place(&mut packets, &mut ahead, &mut came, src, idx, audio.time_base, time)
+        {
             if stream.index() != idx {
                 // See [`crate::sound::TrackStop`].
                 if ends.picture(crate::audio::read_reached(&stream, &packet, src.start_time), end) {

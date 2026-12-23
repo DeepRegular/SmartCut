@@ -182,6 +182,17 @@ fn cleared(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether this display set changes a subtitle that is up -- moves it, fades
+/// it by its palette -- rather than bringing its own or taking it down: it
+/// draws nothing for a player that was not sent what it changes.
+pub fn builds_on_another(set: &[Held]) -> bool {
+    set.iter()
+        .flat_map(|h| segments(&h.data))
+        .find(|(kind, _)| *kind == PCS)
+        .and_then(|(_, body)| composition(body))
+        .is_some_and(|c| !c.self_contained() && c.objects > 0)
+}
+
 /// One segment wrapped back up as a packet's worth of bytes.
 fn packed(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(3 + body.len());
@@ -378,6 +389,23 @@ impl Plane {
                 }
             }));
             at += last - first + 0.001;
+        }
+        out
+    }
+
+    /// [`Plane::replay`] with every piece at `at` itself, which is how a
+    /// disc times the set that takes a subtitle down.
+    ///
+    /// For a range whose next display set is shown before the replay would
+    /// be. The spacing a disc leaves itself is up to 70 ms, two pictures and
+    /// more, and the set that takes the line down has next to none: a range
+    /// opening one picture before a line goes off wrote the clear for 33 ms
+    /// in and the line itself for 67 ms in, and the line then stood until the
+    /// next one, seconds after the recording had taken it down.
+    pub fn replay_at_once(&self, at: f64) -> Vec<Held> {
+        let mut out = self.replay(at);
+        for held in &mut out {
+            (held.pts, held.dts) = (at, at);
         }
         out
     }
@@ -1332,6 +1360,31 @@ mod tests {
         let (kind, body) = segments(&again[0].data).next().unwrap();
         assert_eq!(kind, PCS);
         assert_eq!(composition(body).unwrap().state, EPOCH_START);
+    }
+
+    /// Where the set that takes the line down is shown sooner than a disc's
+    /// own spacing would have the line up, it goes up where the range opens.
+    #[test]
+    fn a_line_soon_gone_is_put_up_at_once() {
+        let mut plane = Plane::default();
+        plane.feed(Held { pts: 10.07, dts: 10.0, data: pcs(1, EPOCH_START, 1) });
+        plane.feed(held(10.02, one(END, 0)));
+        let (spaced, at_once) = (plane.replay(100.0), plane.replay_at_once(100.0));
+        assert!(at_once.iter().all(|h| h.pts == 100.0 && h.dts == 100.0));
+        assert!(spaced.iter().zip(&at_once).all(|(a, b)| a.data == b.data));
+        assert_eq!(spaced.len(), at_once.len());
+    }
+
+    /// A fade's step needs the picture it fades; a line of its own, one sent
+    /// again and a clear do not.
+    #[test]
+    fn a_change_to_a_line_is_told_from_a_line() {
+        let set = |state, objects| [held(1.0, pcs(1, state, objects)), held(1.0, one(END, 0))];
+        assert!(builds_on_another(&set(0x00, 1)));
+        assert!(!builds_on_another(&set(0x00, 0)));
+        assert!(!builds_on_another(&set(EPOCH_START, 1)));
+        assert!(!builds_on_another(&set(ACQUISITION, 1)));
+        assert!(!builds_on_another(&[held(1.0, one(END, 0))]));
     }
 
     /// A composition that changes a subtitle drawn earlier cannot stand on

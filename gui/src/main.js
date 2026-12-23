@@ -875,6 +875,7 @@ function stepHistory(from, to) {
   // The list this step puts back is not the list the hand was choosing from.
   pickedKeys = [];
   afterCutsChanged(back);
+  endsArrived();
   showFrame(playhead);
 }
 
@@ -2183,10 +2184,13 @@ async function showFrame(t, keepStep = false) {
   // And a scrub still waiting for the one before it to be answered
   // (`scrubPending`), which is where the hand was sent before this: run after
   // it, a J went back over the Home pressed since.
+  // And a running 早送り, as `scrubTo` does: Home, a press on the timeline or
+  // a ✂ was carried off by it from the place it had just gone to.
   if (!keepStep) {
     stepOwner = null;
     playheadMoves++;
     scrubPending = null;
+    if (seekRate) endScroll(false);
   }
   if (playing && t !== playhead) stopPlay();
   // A frame short of the end until the last picture is known, which is then
@@ -4635,11 +4639,15 @@ function startScroll(rateAt, extra) {
 }
 
 function startSearch(ev) {
+  if (!src) return;
   // A drag begun over a running 早送り takes the scroll over, so that button
   // is no longer running anything and must stop saying it is. `endScroll`
   // is what puts it down; without a picture, because the drag is about to
   // ask for one of its own.
   if (seekRate) endScroll(false);
+  // As every other move by hand does: each picture of a playback left running
+  // took the playhead back from the drag.
+  if (playing) stopPlay(false);
   const rect = el("strip").getBoundingClientRect();
   const half = rect.width / 2;
   // cubed, so the middle of the strip is a fine crawl and the far edges
@@ -5947,8 +5955,10 @@ function endHalf() {
 /// work this window is for -- with 取消 saying nothing about any of it, the
 /// only way back to the mark you had was to remember the frame number.
 function setIn(o, mark = true) {
+  const moving = mark && onRawPlayhead(o);
+  o = onCounted(o);
   const a = atFirstPicture(o) ? 0 : clamp(o, 0, outDur);
-  const raw = mark && onRawPlayhead(a);
+  const raw = moving && a > 0;
   // Both ends on one frame is a selection of that frame, not a crossing:
   // counted as one, I then O on the same frame selected from the start, and
   // the next Del took everything up to it.
@@ -5964,6 +5974,47 @@ function setIn(o, mark = true) {
   draw();
   scheduleStrip();
   if (raw) ontoPicture("a", a, playhead);
+  else if (mark && Math.abs(shownTime - playhead) < 1e-6 && Math.abs(a - playOut()) < 1e-9) endFound("a", shownTime);
+}
+
+/// An end put at `o`, on the picture the counter names there, where the
+/// pictures keep to a rate.
+///
+/// A tab dragged along the timeline goes where the pointer is, a scroll
+/// (▶▶, a page key, the strip's right drag) leaves the playhead where the
+/// clock is, and I or O straight after a press on the timeline comes before
+/// the stage has put it on a picture: all of them between two pictures. The
+/// readouts say the nearer one, and the cutter starts and stops at the first
+/// picture at or after the instant: IN read 100 and Del left 100 standing,
+/// OUT read 200 and Del took 201 as well. Counted from the nearest entry
+/// point, which is a picture; before the walk, where a typed number goes
+/// (`parseJump`). On the picture the stage shows, it is there already.
+function onCounted(o) {
+  if (!src || src.variable || outDur <= 0) return o;
+  if (Math.abs(shownTime - playhead) < 1e-6 && Math.abs(o - playOut()) < 1e-9) return o;
+  o = clamp(o, 0, outDur);
+  const points = src.points;
+  if (!walked() || !points.length) return ontoJoin(Math.round(o / frame()) * frame());
+  const t = outToSrc(o);
+  // The frame the counter names, which is the nearer one: `onFrame` is for
+  // times that stand on a field, and took an end 0.4 of a frame short of 120
+  // for 119. Half a frame is its case all the same, and goes down as there.
+  if (src.pulldown) {
+    const head = headTime();
+    return srcToOutSeam(head + Math.floor((t - head) / frame() + 0.49) * frame());
+  }
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid] <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  const before = points[Math.max(0, lo - 1)];
+  const after = points[Math.min(points.length - 1, lo)];
+  const p = t - before <= after - t ? before : after;
+  const step = rateStep();
+  return srcToOutSeam(p + Math.round((t - p) / step) * step);
 }
 
 /// Whether an end put at `o` is on the playhead while the stage is still
@@ -5977,10 +6028,42 @@ function setIn(o, mark = true) {
 /// past it and kept it: J 00:00:02.961 then I on a phone recording whose
 /// picture begins at 2.960633 kept 180 pictures where 179 were left. Such
 /// an end goes onto its picture once the stage says which (`ontoPicture`).
-/// A constant-rate timeline is left as it was.
+/// A constant-rate end is on its picture by counting (`onCounted`), and is
+/// asked about behind that all the same: where a field is repeated between
+/// the picture and the entry point counted from, the count is half a frame
+/// off the pictures. Nothing waits for that answer.
 function onRawPlayhead(o) {
-  if (!src || !src.variable || src.pulldown || !walked()) return false;
+  if (!askable()) return false;
   return Math.abs(shownTime - playhead) >= 1e-6 && Math.abs(o - playOut()) < 1e-9;
+}
+
+/// Whether the stage's answer says which picture an end is on. Not on a
+/// woven timeline, whose frames are counted (`onFrame`), nor on stills on a
+/// grid, where a frame of a still is a place of its own (`stillsOnGrid`).
+const askable = () => !!src && !src.pulldown && walked() && !stillsOnGrid();
+
+/// The ends a row came back with, or was given while it was still being
+/// read, onto their pictures where the count says they are off them: up to
+/// 0.9.19 a dragged tab was left, and saved, between two pictures. On a
+/// variable-rate recording ✂ sees to it (`endsLanded`). A woven timeline has
+/// nothing to ask: its frames are counted, and the end goes onto its frame.
+/// And after 取消 / やり直し, whose steps can be from before the read was in.
+function endsArrived() {
+  if (!src || src.variable || selGone || !walked() || stillsOnGrid()) return;
+  const slack = Math.max(2 * coarseTick(), frame() * 1e-3);
+  const off = (o) => o > 1e-9 && o < outDur - 1e-9 && Math.abs(onCounted(o) - o) > slack;
+  if (src.pulldown) {
+    if (!off(selA) && !off(selB)) return;
+    if (off(selA)) selA = onCounted(selA);
+    if (off(selB)) selB = Math.max(selA, onCounted(selB));
+    updateReadouts();
+    draw();
+    return;
+  }
+  for (const [which, o] of [["a", selA], ["b", selB]]) {
+    if (!off(o)) continue;
+    ontoPicture(which, o, outToSrc(o));
+  }
 }
 
 /// Put the end `which` ("a" or "b"), set at `o` on the playhead standing at
@@ -5989,29 +6072,90 @@ function onRawPlayhead(o) {
 /// is dropped when the playhead moves on before it comes back. Not where
 /// the end, the recording or the selection has moved meanwhile, nor under a
 /// ✂ that is asking about the selection as it stands (`exactEnd`).
-async function ontoPicture(which, o, at) {
+///
+/// Answers with where that end is then (`o` where it was left), and is kept
+/// until it has (`endDue`): a ✂ waits for it, see `endsLanded`.
+function ontoPicture(which, o, at) {
+  const due = { src, o, p: null };
+  due.p = ontoPictureNow(which, o, at).finally(() => {
+    if (endDue[which] === due) endDue[which] = null;
+  });
+  endDue[which] = due;
+  return due.p;
+}
+const endDue = { a: null, b: null };
+/// The last picture each end was found to stand on, in the seconds of the
+/// recording `src`.
+let endOn = { src: null, a: null, b: null };
+function endFound(which, t) {
+  if (endOn.src !== src) endOn = { src, a: null, b: null };
+  endOn[which] = t;
+}
+
+async function ontoPictureNow(which, o, at) {
   const was = src;
+  // I and O on one instant: OUT cannot go back onto the picture before IN
+  // has gone there.
+  const first = which === "b" ? endDue.a : null;
+  if (first && first.src === was) await first.p;
   let pic;
   try {
     pic = (await invoke("preview", { time: at, width: 64 })).time;
   } catch (e) {
     jlog(`ontoPicture: ${e}`);
-    return;
+    return o;
   }
-  if (src !== was || selGone || endAsking === src) return;
+  if (src !== was || selGone || endAsking === src) return o;
+  // A constant rate with a hole there: no picture of its own to go to.
+  if (!was.variable && Math.abs(pic - at) > frame()) return o;
   const p = srcToOut(pic);
-  if (p === null) return;
+  if (p === null) return o;
   if (p === o) {
     // On its picture already.
   } else if (which === "a" && selA === o && p <= selB) selA = p;
   else if (which === "b" && selB === o && p >= selA) selB = p;
-  else return;
+  else return o;
+  endFound(which, pic);
   updateReadouts();
   draw();
   if (which === "b") {
     const end = exactOut();
     if (end !== null) pictureAfter(end).catch(() => {});
   }
+  return p;
+}
+
+/// Before ✂ or 範囲外を削除 reads IN and OUT: both on the pictures they name,
+/// where only the stage knows the pictures. False where the recording, the
+/// cuts or the selection moved in the wait, by any other hand.
+///
+/// Del pressed before the stage had answered for an IN just put down
+/// (`ontoPicture`) began the cut that hair past IN's picture, and the picture
+/// IN names was kept. And one nothing has asked about -- brought back by
+/// 取消, やり直し or a project, from before its answer came -- is asked about
+/// here. Nothing to wait for on an end put down on the picture on the stage,
+/// and never on a recording that keeps to a rate (`onCounted`).
+async function endsLanded(inner) {
+  if (!src || !src.variable || src.pulldown || !walked()) return true;
+  const was = src;
+  const had = cuts;
+  const landed = (which, o, plain) => {
+    const due = endDue[which];
+    if (due && due.src === was && due.o === o) return due.p;
+    const t = outToSrc(o);
+    const known = [endOn.src === was ? endOn[which] : null, shownTime];
+    if (plain || known.some((k) => k !== null && Math.abs(k - t) < 1e-6)) return o;
+    // An entry point is a picture, and a join is where one is taken from.
+    if (was.points.some((p) => Math.abs(p - t) < 1e-6) || keeps.some((k) => Math.abs(k.at - o) < 1e-9)) return o;
+    return ontoPicture(which, o, t);
+  };
+  // OUT's picture is asked about by `exactEnd` as it is; the cut of the
+  // inside only (`inner`) has no such ask, and takes OUT as the start of the
+  // picture that stays.
+  const a = landed("a", selA, atFirstPicture(selA));
+  const b = landed("b", selB, !inner || atLastPicture(selB));
+  const [na, nb] = [await a, await b];
+  return src === was && cuts === had && !selGone && selA === na && selB === nb;
 }
 
 /// The instant just past the selection: IN..OUT is inclusive of OUT, so
@@ -6237,8 +6381,10 @@ function pointNext(o, at, floor) {
 }
 
 function setOut(o, mark = true) {
+  const moving = mark && onRawPlayhead(o);
+  o = onCounted(o);
   const b = atLastPicture(o) ? outDur : clamp(o, 0, outDur);
-  const raw = mark && onRawPlayhead(b);
+  const raw = moving && b < outDur;
   const a = selGone || b < selA ? 0 : selA;
   if (a === selA && b === selB && !selGone) return;
   if (mark) remember();
@@ -6252,6 +6398,7 @@ function setOut(o, mark = true) {
     ontoPicture("b", b, playhead);
     return;
   }
+  if (mark && Math.abs(shownTime - playhead) < 1e-6 && Math.abs(b - playOut()) < 1e-9) endFound("b", shownTime);
   // Not for each step of a drag: only where it is put down.
   const at = mark ? exactOut() : null;
   if (at !== null) pictureAfter(at).catch(() => {});
@@ -8010,6 +8157,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     settleMark();
     // The playlist's cuts came with the row; 取消 takes them back.
     if (playsCut.length) undoablePlays();
+    endsArrived();
     // The waveform once the pictures pass is over, not beside it: that pass
     // reads every packet and outlines the sound on the way past, so what is
     // asked for then is nearly always already kept. Asked beside it, the
@@ -8476,6 +8624,12 @@ function endDrag() {
   // anything: a tab taken hold of and let go where it was is not an edit.
   if (dragFrom && (dragFrom.selA !== selA || dragFrom.selB !== selB)) {
     remember({ ...snapshot(), selA: dragFrom.selA, selB: dragFrom.selB });
+    // Onto the picture the stage has there, as an end put down on a playhead
+    // still moving is (`onRawPlayhead`).
+    if (askable()) {
+      if (dragging === "in" && selA > 0) ontoPicture("a", selA, outToSrc(selA));
+      if (dragging === "out" && selB < outDur) ontoPicture("b", selB, outToSrc(selB));
+    }
   }
   dragFrom = null;
   dragging = null;
@@ -8682,6 +8836,7 @@ async function cutSelection(inner, hand = byHand()) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
+  if (src.variable && !(await endsLanded(inner))) return;
   const a = inner ? selA + onePicture(selA) : atFirstPicture(selA) ? 0 : selA;
   const b = inner
     ? Math.min(selB, Math.max(0, Math.min(outDur - frame(), lastOut())))
@@ -8901,6 +9056,7 @@ async function cutOutside(hand = byHand()) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
+  if (src.variable && !(await endsLanded(false))) return;
   const end = src.variable ? await exactEnd() : selEnd();
   if (end === undefined) return;
   const put = movedTo(moves, from);
@@ -10574,7 +10730,8 @@ el("editor-ok").addEventListener("click", async () => {
     if (opensAsked !== asked && (editId !== was || openGen !== gen)) {
       clearTimeout(syncTimer);
       syncTimer = null;
-      const left = captureEdit();
+      // Not a visit キャンセル has thrown away since: it put the cut back.
+      const left = leaving ? null : captureEdit();
       if (left) tell("editor-state", left);
       return;
     }
@@ -10709,7 +10866,9 @@ let asking = false;
 /// and Escape is a reflex, as likely the hand that meant to put a menu
 /// away.
 async function askCancelEdit() {
-  if (okClosing !== null) return;
+  // Nor again while the window waits for the first to be through (`toldAll`):
+  // the list has put the row back by then, and a second had nothing to go by.
+  if (okClosing !== null || leaving) return;
   // A ✂ still asking the stage (`cutting`) is part of what is being left,
   // and whether there is anything to lose is asked once it has landed: Del
   // then Escape on an untouched phone recording closed without the question

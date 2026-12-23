@@ -426,6 +426,8 @@ export function wireDrops() {
   // scrolls a panel. The list is a fixed layer now, so a panel that scrolled
   // out from under it would leave it standing over nothing.
   window.addEventListener("scroll", (ev) => inDropMenu(ev) || closeDrop(), true);
+  // A window resized under it moves the control and not the list.
+  window.addEventListener("resize", closeDrop);
 }
 
 /// The dialog plugin, with its yes-or-no question asked over the window that

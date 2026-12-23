@@ -369,7 +369,10 @@ pub fn status(app: &tauri::AppHandle) -> Status {
         Kind::Elsewhere(what) => what.to_string(),
         other => other.asset().unwrap_or("other").to_string(),
     };
-    let blocked = k.staging(app).and_then(|dir| writable(&dir).err()).or_else(|| swappable(k).err());
+    let blocked = still_there(k)
+        .err()
+        .or_else(|| k.staging(app).and_then(|dir| writable(&dir).err()))
+        .or_else(|| swappable(k).err());
     // Nothing waiting can be put in place there: not offered as ready at
     // every start.
     let ready = with_state(|s| s.staged.as_ref().map(|st| st.version.clone())).filter(|_| blocked.is_none());
@@ -384,6 +387,20 @@ fn unwritable(at: &Path, e: &std::io::Error) -> String {
         at.display(),
         e
     )
+}
+
+/// Whether what is to be replaced is still where this program was started
+/// from. Moved or renamed under the running program (an AppImage put away
+/// while its update was coming down), the new one was made in the old place,
+/// its folder made again for it where need be, and called ready, and the copy
+/// the user keeps was as old as before.
+fn still_there(k: &Kind) -> Result<(), String> {
+    match k {
+        Kind::LinuxTar { root: at } | Kind::AppImage { image: at } => {
+            std::fs::metadata(at).map(drop).map_err(|e| unwritable(at, &e))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether files can be put in `dir` (made if it is not there), said as the
@@ -425,9 +442,6 @@ fn writable(dir: &Path) -> Result<(), String> {
 fn swappable(k: &Kind) -> Result<(), String> {
     match k {
         Kind::LinuxTar { root } => {
-            // Renamed under the running program: the asking would make an
-            // empty folder in its old name, and leave it there.
-            std::fs::metadata(root).map_err(|e| unwritable(root, &e))?;
             static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = ASKED.fetch_add(1, Ordering::Relaxed);
             writable(&root.join(format!(".smartcut-probe-{}-{n}", std::process::id())))
@@ -518,6 +532,8 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
     }
     let k = kind();
     let dir = k.staging(app).ok_or("no staging folder")?;
+    // First: the two after it make folders to ask in.
+    still_there(k)?;
     writable(&dir)?;
     swappable(k)?;
     let url = file_url(&found.version, &found.name);
@@ -666,6 +682,7 @@ fn prepare(k: &Kind, dir: &Path, file: &Path, version: &str) -> Result<PathBuf, 
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| e.to_string())?;
             }
+            still_there(k)?;
             std::fs::rename(file, image).map_err(|e| e.to_string())?;
             // Nothing else is kept there: not left lying beside the image.
             let _ = std::fs::remove_dir(dir);
@@ -916,6 +933,8 @@ pub fn want_restart(app: &tauri::AppHandle) -> Result<(), String> {
         )
         .into());
     }
+    // What is to be started is there by its name.
+    still_there(kind())?;
     if let Kind::LinuxTar { root } = kind() {
         if tree_in_use(root) {
             return Err(tr!(
@@ -1225,6 +1244,17 @@ fn exchange(_: &Path, _: &Path) -> bool {
     false
 }
 
+/// What is at the top of the unpacked zip, the program itself last. Killed on
+/// the way with the program moved and a library not, the next start was the
+/// new version's: it saw its own version waiting, without a program in it, and
+/// threw the rest away. Until the program has moved, the next start is the old
+/// version's, which finds a whole one waiting and goes on with it.
+fn program_last(new: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    let mut all = std::fs::read_dir(new)?.collect::<Result<Vec<_>, _>>()?;
+    all.sort_by_key(|e| e.file_name().eq_ignore_ascii_case("smartcut.exe"));
+    Ok(all)
+}
+
 /// The zip: each thing at the top of `new` put into `dir`, what it replaces
 /// renamed aside first. Windows lets a running program and the libraries it
 /// has loaded be renamed but not written. Everything moved is moved back if
@@ -1247,9 +1277,7 @@ fn swap_files(dir: &Path, new: &Path) -> Result<(), String> {
             }
         }
     };
-    let entries = std::fs::read_dir(new).map_err(|e| e.to_string())?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+    for entry in program_last(new).map_err(|e| e.to_string())? {
         let name = entry.file_name();
         let target = dir.join(&name);
         let mut was = None;
@@ -1608,6 +1636,31 @@ mod tests {
     }
 
     #[test]
+    fn moved_away_is_not_updated() {
+        let base = std::env::temp_dir().join(format!("sc-upd-m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (image, dir) = (base.join("SmartCut.AppImage"), base.join(".smartcut-update"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // What an x86_64 or an aarch64 image starts with.
+        let mut head = [0u8; 20];
+        head[..4].copy_from_slice(b"\x7fELF");
+        head[5] = 1;
+        head[8..11].copy_from_slice(b"AI\x02");
+        head[18] = ELF_MACHINE.unwrap_or(0) as u8;
+        let file = dir.join("SmartCut_999.0.0_amd64.AppImage");
+        std::fs::write(&file, head).unwrap();
+        let k = Kind::AppImage { image: image.clone() };
+        assert!(still_there(&k).is_err() && prepare(&k, &dir, &file, "999.0.0").is_err());
+        assert!(!image.exists());
+        std::fs::write(&image, "old").unwrap();
+        assert!(still_there(&k).is_ok() && prepare(&k, &dir, &file, "999.0.0").is_ok());
+        assert_eq!(std::fs::read(&image).unwrap(), head);
+        assert!(still_there(&Kind::LinuxTar { root: base.join("gone") }).is_err());
+        assert!(still_there(&Kind::WindowsSetup).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn programs_for_this_processor() {
         let mut head = [0u8; 20];
         head[..4].copy_from_slice(b"\x7fELF");
@@ -1633,9 +1686,15 @@ mod tests {
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("a.dll"), "new").unwrap();
         std::fs::write(new.join("b.dll"), "added").unwrap();
+        std::fs::write(new.join("SmartCut.exe"), "program").unwrap();
+        std::fs::write(new.join("swscale-8.dll"), "after it by name").unwrap();
         on_disk(&[&new]).unwrap();
         each_on_disk(&dir).unwrap();
+        let order = program_last(&new).unwrap();
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[3].file_name(), "SmartCut.exe");
         swap_files(&dir, &new).unwrap();
+        assert!(dir.join("SmartCut.exe").is_file() && dir.join("swscale-8.dll").is_file());
         assert_eq!(std::fs::read_to_string(dir.join("a.dll")).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(dir.join("b.dll")).unwrap(), "added");
         assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "mine");
