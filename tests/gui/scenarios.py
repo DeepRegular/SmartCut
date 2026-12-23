@@ -32378,6 +32378,32 @@ def cut_wait_ok_undo_74(cfg, t):
 EXTRA.append(cut_wait_ok_undo_74)
 
 
+def cut_wait_said_75(cfg, t):
+    """(75th pass; EXTRA like the other ✂-wait races.) IN 0.5 / OUT 1.0, Del
+    with the stage 3 s late, OK: the status line says what the window is
+    waiting for, and the cut is on the row. With the stage quick again, Del
+    and OK say nothing of it."""
+    v = _hold_mp4(cfg)
+    said = "カットを反映しています"
+    with App(cfg, "cut_wait_said_75", [{"path": v}]) as app:
+        variable = _w72_open(app)
+        _w72_marks(app, 3000)
+        app.ok()
+        early = app.state()["status"] or ""
+        time.sleep(1.2)
+        late = app.state()["status"] or ""
+        held = _held52(app)
+        app.gone(60)
+        time.sleep(1.0)
+        c1 = cuts_of(app.save(), 1)
+    t.check("75w Del and OK while the stage is 3 s late: the status line says the cut is being finished",
+            variable and held > 0 and said not in early and said in late, f"held {held}; {early!r} -> {late!r}")
+    t.check("75w and the cut is on the row", len(c1) == 1 and abs(c1[0][0] - 0.5) < 0.05, f"{c1}")
+
+
+EXTRA.append(cut_wait_said_75)
+
+
 def cut_wait_undo_long_74(cfg, t):
     """(74th pass, mainjs; EXTRA.) Del with the stage 14 s late, then Ctrl+Z
     three times, 0.4 s apart: OUT, IN and the ✂ itself are what they take

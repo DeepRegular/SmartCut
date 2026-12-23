@@ -10556,9 +10556,14 @@ el("editor-ok").addEventListener("click", async () => {
     // while OK waited was left behind as the ✂ landed, and the window
     // closed on the cut it was taking back. Not a ✂ on another row, come up
     // in that wait.
+    // Said where that is long enough to look like a button that did nothing.
+    const said = tr("editor.cutWait");
+    const slow = setTimeout(() => (el("status").textContent = said), 400);
     for (let now = cutting; now; now = editId === was && openGen === gen ? cutting : null) {
       await now.catch(() => {});
     }
+    clearTimeout(slow);
+    if (el("status").textContent === said) el("status").textContent = "";
     // Another row double-clicked in that wait, come up once the open gave up
     // on the stage (`cutsLanded`, 10 s): the row somebody now wants, as below
     // (`editId !== about`). Taken for the row OK was about, it was handed

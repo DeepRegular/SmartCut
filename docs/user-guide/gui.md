@@ -1122,8 +1122,9 @@ program deciding what the recording is for.
   Japanese on both — the language code alone does not tell them apart. So the row
   carries the broadcaster's own word for the track beside the code, `eng 英語` or
   `jpn 音声解説`, wherever the broadcast gave one.
-- **A broadcast's captions and crawl can only be kept when writing a `.ts`, a
-  `.m2ts` or a BDAV disc.** A line already on screen
+- **A broadcast's captions can only be kept when writing a `.ts`, a `.m2ts` or a
+  BDAV disc,** and its crawl only in a `.ts` or a `.m2ts`: a disc is written
+  without it. A line already on screen
   where a kept range begins is put up again at its first frame, as the preview
   shows it. One still on screen where a range ends is not taken down there.
 - **The crawl is a track of its own, not part of the captions.** It belongs to

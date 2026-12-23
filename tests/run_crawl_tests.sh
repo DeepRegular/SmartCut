@@ -54,6 +54,24 @@ check "a cut of a cut"          "line@1" again.ts "$WORK/one.ts" --keep 2.2-6
 # The line it opens on lies inside the cut's first picture.
 check "a cut opening on it"     "line@0" open.ts "$A" --keep 8-14
 check "and a cut of that"       "line@0" open2.ts "$WORK/open.ts" --keep 1-4
+# A disc is written without it, map and all, and with the captions beside it.
+python3 tests/add_captions.py "$WORK/a.plain.ts" "$WORK/c.plain.ts" >/dev/null
+python3 tests/crawl.py add "$WORK/c.plain.ts" "$WORK/both.ts"
+texts() { # name wanted FILE
+  local got; got=$("$BIN" "$3" 2>&1 </dev/null | grep -oE '^(caption|crawl)' | paste -sd' ')
+  got="$(ffprobe -v error -show_entries stream=index "$3" | grep index= | sort -u | wc -l) streams, $got"
+  if [ "$got" = "$2" ]; then
+    printf "  ok    %-34s %s\n" "$1" "$got"; pass=$((pass+1))
+  else
+    printf "  FAIL  %-34s %s (want %s)\n" "$1" "$got" "$2"; fail=$((fail+1))
+  fi
+}
+rm -rf "$WORK/disc"
+"$BIN" "$WORK/both.ts" --keep 3-12 --bdav "$WORK/disc" >"$WORK/log" 2>&1 </dev/null
+"$BIN" "$WORK/both.ts" --keep 3-12 -o "$WORK/both.m2ts" >/dev/null 2>&1 </dev/null
+DISC_CLIP=$(find "$WORK/disc" -name "*.m2ts" | head -1)
+texts "both kinds of text, .m2ts" "4 streams, caption crawl" "$WORK/both.m2ts"
+texts "a disc keeps the captions only" "3 streams, caption" "$DISC_CLIP"
 # What is sent well inside a GOP is not timed in front of the range.
 make long 640x360 300
 check "a GOP of 12 s"           "line@5" longcut.ts "$WORK/long.ts" --keep 1-10

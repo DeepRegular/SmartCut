@@ -346,6 +346,10 @@ replace, seconds later. The next statement of a crawl can be hours away, so the 
 taken down where the next range opens, by a statement that only clears the screen
 (`caption::clear`).
 
+**A disc is written without it.** TMSR leaves the crawl off a BDAV disc, and no recorder
+or player has been checked with one on. A `.ts` or `.m2ts` of its own keeps it. 0.9.18
+wrote it onto a disc as well.
+
 `tests/run_crawl_tests.sh` checks this on synthetic material.
 
 ### A 4K subtitle's times are inside the document

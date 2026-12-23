@@ -3618,6 +3618,8 @@ fn run() -> Result<()> {
         src.captions
             .iter()
             .filter(|c| !drop_streams.contains(&c.stream_index))
+            // A crawl does not go onto a disc (`cut`).
+            .filter(|c| onto.is_none() || c.kind != smartcut_core::TextKind::Superimpose)
             .count()
     } else {
         0

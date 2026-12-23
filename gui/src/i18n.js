@@ -1350,6 +1350,7 @@ const CATALOG = {
     "t.clearAll.title": "カットとキーフレームをすべて消す",
     "editor.ok": "OK",
     "editor.cancel": "キャンセル",
+    "editor.cutWait": "カットを反映しています。終わりしだいウィンドウを閉じます…",
     "editor.walkWait": "録画を最後まで読み込むのを待っています…",
     "editor.walkWait.stop": "待つのをやめる",
     "editor.walkWait.give": "このまま渡す",
@@ -1378,7 +1379,7 @@ const CATALOG = {
     "tracks.button.title": "この録画のどのストリームを書き出すか選ぶ",
     "tracks.title": "書き出すトラック",
     "tracks.note":
-      "チェックを外したトラックは出力に含まれません。放送の字幕と文字スーパーを残せるのは、.ts・.m2ts とディスク（BDAV）に書き出すときだけです。",
+      "チェックを外したトラックは出力に含まれません。放送の字幕を残せるのは、.ts・.m2ts とディスク（BDAV）に書き出すときだけです。文字スーパーは .ts と .m2ts だけに残り、ディスクには書きません。",
     "tracks.audio": "音声",
     "tracks.caption": "字幕",
     "tracks.superimpose": "文字スーパー",
@@ -2893,6 +2894,7 @@ const CATALOG = {
     "t.clearAll.title": "Remove every cut and every keyframe",
     "editor.ok": "OK",
     "editor.cancel": "Cancel",
+    "editor.cutWait": "Finishing the cut. The window closes when it is done…",
     "editor.walkWait": "Waiting for the recording to be read to the end…",
     "editor.walkWait.stop": "Stop waiting",
     "editor.walkWait.give": "Hand over now",
@@ -2921,7 +2923,7 @@ const CATALOG = {
     "tracks.button.title": "Choose which of this recording's streams are written",
     "tracks.title": "Tracks to write",
     "tracks.note":
-      "A track switched off is left out of the output. A broadcast's captions and crawl can only be kept when writing a .ts, a .m2ts or a BDAV disc.",
+      "A track switched off is left out of the output. A broadcast's captions can only be kept when writing a .ts, a .m2ts or a BDAV disc, and its crawl only in a .ts or a .m2ts.",
     "tracks.audio": "Sound",
     "tracks.caption": "Captions",
     "tracks.superimpose": "Crawl",

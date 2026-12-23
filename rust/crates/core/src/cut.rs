@@ -18165,10 +18165,16 @@ fn cut_into(
     // Captions go into a transport stream and nowhere else. MP4 has no
     // sample entry for an ARIB caption stream -- there is nothing to declare
     // it as, and no format to turn it into that is still what it was.
+    //
+    // Nor a broadcast's crawl onto a disc: TMSR leaves it off, and no
+    // recorder or player has been seen to take one there. A `.ts` or `.m2ts`
+    // standing on its own keeps it.
+    let off_disc =
+        |c: &crate::CaptionInfo| opts.disc_clip && c.kind == crate::TextKind::Superimpose;
     let captions: Vec<crate::CaptionInfo> = if to_ts {
         src.captions
             .iter()
-            .filter(|c| kept(c.stream_index))
+            .filter(|c| kept(c.stream_index) && !off_disc(c))
             .cloned()
             .collect()
     } else {
@@ -18179,6 +18185,12 @@ fn cut_into(
             "note: this recording carries {} caption stream(s), which only a transport \
              stream can hold. Write a .ts to keep them.",
             src.captions.len(),
+        );
+    }
+    if to_ts && src.captions.iter().any(|c| kept(c.stream_index) && off_disc(c)) {
+        crate::say!(
+            "note: the recording's superimposed text is not written onto a disc. A .ts or \
+             .m2ts keeps it."
         );
     }
     // What a DVD draws, less whatever the caller named. Where these go is
