@@ -36422,6 +36422,52 @@ def quit_over_run_0920(cfg, t):
 SCENARIOS.append(quit_over_run_0920)
 
 
+def quit_over_batch_0920(cfg, t):
+    """The batch tool's cross while its queue is being written: the same
+    question; キャンセル lets the job finish with both files whole, and with
+    the queue run the cross closes it with no question."""
+    a = App(cfg, "quit_over_batch_0920", clips(cfg))
+    with a as app:
+        app.to_list()
+        wait_for("the rows' reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        app.s.js("return window.__TAURI__.core.invoke('batch_beat')")
+        beat = wait_for("batch.beat", lambda: [os.path.join(x, "batch.beat") for x, _, fs in
+                                               os.walk(app.env["XDG_CONFIG_HOME"]) if "batch.beat" in fs], 10)[0]
+        time.sleep(0.5)
+        # A tool that is up already, as far as the list knows: none is started.
+        with open(beat, "w") as f_:
+            f_.write(f"{app.gui_pid()} {int(time.time()) + 3600}")
+        app.s.js("document.getElementById('enlist-export').click()")
+        wait_for("one job", lambda: len(_w64_queue(app)["jobs"]) == 1, 20, 0.3)
+    os.remove(beat)
+    with _W64Batch(cfg, "quit_over_batch_0920_tool", a) as tool:
+        wait_for("the job", lambda: tool.s.js("return document.querySelectorAll('#batch-list > li').length") == 1, 30, 0.5)
+        _slow52(tool, "export", 4000)
+        tool.s.click("#batch-go")
+        time.sleep(1.5)
+        pid = tool.gui_pid()
+        _cross_main76(tool)
+        asked = _quit_answer(tool, "Escape")
+        up = tool.gui_pid() == pid
+        t.check("0920b the batch tool's cross during a run asks", bool(pid) and asked and up,
+                f"asked {asked}, up {up}")
+        jobs = wait_for("the queue to run", lambda: (lambda js: js if all(
+            j["state"] in ("done", "error", "skipped") for j in js) else None)(_w64_queue(tool)["jobs"]), 90, 0.5)
+        whole = {f: pictures(os.path.join(a.out, f)) for f in sorted(os.listdir(a.out))}
+        t.check("0920b the job asked about is finished", [j["state"] for j in jobs] == ["done"]
+                and len(whole) == 2 and all(whole.values()), f"{whole}; {[(j['state'], j['note']) for j in jobs]}")
+        time.sleep(1.5)
+        _cross_main76(tool)
+        try:
+            wait_for("the program to go", lambda: not tool.gui_pid(), 10, 0.2)
+            t.check("0920b the queue run, no question", True, "")
+        except Failure:
+            t.check("0920b the queue run, no question", False, f"dialogs {len(tool.dialogs())}")
+
+
+SCENARIOS.append(quit_over_batch_0920)
+
+
 def quick_del_vfr_76(cfg, t):
     """(76th pass, waits; EXTRA.) An IN put down a little after a picture of
     a variable-rate recording begins -- (d) its tab dragged and let go, (i) I
