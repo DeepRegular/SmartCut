@@ -90,6 +90,10 @@ where there is one. The release notes link here rather than listing these.
   Where the sound starts after the pictures, or drops out inside a range, the
   sound after it plays that much early. The run says how much in a note, but
   `--verify` can still say OK. `.mkv`, `.mp4` and `.mov` keep the time.
+- A `.mkv`, `.webm` or `.mp4` that states no length, and was opened in 0.9.18 or
+  earlier, still loses the sound that runs on past its pictures: the scratch
+  file the earlier version made is read again. Press **Delete all** under
+  **Preferences > Scratch files** and open it once more.
 - In a join shaped like a slide show (one still every few seconds at a constant
   rate), a range of the slide show itself that starts or ends partway through a
   still, with a fade beside it, puts the sound of a sound-only file up to a few
