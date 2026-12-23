@@ -86,6 +86,10 @@ where there is one. The release notes link here rather than listing these.
   the sound after it runs that much early, and the run says how much in a note,
   except for a dropout that reaches the end of a range.
   `.m4a`, `.mka` or `.wav` output lines up.
+- An `.avi` written on the command line cannot say that a stretch has no sound.
+  Where the sound starts after the pictures, or drops out inside a range, the
+  sound after it plays that much early. The run says how much in a note, but
+  `--verify` can still say OK. `.mkv`, `.mp4` and `.mov` keep the time.
 - In a join shaped like a slide show (one still every few seconds at a constant
   rate), a range of the slide show itself that starts or ends partway through a
   still, with a fade beside it, puts the sound of a sound-only file up to a few

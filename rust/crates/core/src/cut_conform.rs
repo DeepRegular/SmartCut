@@ -39,9 +39,22 @@ pub(super) struct Shaped<'a> {
     /// The master's own video stream parameters, which is what the encoder
     /// is opened against and what the output stream was declared as.
     pub params: &'a ff::codec::Parameters,
+    /// How the file says its pictures are turned: the master's turn, or none
+    /// where the container has no way to state one.
+    pub turn: crate::blend::Turn,
     /// What the master's pictures cost per second, so the ones written here
     /// are worth about what the file's others are.
     pub bit_rate: usize,
+}
+
+impl Shaped<'_> {
+    /// What `src`'s pictures are turned by to stand in the file. One turned
+    /// as the master is lies as the master's copied pictures do, whatever
+    /// the file can say about it.
+    fn turn_of(&self, src: &Source) -> Option<crate::blend::Turn> {
+        let turn = src.video.shape.turn;
+        (turn != self.video.shape.turn).then(|| turn.within(self.turn)).flatten()
+    }
 }
 
 /// A picture on its way from one shape to the other.
@@ -278,7 +291,7 @@ fn pictures_afresh(
             || crate::conform::read_matrix(src.video.shape.matrix, src.video.width, src.video.height)
                 != crate::conform::read_matrix(into.video.shape.matrix, into.video.width, into.video.height)
             || src.video.shape.full_range() != into.video.shape.full_range()
-            || src.video.shape.turn != into.video.shape.turn)
+            || into.turn_of(src).is_some())
     {
         plain = without_dovi(ctx.signalling);
         say_without_dovi(&src.path);
@@ -1080,11 +1093,8 @@ fn reshape(
     };
     let frame = looked_up.as_ref().unwrap_or(frame);
     let want = master_pixels(into).unwrap_or(frame.format());
-    let stood = src
-        .video
-        .shape
-        .turn
-        .within(into.video.shape.turn)
+    let stood = into
+        .turn_of(src)
         .map(|turn| {
             let sar = into.video.sample_aspect_ratio;
             let shown = f64::from(into.video.width) * if sar > 0.0 { sar } else { 1.0 }
@@ -1102,7 +1112,7 @@ fn reshape(
     let have = (frame.width(), frame.height(), frame.format(), full_in);
     let swap = matrices(frame, into.video);
     if swap.is_none() && have == (into.video.width, into.video.height, want, full_out) {
-        return Ok(frame.clone());
+        return Ok(crate::blend::rows_down(frame).unwrap_or_else(|| frame.clone()));
     }
     if rescale.as_ref().is_none_or(|r| r.was != have || r.matrices != swap) {
         // libswscale makes no palette: said so, rather than "cannot convert
@@ -1190,7 +1200,7 @@ fn retouched(
                 // what would have been there with no transition at all.
                 return crate::blend::copy_into(from, out);
             };
-            match into.video.shape.turn.stored(kind) {
+            match into.turn.stored(kind) {
                 Crossing::Dissolve => crate::blend::dissolve(from, theirs, out, a),
                 Crossing::Wipe(side) => crate::blend::wipe(from, theirs, out, side, a, false),
                 Crossing::Slide(side) => crate::blend::wipe(from, theirs, out, side, a, true),
@@ -1511,6 +1521,6 @@ fn read_overlay(path: &str, into: &Shaped) -> Result<crate::blend::Laid> {
         want,
         into.video.shape.full_range(),
         crate::conform::read_matrix(into.video.shape.matrix, into.video.width, into.video.height),
-        into.video.shape.turn,
+        into.turn,
     )
 }

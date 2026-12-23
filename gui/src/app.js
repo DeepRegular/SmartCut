@@ -504,7 +504,8 @@ let cutPendingId = null;
 /// The row taken out of the list whose window is still up for its last ✂
 /// (`remove`), or null. Its visit is kept in `leftVisits` meanwhile: put back
 /// by 削除を元に戻す and opened again, it is that visit going on (`edit`), and
-/// with another row opened the ✂ still lands on it (`editor-state`).
+/// with another row opened the ✂ still lands on it (`editor-state`). The row
+/// before the one the list is on, where that is whose ✂ it is.
 let closingOn = null;
 
 /// Whether an editor window is being built right now.
@@ -516,6 +517,24 @@ let opening = false;
 /// can tell a window asked for while it was asking whether one is up -- the
 /// same row again included, which `editing` alone cannot tell apart.
 let editorAsks = 0;
+
+/// Whether the editor has said it is closing (OK, キャンセル) and nothing has
+/// been heard of a window staying since.
+let editorGoing = false;
+/// How many times it has said so.
+let editorGoings = 0;
+/// The row asked for after it said so, and when. The window stays for one it
+/// hears of in time; one double-clicked in the moment it went -- some 10 ms,
+/// a fifth of a second after OK -- was sent to a page already closing, and
+/// nothing opened. Asked for once more as that window's going is heard
+/// (`editor-closed`). Only within a second and a half: a window that stayed
+/// for the row and was then closed on it by hand is not brought back.
+let askedInto = null;
+/// How many `editor-closed` were passed over because a window was being
+/// opened. Its word can come before the answer to an `open_editor` that found
+/// that very window, or to `editor_up` asked just before it went: believed,
+/// the row was left wearing 編集中 with no window.
+let closesPassed = 0;
 
 async function edit(clip) {
   // A row that has left the list. Nothing here asks for one on purpose, but a
@@ -662,10 +681,35 @@ async function edit(clip) {
   // What is still passed over is *starting* a pass on this clip; see
   // `nextFor`. Beginning work the editor is already doing duplicates it with
   // nothing part-finished to save.
+  let leftAgain = false;
   try {
     opening = true;
     editorAsks += 1;
-    const up = await invoke("open_editor", { title: t("editor.windowTitle", { clip: clipLabel(clip) }) });
+    const goings = editorGoings;
+    if (editorGoing) askedInto = { id: clip.id, at: Date.now() };
+    const title = t("editor.windowTitle", { clip: clipLabel(clip) });
+    let passed = closesPassed;
+    let up = await invoke("open_editor", { title });
+    const gone = async () =>
+      !(await invoke("editor_up").catch(() => true)) || closesPassed !== passed;
+    // Found, but on its way out (`editor_up` is down from the moment it
+    // begins to close): its `editor-closed` is passed over while this is
+    // opening, and the row was left without a window. Built once it is gone.
+    // Not one left again by OK or キャンセル since this press: that window's
+    // going is said again below, now that nothing is opening.
+    for (let k = 0; k < 40 && up === true && (await gone()); k++) {
+      if (editorGoings !== goings) {
+        leftAgain = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      passed = closesPassed;
+      up = await invoke("open_editor", { title });
+    }
+    if (up !== true) {
+      editorGoing = false;
+      askedInto = null;
+    }
     // Built just now: a visit of its own after all. Not where another row
     // has been asked for meanwhile, which has taken the mark for itself.
     if (again && up !== true && editing === clip) arrived();
@@ -675,11 +719,18 @@ async function edit(clip) {
     tellEditor(true);
   } catch (e) {
     sayNote("list.cannotOpenEditor", { e });
+    // With the end it was saved with handed back, as `editor-closed` does:
+    // opening the row had taken it off, and it was lost with the window.
+    const was = editing;
+    const held = cutBefore;
+    cutBefore = undefined;
     editing = null;
     before = null;
+    cutFromBack(was, held);
   } finally {
     opening = false;
   }
+  if (leftAgain && emit) emit("editor-closed", null);
   paintList();
   pump();
 }
@@ -721,6 +772,15 @@ function tellFold(always = false) {
 function tellEditor(pressed = false) {
   if (!editing || !emit) return;
   tellFold(true);
+  // The end this edit's last cut runs to, as it is now and not only as the
+  // visit began: an open that failed, pressed again, is sent the edit as the
+  // visit has left it, and a cut to the end made since -- on the outline, the
+  // walk having failed -- was not run on by the walk that landed then. Its
+  // report said the longer end (`seen`), and the tail was written.
+  // `savedCutEnd` and not `cutEndOf`: a project's end is the visit's meanwhile
+  // (`cutBefore`).
+  const end = savedCutEnd(editing);
+  if (end !== undefined) editing.ranTo = end;
   emit("editor-open", {
     pressed,
     id: editing.id,
@@ -797,7 +857,24 @@ function tellEditor(pressed = false) {
 }
 
 if (listen) {
+  // The last message taken from the editor about each row, by its number
+  // (`tell` in main.js). One that comes in after a later one of the same
+  // window is passed by: the editor sends the next where the one before has
+  // not come back in a second, and a machine that had stood still handed the
+  // two over in either order -- the cut made last was gone from the row, or
+  // one that キャンセル had thrown away was back on it.
+  const toldLast = new Map();
+  const overtaken = (key, told) => {
+    if (!told || !Number.isFinite(told.n)) return false;
+    const last = toldLast.get(key);
+    if (last && last.by === told.by && told.n < last.n) return true;
+    toldLast.set(key, told);
+    return false;
+  };
+
   listen("editor-ready", () => {
+    editorGoing = false;
+    askedInto = null;
     // A window that has just come up has no ✂ waiting: one the window
     // before it said was (`editor-cutting`) went with it, and where that
     // window's going was passed over (`editor-closed`, a row opened in the
@@ -809,7 +886,13 @@ if (listen) {
 
   // The editor as it works, not only when it is done.
   listen("editor-state", (ev) => {
-    const { shown, walkOwed, seen, outlineEnd, ...state } = ev.payload;
+    const { shown, walkOwed, seen, outlineEnd, told, ...state } = ev.payload;
+    if (overtaken(state.id, told)) return;
+    // The window has stayed for the row asked for as it was closing.
+    if (askedInto && askedInto.id === state.id && !shown) {
+      editorGoing = false;
+      askedInto = null;
+    }
     // The length of the editor's timeline, kept beside the edit as
     // `walkOwed` is; see `lastCutOn`.
     const seenEnd = Number.isFinite(seen) && seen > 0 ? seen : undefined;
@@ -1003,9 +1086,18 @@ if (listen) {
     // (`sawMore` in `lastCutOn`) and was not run on: the grown tail was
     // written. A report sent for the row on screen while the next row's open
     // hangs (`shown`) has its visit in `leftVisits` too.
+    //
+    // But not while its last cut still ends at the end it holds. The open
+    // pressed again after a walk that failed is the same visit, reported as
+    // untouched and before a walk: put back to the visit's start then, the
+    // cut made to the outline's end in the first attempt was at no end the
+    // row knew, and the tail written after OK went into the output.
     const ended = seenEnd !== undefined ? seenEnd : outlineSeen(clip);
+    const lastEnd = Array.isArray(state.cuts) ? state.cuts.reduce((m, r) => Math.max(m, r.b), -Infinity) : -Infinity;
     if (ended !== undefined) clip.seen = ended;
-    else if (clip === editing) clip.seen = seenBefore;
+    else if (Number.isFinite(clip.seen) && Math.abs(lastEnd - clip.seen) <= halfPictureOf(clip)) {
+      // Kept.
+    } else if (clip === editing) clip.seen = seenBefore;
     else {
       const began = visit || leftVisits.get(clip.id);
       if (began) clip.seen = began.seenBefore;
@@ -1183,11 +1275,11 @@ if (listen) {
       // window went had that cut not reach either end, and the tail was
       // written under it. Not by a report from before the walk (no `seen`):
       // that state's cuts are still on the timeline the visit began on,
-      // whose end `seenBefore` holds; cleared, the cut to that end came back
-      // at neither end and the grown tail was written.
-      if (!state.touched && seenEnd !== undefined) {
-        if (clip === editing) seenBefore = seenEnd;
-        else visit.seenBefore = seenEnd;
+      // whose end the row holds (above); cleared, the cut to that end came
+      // back at neither end and the grown tail was written.
+      if (!state.touched) {
+        if (clip === editing) seenBefore = clip.seen;
+        else visit.seenBefore = clip.seen;
       }
     }
     paintRow(clip);
@@ -1251,7 +1343,8 @@ if (listen) {
   // ends (`cutting` in main.js): the cut is not in the row's edit until it
   // lands, and the editor reports it just before it says it has.
   listen("editor-cutting", (ev) => {
-    const { id, pending } = ev.payload || {};
+    const { id, pending, told } = ev.payload || {};
+    if (overtaken("cutting", told)) return;
     cutPendingId = pending && Number.isFinite(id) ? id : null;
     // 分割, which is not offered for that row meanwhile (`divisible`).
     paintButtons();
@@ -1262,6 +1355,9 @@ if (listen) {
   // row opened again at once -- goes back to. Left on the visit's start, the
   // cut OK had just handed over was dropped with it. See `ok_then_reopen_fast`.
   listen("editor-ok", (ev) => {
+    editorGoing = true;
+    editorGoings += 1;
+    askedInto = null;
     const clip = byId((ev.payload || {}).id);
     if (!clip || clip !== editing) return;
     before = clip.edit ? JSON.parse(JSON.stringify(clip.edit)) : null;
@@ -1290,6 +1386,7 @@ if (listen) {
     delete now.walkOwed;
     delete now.seen;
     delete now.outlineEnd;
+    delete now.told;
     const was = clip === editing ? before : visit.before;
     let next = was;
     if (!state.touched) next = now;
@@ -1315,6 +1412,11 @@ if (listen) {
 
   listen("editor-cancel", (ev) => {
     const said = ev.payload !== null && typeof ev.payload === "object" ? ev.payload : { id: ev.payload };
+    editorGoing = true;
+    editorGoings += 1;
+    askedInto = null;
+    // No report from before it is taken any more: see `overtaken`.
+    for (const id of [said.id, said.shown]) if (id !== undefined && id !== null) overtaken(id, said.told);
     // What is put back is what the row being edited had: a cancel naming
     // another row -- the one the window was on before a double-click moved
     // it along -- would write this row's cuts over that one's.
@@ -1370,7 +1472,10 @@ if (listen) {
     // the two mistakes is not the same: a close passed over for good leaves
     // the list thinking it is still editing, with the row wearing 編集中 and
     // the lanes walking past it until the program is restarted.
-    if (opening) return;
+    if (opening) {
+      closesPassed += 1;
+      return;
+    }
     const was = editing;
     const gen = editorAsks;
     if (await invoke("editor_up").catch(() => false)) return;
@@ -1418,6 +1523,11 @@ if (listen) {
     if (was) cutFromBack(was, from);
     // The recording the window had open, as it is now; see `recheckLength`.
     if (was && clips.includes(was)) recheckLength(was);
+    // The row asked for in the moment that window went, which it never heard.
+    const lost = askedInto;
+    editorGoing = false;
+    askedInto = null;
+    if (lost && was && lost.id === was.id && Date.now() - lost.at < 1500) edit(was);
   });
 
   // An open that failed before its recording came up: the window is still
@@ -4425,6 +4535,12 @@ function copyRow(src) {
     out: { state: "idle", progress: 0, note: "" },
     // Worked out against this row's own cuts when the output screen asks.
     reencode: null,
+    // Nor the question still out about its programme (`askProgramme`), whose
+    // answer goes to the row it was asked for: taken for this one's own, it
+    // was never asked again. The disc's index had the file's name for the copy
+    // and nothing else of it, and 出力設定 with the copy picked redrew itself
+    // for ever on the settled question (`renderOutset`).
+    asking: null,
     row: null,
     selected: false,
     // Made here rather than added: see `restoreRemoved`, which keeps a
@@ -4725,8 +4841,14 @@ function askDivide(rows) {
 function divideRows(found) {
   const made = [];
   let parts = 0;
+  let held = null;
   for (const [clip, d] of found) {
-    if (!d.at.length || !clips.includes(clip) || !divisible(clip)) continue;
+    if (!d.at.length || !clips.includes(clip)) continue;
+    if (!divisible(clip)) {
+      // Taken by the editor while the box was up: said below.
+      if (clip.state === "ready") held = held || clip;
+      continue;
+    }
     const facts = factsOf(clip);
     if (!facts) continue;
     const dur = facts.duration;
@@ -4785,7 +4907,10 @@ function divideRows(found) {
     made.push({ clip, edit: was, rows: rows.slice(1), reencode: clip.reencode, length: dur, seen: clip.seen });
     parts += rows.length;
   }
-  if (!made.length) return;
+  if (!made.length) {
+    if (held) sayNote("list.divideHeld", { name: clipLabel(held) });
+    return;
+  }
   removed.push({ divided: made });
   if (removed.length > REMOVED_KEPT) removed.shift();
   clips.forEach((c) => (c.selected = false));
@@ -4794,7 +4919,8 @@ function divideRows(found) {
   renderList();
   made[0].clip.row.scrollIntoView({ block: "nearest" });
   posterInTurn(made.flatMap((m) => [m.clip, ...m.rows]));
-  sayNote("list.divided", { m: made.length, n: parts });
+  if (held) sayNote("list.divideHeld", { name: clipLabel(held) });
+  else sayNote("list.divided", { m: made.length, n: parts });
   pump();
 }
 
@@ -5111,18 +5237,24 @@ async function remove(doomed, { undoable = true } = {}) {
       // once, the row came back without that Del. Within the bound a save
       // gives it, the lanes going on meanwhile, and not where the walk is
       // owed, whose cuts the question above has said are given up.
-      if (undoable && cutPendingId === leaving.id && !leaving.walkOwed) {
-        leftVisits.set(leaving.id, visit);
-        closingOn = leaving;
+      //
+      // Or one on the row before it, taken out with it or just before: the
+      // window waits on that ✂ to come to this row, and has never been on
+      // this one. That row's visit is in `leftVisits` already.
+      const cut = !undoable ? null : cutPendingId === leaving.id ? leaving : removedRow(cutPendingId);
+      if (cut && !cut.walkOwed && (cut === leaving || leftVisits.has(cut.id))) {
+        if (cut === leaving) leftVisits.set(leaving.id, visit);
+        const saved = leftVisits.get(cut.id).cutFrom;
+        closingOn = cut;
         pump();
         const until = Date.now() + 11000;
-        const was = leaving.edit;
+        const was = cut.edit;
         await cutLandedNow(() => Date.now() > until);
-        if (closingOn === leaving) closingOn = null;
+        if (closingOn === cut) closingOn = null;
         // The end it was saved with, judged by the edit that landed.
-        if (leaving.edit !== was && leaving !== editing) {
-          leaving.cutFrom = undefined;
-          cutFromBack(leaving, from, true);
+        if (cut.edit !== was && cut !== editing) {
+          cut.cutFrom = undefined;
+          cutFromBack(cut, saved, true);
         }
       }
       // Unless a row was opened in it during that wait.
@@ -7747,16 +7879,19 @@ function khzLabel(hz) {
 /// each track has its own count, so each can be folded, re-encoded or left
 /// alone apart from the others. An audio file is written with the first
 /// track only, and says only that.
-function audioSummary(clip, container) {
+///
+/// `conformed` where the join writes the clip's one track afresh, whatever
+/// the settings say (`fit.audio`).
+function audioSummary(clip, container, conformed = false) {
   const tracks = soundOnly() ? keptAudio(clip).slice(0, 1) : keptAudio(clip);
   if (!tracks.length) return soundLine(0, t("media.audioNo"));
   return tracks
-    .map((a, k) => soundLine(tracks.length > 1 ? k + 1 : 0, trackSummary(clip, a, container)))
+    .map((a, k) => soundLine(tracks.length > 1 ? k + 1 : 0, trackSummary(clip, a, container, conformed)))
     .join("\n");
 }
 
 /// What one track will be written as, for `audioSummary`.
-function trackSummary(clip, sound, container) {
+function trackSummary(clip, sound, container, conformed = false) {
   const from = sound.channels || 0;
   const to = audioChannelsOut(clip, sound) || from;
   const down = !!(from && to && to !== from);
@@ -7785,7 +7920,7 @@ function trackSummary(clip, sound, container) {
   // delivers one, so the track says re-encode however the screen is set.
   // See `refolds`.
   const mode = t(
-    `audio.${reencodingAudio() || refolds(clip, sound) ? "reencode" : settings.audio}.short`
+    `audio.${conformed || reencodingAudio() || refolds(clip, sound) ? "reencode" : settings.audio}.short`
   );
   return detail.length ? t("outset.audioLine", { mode, detail: detail.join(", ") }) : mode;
 }
@@ -9353,9 +9488,15 @@ function paintMasterNote() {
     const odd = fits
       .map((fit, i) => ({ fit, clip: list[i] && list[i].path === fit.path ? list[i] : null }))
       .filter((o) => o.fit.video);
+    // The sound of a row whose pictures are copied can still be one the
+    // master's record does not cover (another Vorbis or AAC setup), and is
+    // then written afresh: not "copied", said of the row.
+    const heard = fits.filter((fit, i) => fit.audio && list[i] && keptAudio(list[i]).length).length;
     note.textContent = odd.length
       ? t("outset.masterDiffer", { n: odd.length, of: fits.length })
-      : t("outset.masterFits", { n: of });
+      : heard
+        ? t("outset.masterSound", { n: heard, of: fits.length })
+        : t("outset.masterFits", { n: of });
     paintMasterWhy(odd);
   });
 }
@@ -9469,13 +9610,13 @@ function renderOutset() {
   const i = clip.info;
   const keeps = keepsOf(clip);
   const kept = keeps.reduce((n, k) => n + (k.b - k.a), 0);
-  box.textContent = t(bdavMode() ? "outset.formatBdav" : "outset.format", {
+  const say = (conformed) => (box.textContent = t(bdavMode() ? "outset.formatBdav" : "outset.format", {
     codec: i.codec,
     w: i.width,
     h: i.height,
     fps: i.fps.toFixed(2),
     scan: t(i.interlaced ? "outset.interlaced" : "media.progressive"),
-    audio: audioSummary(clip, containerFor(clip)),
+    audio: audioSummary(clip, containerFor(clip), conformed),
     // The ranges cut, not the pieces a recorder's seams leave of them.
     keeps: keeps.filter((k) => !k.gap).length,
     kept: fmt(kept),
@@ -9506,8 +9647,18 @@ function renderOutset() {
             path: `${outputPath(clip).replace(/\.[^./\\]*$/, "")}.keyframe`,
           })
         : "",
-  });
+  }));
+  say(false);
+  // What the join does to the sound, once the engine has said (`joinFits`,
+  // held, so the same answer comes back at once on the next repaint). Only
+  // for a recording of one track: the answer is about all of them together.
+  const drawn = ++outsetDrawn;
+  if ((i.audio_tracks || []).length === 1) {
+    fitFor(clip).then((fit) => fit && fit.audio && drawn === outsetDrawn && say(true));
+  }
 }
+/// Which drawing of 出力設定 is the last; see `renderOutset`.
+let outsetDrawn = 0;
 el("outset-clip").addEventListener("change", renderOutset);
 
 /// The row's index fields and the disc's name, as `renderOutset` draws them,
@@ -10968,16 +11119,17 @@ async function writeJoined(list) {
     followWrite(1);
     let extra = "";
     let detail = "";
+    const { whole, left } = engineTold(told);
     if (prefs.get("verify") === true && !abort) {
       const v = await verifyWritten(list[0], out, sent, share, Math.max(0, list.indexOf(master)), sound);
       if (v.failed) {
-        for (const c of list) c.out = { state: "error", progress: 0, note: v.note };
+        for (const c of list) c.out = { state: "error", progress: 0, note: v.note, detail: withLeft(v.note, left) };
+        for (const line of left) sayRaw(line);
         return false;
       }
       extra = v.note;
       detail = v.detail;
     }
-    const { whole, left } = engineTold(told);
     detail = withLeft(detail, left);
     for (const c of list) c.out = { state: "done", progress: 1, note: t("out.done", { extra }), detail };
     runLogLine(`${t("log.wrote")}: ${out}`);
@@ -11102,6 +11254,11 @@ async function cutLandedSaid(stop) {
   }
 }
 
+/// `rows` by name, the first three of them and how many more.
+const namesOf = (rows) =>
+  rows.slice(0, 3).map(clipLabel).join(t("sep")) +
+  (rows.length > 3 ? t("list.andMore", { n: rows.length - 3 }) : "");
+
 async function startExport() {
   // Cleared first, before any of the ways this can decline to start: a stop
   // left over from the run before -- a batch job stopped from its row --
@@ -11181,6 +11338,12 @@ async function startExport() {
   // waits below: a row taken out while the disc's names were being read left
   // a row of the run out of this, and it was written as `00_`.
   runOrder = clips.slice();
+  // The rows this run leaves out because they are still to be read, or being
+  // read (`ready`): the lanes stand aside while it writes, so they are not in
+  // it at any point. Said here and in the summary: a run started a moment
+  // after they were added wrote the others and called itself finished, and a
+  // joined file came out without them, with nothing said.
+  const unread = clips.filter((c) => c.state === "queued" || c.state === "indexing");
   // The last run's sentence goes down before this one has anything to say.
   // It stands after a run ends -- which is what makes it readable at all --
   // and a folder the *previous* run was given a branch number for, left on
@@ -11393,6 +11556,9 @@ async function startExport() {
     return;
   }
 
+  // At the start as well, while there is time to stop it and wait; not over
+  // a sentence of the run's own.
+  if (unread.length && !sticky) sayNote("out.unread", { names: namesOf(unread) });
   exporting = true;
   began = Date.now();
   phaseBegan = began;
@@ -11609,7 +11775,11 @@ async function startExport() {
           // still kept: the stream is written whole, and a disc pass that
           // took it back would throw a recording away over what may be a
           // false alarm, where the same finding on a file only says so.
-          clip.out = { state: "error", progress: 0, note: v.note, kept: disc };
+          //
+          // With what the engine said of the file, which is still there: on
+          // a row that failed the check it was said nowhere.
+          clip.out = { state: "error", progress: 0, note: v.note, kept: disc, detail: withLeft(v.note, left) };
+          for (const line of left) sayRaw(line);
           writing = null;
           renderOutScreen();
           paintOutProgress(done / list.length);
@@ -11899,6 +12069,7 @@ async function startExport() {
     // file it has started, and "stopped" over a list that is all written
     // said the opposite of what happened.
     aborted: abort && list.some((c) => c.out.state !== "done") ? t("out.summaryAborted") : "",
+    unread: unread.length ? t("out.summaryUnread", { n: unread.length, names: namesOf(unread) }) : "",
     elapsed: clock((Date.now() - began) / 1000),
   });
   runLogLine(el("out-state").textContent);
@@ -12732,10 +12903,14 @@ async function cutLandedNow(stop = () => false) {
 async function putProject(path, settled = outputSettled, forRun = false, took = null) {
   // Nor with a ✂ in the editor still waiting on its stage: see `cutLandedNow`.
   const until = Date.now() + 11000;
+  const gen = listGen;
   await cutLandedNow(() => Date.now() > until);
   // Nor with the row the editor is on cut by hand before its walk landed:
   // see `walkOwedRow`.
   const owed = await walkOwedNow();
+  // The list put down in those waits (`askReplace` outwaits them, within a
+  // bound): what is on screen now is another list, and not this file's.
+  if (gen !== listGen) return false;
   if (owed) {
     sayNote("project.walkOwed", { name: clipLabel(owed) });
     return false;
@@ -12761,13 +12936,31 @@ async function putProject(path, settled = outputSettled, forRun = false, took = 
   return true;
 }
 
+/// The saves on their way, which `askReplace` waits for.
+let savesOut = 0;
+
 async function writeProject(path) {
+  savesOut += 1;
+  try {
+    return await writeProjectNow(path);
+  } finally {
+    savesOut -= 1;
+  }
+}
+
+async function writeProjectNow(path) {
+  const gen = listGen;
   // What is being written, taken in the same tick `putProject` captures it.
   // A cut the editor reports while the file is on its way (a share can take
   // seconds) is not in the file, and taking the shape only after the write
   // put no `*` up over it: closing the window then lost it without asking.
   const took = {};
   if (!(await putProject(path, outputSettled, false, took))) return false;
+  // Written, and the list on screen is another by now (新規作成, another
+  // project opened, while the disc took its time): the file is not that
+  // one's. Named after it, the new list was saved over the old project by
+  // the next Ctrl+S, without a word.
+  if (gen !== listGen) return true;
   const sent = took.shape;
   const moved = shapeOf() !== sent;
   projectPath = path;
@@ -12863,12 +13056,18 @@ async function askReplace(title = t("project.replaceTitle"), body = t("project.r
   // going with the window. Within the bound a save gives it. Once for two
   // presses in that wait, which put the question up twice; and not over a run
   // started in it, which has taken this list by now.
-  if (cutPendingId !== null) {
+  //
+  // Nor before a save (or バッチに登録) on its way has come back, which is
+  // waiting on the same things or on a slow disc: asked about work that was
+  // being saved, and answered, the list went while its file was written. A
+  // little longer than a save waits, and then the question as before.
+  if (cutPendingId !== null || savesOut || enlisting) {
     if (replaceWaits) return false;
     replaceWaits = true;
     const until = Date.now() + 11000;
     try {
       await cutLandedNow(() => Date.now() > until);
+      while ((savesOut || enlisting) && Date.now() < until + 3000) await new Promise((r) => setTimeout(r, 50));
     } finally {
       replaceWaits = false;
     }
@@ -12878,7 +13077,13 @@ async function askReplace(title = t("project.replaceTitle"), body = t("project.r
     }
   }
   if (!dirty()) return true;
-  return dialog.ask(body, { title, kind: "warning" });
+  if (!(await dialog.ask(body, { title, kind: "warning" }))) return false;
+  // Nor over a run started with the question still up.
+  if (exporting || starting) {
+    sayNote("project.busyWriting");
+    return false;
+  }
+  return true;
 }
 
 /// Let go of anything still on its way into the list being put down: a
@@ -12936,11 +13141,17 @@ async function openProject() {
   // put this list down, and someone who answers no has been spared choosing
   // a file for nothing.
   if (!(await askReplace())) return;
+  const was = shapeOf();
   const picked = await dialog.open({
     multiple: false,
     filters: [{ name: t("dialog.project"), extensions: [PROJECT_EXT] }],
   });
   if (!picked) return;
+  // Asked again where the list has moved since: the picker does not hold the
+  // windows behind it. A cut made in the editor with it up went with the list
+  // unasked, and a run started then wrote its later rows with the other
+  // project's settings.
+  if ((shapeOf() !== was || cutPendingId !== null || exporting || starting) && !(await askReplace())) return;
   await loadProject(Array.isArray(picked) ? picked[0] : picked, null, true);
 }
 
@@ -12953,6 +13164,7 @@ async function openProject() {
 /// were fine. Refusing the whole project over one moved file would be the
 /// worse trade -- the other nineteen rows are still exactly right.
 async function loadProject(path, given = null, picked = false) {
+  const was = shapeOf();
   let doc = given;
   if (!doc) {
     try {
@@ -12970,6 +13182,12 @@ async function loadProject(path, given = null, picked = false) {
     return false;
   }
   if (!(await sharesAsked(doc))) return false;
+  // Asked again where the list has moved while the file was read or that
+  // question stood, as after the picker (`openProject`).
+  if (
+    picked && (shapeOf() !== was || cutPendingId !== null || exporting || starting) &&
+    !(await askReplace())
+  ) return false;
   // Asked before anything is taken down, so that the list is put up without
   // a wait in the middle of it. See where `byHand` is used below.
   // Picked by hand (`picked`: プロジェクトを開く, a drop) it is asked even
@@ -14114,7 +14332,10 @@ async function projectForQueue() {
   // they meant it to go. So the project that is open is written first where
   // there is one, the way 保存 writes it; and where there is none, the copy
   // is what there is to have been saved, and the `*` comes off for it.
+  const gen = listGen;
   if (projectPath && dirty() && !(await writeProject(projectPath))) return "";
+  // Another list by now: it is not the one that was to go in the queue.
+  if (gen !== listGen) return "";
   const stem = projectPath ? stemOf(projectPath) : autoProjectStem();
   // The copy is this list's only while the queue still holds it. A job taken
   // out of the queue -- by hand, or by 出力済みのジョブを削除 -- deletes its
@@ -14147,12 +14368,15 @@ async function projectForQueue() {
       return "";
     }
   }
+  // Told apart here: a list put down in the waits below takes `tempProject`
+  // with it, and the copy of a job in the queue is not one to be thrown away.
+  const taken = path !== tempProject;
   // What the copy holds, in the tick it is captured: see `writeProject`.
   const took = {};
   if (!(await putProject(path, true, true, took))) {
     // A name just taken (`queue_temp_path` makes the file to take it) goes
     // back: an empty project in the queue's folder is nobody's.
-    if (path !== tempProject) await dropQueuedCopies([{ path }]);
+    if (taken) await dropQueuedCopies([{ path }]);
     return "";
   }
   // Written over a copy the queue may already hold: the tool keeps what its
@@ -14160,14 +14384,17 @@ async function projectForQueue() {
   // list registered again after more editing went on showing the recordings
   // it had the first time. See `touchQueuedJob`; nothing where it is not in
   // the queue.
-  if (path === tempProject) {
+  if (!taken) {
     await invoke("batch_touch", { path, note: t("batch.clips", { n: clips.length }) }).catch(() => {});
   }
   // Kept, so that a list registered twice is written to the one file and
   // refused as the duplicate it is, rather than piling up copies of itself.
   // A name just taken is a job still to be added, under a stamp of its own:
   // see `enlistList`.
-  if (path !== tempProject) tempBorn = newBorn();
+  if (taken) tempBorn = newBorn();
+  // Unless the list has been put down since: the job goes in, as pressed,
+  // and neither the copy nor its being saved is the next list's.
+  if (gen !== listGen) return path;
   tempProject = path;
   // An untitled list has no file of its own to have been written, and the
   // copy is what it now has instead. Where there was a project, `writeProject`
@@ -14235,10 +14462,13 @@ async function enlistList() {
     // `projectForQueue` took the `*` off for.
     if (fresh) {
       await dropQueuedCopies([{ path }]);
-      tempProject = "";
-      if (!projectPath) {
-        savedShape = "";
-        retitleMain();
+      // Of this list still, that is, and not of one opened since.
+      if (tempProject === path) {
+        tempProject = "";
+        if (!projectPath) {
+          savedShape = "";
+          retitleMain();
+        }
       }
     }
     return;
@@ -14265,15 +14495,17 @@ async function overwriteQueuedJob() {
   trustListShares();
   // What the file holds, in the tick it is captured: see `writeProject`.
   const took = {};
-  if (!(await putProject(queuedJob, true, false, took))) return;
+  const path = queuedJob;
+  const gen = listGen;
+  if (!(await putProject(path, true, false, took))) return;
   const sent = took.shape;
-  await touchQueuedJob(queuedJob);
+  await touchQueuedJob(path);
   // This list is now what is on disc, wherever the title bar is pointed.
-  if (projectPath === queuedJob) {
+  if (gen === listGen && projectPath === path) {
     savedShape = sent;
     retitleMain();
   }
-  sayHere(t("batch.overwritten", { name: stemOf(queuedJob) }));
+  sayHere(t("batch.overwritten", { name: stemOf(path) }));
 }
 
 /// Whether the job this window was opened on is still in the queue as that

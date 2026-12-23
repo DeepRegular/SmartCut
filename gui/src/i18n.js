@@ -264,7 +264,7 @@ const CATALOG = {
     "prefs.audioFadeNote":
       "カットの継ぎ目で、音をいったん下げてから戻します。秒数で指定し、0 でフェードなし（既定）。" +
       "継ぎ目で音がいきなり変わるのを防げますが、そのぶん継ぎ目の前後では、本編の音も指定した秒数だけ小さくなります。" +
-      "掛かるのは音を書き直すときだけです。音声の設定がコピーのときは掛からず、その旨が出力画面に表示されます。" +
+      "掛かるのは音を書き直すときだけです。音声の設定がコピーのときは掛からず、その旨を実行ログに書きます。" +
       "出力の先頭と末尾は継ぎ目ではないので、掛かりません。",
     "prefs.proxy": "プロキシを作ってから編集する",
     "prefs.proxyNote":
@@ -427,6 +427,8 @@ const CATALOG = {
     "list.restoreClash": "{names} は同じファイルがもう一覧にあるので、戻していません",
     "list.copyWalkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから複製してください（待たずに渡すときは、編集画面の「このまま渡す」を押してください。このボタンは OK を押すと表示されます）",
+    "list.divideHeld":
+      "「{name}」は編集画面で使っているため、分割しませんでした。編集画面を閉じてから、もう一度分割してください",
     "list.removeWalkOwedTitle": "クリップ削除",
     "list.removeWalkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。いま削除すると、読み込み中に加えた編集は「削除を元に戻す」で戻らないことがあります（そのときは編集画面を開く前の状態で戻ります）。読み込みが終わるのを待てば、編集ごと戻せます。削除しますか？",
@@ -752,6 +754,8 @@ const CATALOG = {
     "outset.master": "基準クリップ:",
     "outset.masterLooking": "調べています…",
     "outset.masterFits": "ほかの {n} 本は同じ形式なので、そのままコピーされます",
+    "outset.masterSound":
+      "映像はどれも同じ形式です。{of} 本中 {n} 本は音声の形式や設定が基準クリップと違うので、音声だけ再エンコードします",
     "outset.masterDiffer":
       "{of} 本中 {n} 本が基準クリップと形式が違うので、全編再エンコードになります",
     "outset.masterWhy": "{n}: {clip} — {why}",
@@ -938,7 +942,7 @@ const CATALOG = {
     "out.walkOwed":
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから出力を始めてください。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
     "out.cutOwed":
-      "「{name}」のカットが編集画面で終わるのを待っています。出力をやめるときは「出力中止」を押してください",
+      "編集画面での「{name}」のカットがまだ終わっていないので、終わるのを待っています。出力をやめるときは「出力中止」を押してください",
     "out.notReadAgain":
       "「{name}」の録画が変わっていたので読み直していましたが、途中で止まりました。まだ何も書いていません。もう一度「出力開始」を押してください",
     "out.needDiscFolder":
@@ -1074,7 +1078,10 @@ const CATALOG = {
     "out.joinedWhole":
       "\"{name}\" は、結合したクリップのうち映像の設定が基準クリップと違うものをコピーできなかったため、そのクリップの映像を再エンコードしました",
     "out.writingCrossings": "\"{name}\" を出力中: 継ぎ目 {n} か所（計 {secs} 秒）を再エンコードします…",
-    "out.summary": "{done} / {all} 本を出力しました{failed}{aborted}　経過 {elapsed}",
+    "out.summary": "{done} / {all} 本を出力しました{failed}{aborted}{unread}　経過 {elapsed}",
+    "out.summaryUnread": "　読み込みが終わっていない {n} 本（{names}）は出力していません",
+    "out.unread":
+      "まだ読み込みが終わっていないクリップは、今回の出力に入りません: {names}。入れるには、読み込みが終わってから、もう一度出力してください",
     "out.summaryFailed": "　失敗 {n} 本",
     "out.summaryAborted": "　（中止されました）",
     "notify.outTitle": "SmartCut: 出力が終わりました",
@@ -1371,7 +1378,7 @@ const CATALOG = {
     "tracks.button.title": "この録画のどのストリームを書き出すか選ぶ",
     "tracks.title": "書き出すトラック",
     "tracks.note":
-      "チェックを外したトラックは出力に含まれません。字幕と文字スーパーを残せるのは、.ts・.m2ts とディスク（BDAV）に書き出すときだけです。",
+      "チェックを外したトラックは出力に含まれません。放送の字幕と文字スーパーを残せるのは、.ts・.m2ts とディスク（BDAV）に書き出すときだけです。",
     "tracks.audio": "音声",
     "tracks.caption": "字幕",
     "tracks.superimpose": "文字スーパー",
@@ -1402,6 +1409,8 @@ const CATALOG = {
     "tracks.textst": "テキスト字幕（書体はディスク側にあります）",
     "tracks.subtitleStream": "字幕ストリーム（SmartCut が扱わない形式）",
     "tracks.videoStream": "別の映像ストリーム（出力する映像は 1 本だけ）",
+    // Sound in a codec libav has no name for (an iPhone's spatial sound).
+    "tracks.soundStream": "音声ストリーム（SmartCut の知らないコーデック）",
     "tracks.settled": "{what} — 環境設定で決めます   PID 0x{pid}",
     "tracks.settledNote":
       "データ放送を残すかどうかは環境設定で決めます。残せるのは .ts のときだけで、既定では残します。",
@@ -1529,6 +1538,23 @@ const CATALOG = {
     "engine.catTangled":
       "{path}: 複数の録画をつないだファイルで、つなぎ目の前後を見分けられません（{why}）。" +
       "1 本の録画としてはカットできません。つなぐ前のファイルを 1 本ずつ開いてください。",
+    // The {why} of the line above and of `engine.restampLeft`.
+    "engine.streamNo": "ストリーム ",
+    "engine.why.mixed":
+      "{at} バイト目で映像の時刻が {secs} 秒戻り、そこでは前後の録画のパケットが混ざっています",
+    "engine.why.elsewhere":
+      "{at} バイト目から始まる録画は{what}のストリーム（{after}）が前の録画（{before}）と違うので、カットすると片方しか残りません",
+    "engine.why.pictures": "映像",
+    "engine.why.sound": "音声",
+    "engine.why.kind":
+      "前の録画と後の録画で、ストリーム {pid} の種類（stream type {types}）が違うので、カットすると片方しか残りません",
+    "engine.why.rate":
+      "{at} バイト目から始まる録画は、音声ストリーム {pid} のサンプリング周波数が前の録画と違う（{first} Hz から {then} Hz）ので、カットすると片方の再生速度が狂います",
+    "engine.why.noStamp": "{at} バイト目で映像の時刻が戻り、その後の録画には位置を決める時刻がありません",
+    "engine.why.packetSize": "ファイルの大きさが 192 バイトのパケットの倍数になっていません",
+    "engine.why.sync": "{n} 番目のパケットで同期が外れています",
+    "engine.why.stepsBack": "{n} 番目のパケットで時刻が {secs} 秒戻っています",
+    "engine.why.noClock": "時刻の基準（PCR）が入っていません",
     "engine.catOverlap":
       "注意: {path}: {at} 秒からつないだ録画は、前の録画が終わる {twice} 秒前に始まっています" +
       "（同じチャンネルで、放送の時刻から判断しました）。重なった部分は、つないだあとの録画のものを 1 回だけ残します。",
@@ -1567,6 +1593,14 @@ const CATALOG = {
       "途切れより後ろの音声は、その分だけ早く鳴ります。.mka で出力するか、音声を再エンコードすれば、途切れは無音として残ります。",
     // Sound-only where no range kept holds any of the track (its sound
     // begins after them): the file is written with nothing in it.
+    // A clip of a sound-only join that carries no sound.
+    "engine.noSoundJoined": "注意: {path} には音声がないので、結合した音声ファイルには入っていません",
+    // An iPhone's spatial sound, which no libav here has a name for.
+    "engine.soundUnknown":
+      "注意: {path} の音声（{track}{tag}）は、SmartCut の知らないコーデックなので出力に入りません。ほかの映像と音声には影響ありません",
+    "engine.noLength": "{path}: 長さを読み取れなかったので、結合できません",
+    "engine.hapNoWrite":
+      "この映像は、読み込めても書き出せない種類の HAP なので、再エンコードできません。同じ形式の録画だけを、トランジションなしで結合してください",
     "engine.noSoundKept": "注意: 残した範囲には音声がないため、{path} には音声が入っていません",
     // The damaged frames of a copied track, left out of the file: with
     // silence in their place, or with none.
@@ -1579,7 +1613,9 @@ const CATALOG = {
     "engine.turnLost":
       "注意: この録画の映像は回転（{turn}）して表示するものですが、{path} には回転を記録できないので、回転なしの向きで表示されます。.mp4・.mov・.mkv で書き出すと回転が残ります。",
     "engine.soundAhead":
-      "注意: {lead}録画は映像が {first} から始まります。音声もそこから書き出すので、それより前の音声は出力に入りません（映像付きの出力と同じです）",
+      "注意: {lead}録画は、映像が {first} から始まります。音声もそこから書き出すので、それより前の音声は出力に入りません（映像付きの出力と同じです）",
+    // {lead} of `engine.soundAhead` for a single cut.
+    "engine.soundAheadLead": "この",
     "engine.damagedLeft": "注意: 音声の壊れたフレーム {n} 個は {path} に書き出していません",
     "engine.vc1Matroska":
       "{path}: Matroska に収められた VC-1 には表示時刻が記録されていないので、カットを始められるピクチャを決められません。" +
@@ -1833,7 +1869,7 @@ const CATALOG = {
       "fade, which is the default. The step in the sound becomes a pause instead — and that much " +
       "of the programme either side of every join is quieter than it was recorded. It needs sound " +
       "this program is writing, so smart rendering or a re-encode; a track set to be copied is " +
-      "copied, and the export says so. The beginning and the end of the output are left alone: a " +
+      "copied, and the run log says so. The beginning and the end of the output are left alone: a " +
       "fade is for a place where two pieces meet.",
     "prefs.proxy": "Build a proxy before cutting",
     "prefs.proxyNote":
@@ -1993,6 +2029,8 @@ const CATALOG = {
     "list.restoreClash": "Not put back because the same file is in the list again: {names}",
     "list.copyWalkOwed":
       "\"{name}\" is still being read in the editor. Duplicate it once it has been read to the end (or, not to wait, press \"Hand over now\" in the editor, which OK puts up)",
+    "list.divideHeld":
+      "\"{name}\" was not divided, as the editor is using it. Close the editor and divide it again",
     "list.removeWalkOwedTitle": "Remove clip",
     "list.removeWalkOwed":
       "\"{name}\" is still being read in the editor. Removed now, the edits made while it is read may not come back with Undo remove (it then comes back as it was before the editor opened it); once it has been read to the end, they do. Remove anyway?",
@@ -2298,6 +2336,8 @@ const CATALOG = {
     "outset.master": "Master clip:",
     "outset.masterLooking": "Working it out…",
     "outset.masterFits": "The other {n} clip{n?s} are this shape, so they are copied",
+    "outset.masterSound":
+      "The pictures are all this shape. {n} of {of} clips have sound in another format or setting, so their sound is re-encoded",
     "outset.masterDiffer":
       "{n} of {of} clips are not this shape, so every picture of them is written afresh",
     "outset.masterWhy": "{n}: {clip} — {why}",
@@ -2586,7 +2626,10 @@ const CATALOG = {
     "out.joinedWhole":
       "\"{name}\": a joined clip's video settings differ from the master clip's, so it could not be copied and its video was re-encoded",
     "out.writingCrossings": "Writing \"{name}\": {n} crossing{n?s} written afresh, {secs}s of it…",
-    "out.summary": "{done} of {all} written{failed}{aborted}   elapsed {elapsed}",
+    "out.summary": "{done} of {all} written{failed}{aborted}{unread}   elapsed {elapsed}",
+    "out.summaryUnread": "   {n} not written, not read to the end yet ({names})",
+    "out.unread":
+      "Still being read, so not in this run: {names}. To have them in it, export again once they have been read",
     "out.summaryFailed": "   {n} failed",
     "out.openLog": "Open run log",
     "out.verifying": "Checking \"{name}\" against the recording, frame by frame…",
@@ -2878,7 +2921,7 @@ const CATALOG = {
     "tracks.button.title": "Choose which of this recording's streams are written",
     "tracks.title": "Tracks to write",
     "tracks.note":
-      "A track switched off is left out of the output. Captions and the crawl can only be kept when writing a .ts, a .m2ts or a BDAV disc.",
+      "A track switched off is left out of the output. A broadcast's captions and crawl can only be kept when writing a .ts, a .m2ts or a BDAV disc.",
     "tracks.audio": "Sound",
     "tracks.caption": "Captions",
     "tracks.superimpose": "Crawl",
@@ -2909,6 +2952,7 @@ const CATALOG = {
     "tracks.textst": "text subtitles (the fonts are on the disc)",
     "tracks.subtitleStream": "a subtitle stream (a format SmartCut does not carry)",
     "tracks.videoStream": "another video stream (a cut writes one)",
+    "tracks.soundStream": "a sound stream (its codec is not one this program knows)",
     "tracks.settled": "{what} — answered in the preferences   PID 0x{pid}",
     "tracks.settledNote":
       "The data broadcast is answered in the preferences rather than per track here. Only a .ts can hold one, and it is kept by default.",
@@ -3037,6 +3081,26 @@ const CATALOG = {
       "{path}: {why}. It holds more than one recording one after another -- files joined end to end " +
       "(cat, copy /b) -- and cannot be cut as one. Open each recording on its own: the files as they were " +
       "before they were joined.",
+    "engine.streamNo": "stream ",
+    "engine.why.mixed":
+      "the clock of the pictures goes back by {secs}s at byte {at}, and packets of the two clocks are mixed there",
+    "engine.why.elsewhere":
+      "the clock of the pictures {how} at byte {at}, where a recording begins that carries its {what} on other " +
+      "streams ({after}) than the one before it ({before}), so a cut would keep only one of them",
+    "engine.why.pictures": "pictures",
+    "engine.why.sound": "sound",
+    "engine.why.kind":
+      "the clock of the pictures goes back where a recording begins whose program map names stream {pid} as another " +
+      "kind (stream types {types}), so a cut would keep only one of them",
+    "engine.why.rate":
+      "the clock of the pictures goes back at byte {at}, where a recording begins whose sound on stream {pid} is " +
+      "sampled at another rate ({first} Hz, then {then} Hz), so a cut would play one of them at the wrong speed",
+    "engine.why.noStamp":
+      "the clock of the pictures goes back at byte {at}, and the recording after it holds no stamp to place it by",
+    "engine.why.packetSize": "it is not a whole number of 192-byte packets",
+    "engine.why.sync": "packet {n} is out of sync",
+    "engine.why.stepsBack": "its clock steps back {secs} s at packet {n}",
+    "engine.why.noClock": "it carries no clock reference",
     "engine.catOverlap":
       "note: {path}: the recording joined on at {at}s began {twice}s before the one in front of it ended " +
       "(the same channel, by the broadcast's own clock), so what the two both hold is kept once, from the " +
@@ -3059,6 +3123,14 @@ const CATALOG = {
       "note: {path} cannot keep the gaps in the sound where packets of it are missing, so {secs}s of gaps inside the " +
       "ranges were closed up and the sound after each runs that much early. Written as .mka, or with the sound " +
       "re-encoded, the file keeps them.",
+    "engine.noSoundJoined": "note: {path} has no sound, so its part of the join is left out of the audio file",
+    "engine.soundUnknown":
+      "note: the sound on {track} of {path}{tag} is in a codec this program does not know. It is left out; the rest " +
+      "of the recording is unaffected.",
+    "engine.noLength": "{path}: its length could not be read, so it cannot be joined",
+    "engine.hapNoWrite":
+      "these pictures are a kind of HAP that can be read but not written, so none can be written afresh: join " +
+      "recordings of one shape, with no transition",
     "engine.noSoundKept": "note: there is no sound in the ranges kept; {path} holds none",
     "engine.damagedFilled":
       "note: {n} damaged frame(s) of the cut's sound were left out of {path}; silence is in their place.",
@@ -3075,6 +3147,7 @@ const CATALOG = {
     "engine.soundAhead":
       "note: {lead}the recording's pictures begin at {first}. Its sound is written from there too, as in an output " +
       "with pictures, and the sound before that is left out",
+    "engine.soundAheadLead": "",
     "engine.damagedLeft": "note: {n} damaged frame(s) of the cut's sound were left out of {path}.",
     "engine.vc1Matroska":
       "{path}: VC-1 in a Matroska file carries no presentation times (libavformat reads only decoding times " +
@@ -3250,8 +3323,44 @@ const ENGINE = [
   [
     /^([\s\S]*): (the clock of the pictures (?:goes back|leaps forward)[\s\S]*)\. It holds more than one recording one after another -- files joined end to end \(cat, copy \/b\) -- and cannot be cut as one\. Open each recording on its own: the files as they were before they were joined\.$/,
     "engine.catTangled",
-    (m) => ({ path: m[1], why: m[2] }),
+    (m) => ({ path: m[1], why: engineSays(m[2]) }),
   ],
+  // Why, in brackets inside the line above: left in the engine's English,
+  // a Japanese sentence held an English clause.
+  [
+    /^the clock of the pictures goes back by ([\d.]+)s at byte (\d+), and packets of the two clocks are mixed there$/,
+    "engine.why.mixed",
+    (m) => ({ secs: m[1], at: m[2] }),
+  ],
+  [
+    /^the clock of the pictures (leaps forward|goes back|goes back, or leaps forward, by too little to tell) at byte (\d+), where a recording begins that carries its (pictures|sound) on other streams \(([^()]*)\) than the one before it \(([^()]*)\), so a cut would keep only one of them$/,
+    "engine.why.elsewhere",
+    (m) => ({ how: m[1], at: m[2], what: t(`engine.why.${m[3]}`), after: m[4], before: m[5] }),
+  ],
+  // And why an .m2ts was not stamped, inside `engine.restampLeft`.
+  [
+    /^the clock of the pictures goes back where a recording begins whose program map names stream (0x[0-9a-f]+) as another kind \(stream types ([^()]*)\), so a cut would keep only one of them$/,
+    "engine.why.kind",
+    (m) => ({ pid: m[1], types: m[2] }),
+  ],
+  [
+    /^the clock of the pictures goes back at byte (\d+), where a recording begins whose sound on stream (0x[0-9a-f]+) is sampled at another rate \((\d+) Hz, then (\d+) Hz\), so a cut would play one of them at the wrong speed$/,
+    "engine.why.rate",
+    (m) => ({ at: m[1], pid: m[2], first: m[3], then: m[4] }),
+  ],
+  [
+    /^the clock of the pictures goes back at byte (\d+), and the recording after it holds no stamp to place it by$/,
+    "engine.why.noStamp",
+    (m) => ({ at: m[1] }),
+  ],
+  [/^it is not a whole number of 192-byte packets$/, "engine.why.packetSize", () => ({})],
+  [/^packet (\d+) is out of sync$/, "engine.why.sync", (m) => ({ n: m[1] })],
+  [
+    /^its clock steps back ([\d.]+) s at packet (\d+)$/,
+    "engine.why.stepsBack",
+    (m) => ({ secs: m[1], n: m[2] }),
+  ],
+  [/^it carries no clock reference$/, "engine.why.noClock", () => ({})],
   [
     /^([\s\S]*): VC-1 in a Matroska file carries no presentation times [\s\S]*-c copy out\.m2ts$/,
     "engine.vc1Matroska",
@@ -3310,7 +3419,7 @@ const ENGINE = [
   [
     /^note: the arrival times in ([\s\S]*) were left as written: ([\s\S]*)$/,
     "engine.restampLeft",
-    (m) => ({ path: m[1], why: m[2] }),
+    (m) => ({ path: m[1], why: engineSays(m[2]) }),
   ],
   [
     /^note: ([\s\S]*) cannot keep the gaps in the sound where packets of it are missing, so (\d+\.\d+)s of gaps inside the ranges were closed up and the sound after each runs that much early\. Written as \.mka, or with the sound re-encoded, the file keeps them\.$/,
@@ -3321,6 +3430,26 @@ const ENGINE = [
     /^note: there is no sound in the ranges kept; ([\s\S]*) holds none$/,
     "engine.noSoundKept",
     (m) => ({ path: m[1] }),
+  ],
+  [
+    /^note: ([\s\S]*) has no sound, so its part of the join is left out of the audio file$/,
+    "engine.noSoundJoined",
+    (m) => ({ path: m[1] }),
+  ],
+  [
+    /^note: the sound on (pid 0x[0-9a-f]+|stream \d+) of ([\s\S]*?)( \((?:stream type 0x[0-9a-f]+|0x[0-9a-f]{8}|[ -~]{1,4})\))? is in a codec this program does not know\. It is left out; the rest of the recording is unaffected\.$/,
+    "engine.soundUnknown",
+    (m) => ({ track: m[1].replace(/^stream /, t("engine.streamNo")).replace(/^pid /, "PID "), path: m[2], tag: m[3] || "" }),
+  ],
+  [
+    /^([\s\S]*): its length could not be read, so it cannot be joined$/,
+    "engine.noLength",
+    (m) => ({ path: m[1] }),
+  ],
+  [
+    /^(?:[\s\S]*: )?these pictures are a kind of HAP that can be read but not written, so none can be written afresh: join recordings of one shape, with no transition$/,
+    "engine.hapNoWrite",
+    () => ({}),
   ],
   // The filled one first: the other would take "x; silence is in their
   // place" for the file's name.
@@ -3353,7 +3482,7 @@ const ENGINE = [
     /^(?:"([\s\S]*)": )?note: the recording's pictures begin at ([\d:.]+), so the sound of range ([\d:.]+)-([\d:.]+) is written from there, as a cut with pictures has it; the sound before it is left out$/,
     "engine.soundAhead",
     (m) => ({
-      lead: m[1] === undefined ? "" : t("engine.picturesSpanLead", { clip: m[1] }),
+      lead: m[1] === undefined ? t("engine.soundAheadLead") : t("engine.picturesSpanLead", { clip: m[1] }),
       first: m[2],
     }),
   ],

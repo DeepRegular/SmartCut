@@ -731,12 +731,15 @@ pub(crate) fn palette_as_rgba(frame: &ff::frame::Video) -> Option<ff::frame::Vid
             [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]
         })
         .collect();
-    let (fs, ts) = (frame.stride(0), out.stride(0));
-    let src = frame.data(0);
+    let ts = out.stride(0);
+    // Read by way of [`crate::Luma8`], which knows of rows that run up the
+    // memory: an uncompressed 256-colour `.avi` as Windows writes one ended
+    // the run here with "index out of bounds".
+    let src = crate::Luma8::of(frame);
     let dst = out.data_mut(0);
     for y in 0..h {
         for x in 0..w {
-            let c = colours[usize::from(src[y * fs + x])];
+            let c = colours[usize::from(src.at(x, y))];
             dst[y * ts + 4 * x..y * ts + 4 * x + 4].copy_from_slice(&c);
         }
     }
@@ -744,6 +747,28 @@ pub(crate) fn palette_as_rgba(frame: &ff::frame::Video) -> Option<ff::frame::Vid
         ff::ffi::av_frame_copy_props(out.as_mut_ptr(), frame.as_ptr());
     }
     Some(out)
+}
+
+/// `frame` with its rows running down the memory, where the decoder handed
+/// them over running up it (a negative `linesize`: an uncompressed RGB `.avi`
+/// as Windows writes one); `None` for every other picture. Everything here
+/// that walks a plane takes its stride for a count of bytes, and the 32-bit
+/// ones' alpha was looked for outside the picture.
+pub(crate) fn rows_down(frame: &ff::frame::Video) -> Option<ff::frame::Video> {
+    // SAFETY: a decoded picture's own fields, and a copy into a frame of the
+    // same format and size.
+    unsafe {
+        if (*frame.as_ptr()).linesize.iter().all(|&by| by >= 0) {
+            return None;
+        }
+        let mut out = ff::frame::Video::new(frame.format(), frame.width(), frame.height());
+        if ff::ffi::av_frame_copy(out.as_mut_ptr(), frame.as_ptr()) < 0
+            || ff::ffi::av_frame_copy_props(out.as_mut_ptr(), frame.as_ptr()) < 0
+        {
+            return None;
+        }
+        Some(out)
+    }
 }
 
 /// Whether a decoded picture's samples are full range: said so, or implied
@@ -1144,20 +1169,16 @@ fn turned(frame: &ff::frame::Video, turn: Turn) -> Result<ff::frame::Video> {
     let (tw, th) = if turn.swap { (h, w) } else { (w, h) };
     let mut out = ff::frame::Video::new(work, tw, th);
     let planes = if packed { 1 } else { flat.planes() };
-    let (w, h) = (w as usize, h as usize);
+    let size = (w as usize, h as usize);
     for p in 0..planes {
         let (from, to) = (flat.stride(p), out.stride(p));
         let src = flat.data(p);
         let dst = out.data_mut(p);
-        for y in 0..th as usize {
-            for x in 0..tw as usize {
-                let (a, b) = if turn.swap { (y, x) } else { (x, y) };
-                let sx = if turn.flip_x { w - 1 - a } else { a };
-                let sy = if turn.flip_y { h - 1 - b } else { b };
-                let s = sy * from + sx * bpp;
-                let d = y * to + x * bpp;
-                dst[d..d + bpp].copy_from_slice(&src[s..s + bpp]);
-            }
+        match bpp {
+            1 => turn_plane::<1>(src, from, dst, to, size, turn),
+            2 => turn_plane::<2>(src, from, dst, to, size, turn),
+            4 => turn_plane::<4>(src, from, dst, to, size, turn),
+            _ => turn_plane::<8>(src, from, dst, to, size, turn),
         }
     }
     out.set_color_range(if full_by_format(frame.format()) {
@@ -1169,6 +1190,39 @@ fn turned(frame: &ff::frame::Video, turn: Turn) -> Result<ff::frame::Video> {
         (*out.as_mut_ptr()).colorspace = (*frame.as_ptr()).colorspace;
     }
     Ok(out)
+}
+
+/// One plane of [`turned`], `N` bytes a pixel, stored `w` by `h`.
+///
+/// **In small squares, and `N` known to the compiler.** This runs over every
+/// picture of a reel turned into the master's file, in the cut and in the
+/// seam window's playback, and a quarter turn reads down the columns: taken a
+/// whole row at a time, each of its pixels came from another line of memory.
+fn turn_plane<const N: usize>(
+    src: &[u8],
+    from: usize,
+    dst: &mut [u8],
+    to: usize,
+    (w, h): (usize, usize),
+    turn: Turn,
+) {
+    const SQUARE: usize = 32;
+    let (tw, th) = if turn.swap { (h, w) } else { (w, h) };
+    for top in (0..th).step_by(SQUARE) {
+        for left in (0..tw).step_by(SQUARE) {
+            for y in top..(top + SQUARE).min(th) {
+                let right = (left + SQUARE).min(tw);
+                let row = &mut dst[y * to + left * N..y * to + right * N];
+                for (x, px) in (left..right).zip(row.as_chunks_mut::<N>().0) {
+                    let (a, b) = if turn.swap { (y, x) } else { (x, y) };
+                    let sx = if turn.flip_x { w - 1 - a } else { a };
+                    let sy = if turn.flip_y { h - 1 - b } else { b };
+                    let s = sy * from + sx * N;
+                    px.copy_from_slice(&src[s..s + N]);
+                }
+            }
+        }
+    }
 }
 
 /// A reel's picture turned to stand upright in a file of the master's turn
@@ -1250,13 +1304,18 @@ fn on_black(frame: &ff::frame::Video, w: u32, h: u32) -> ff::frame::Video {
         let (from, to) = (frame.stride(p), out.stride(p));
         let src = frame.data(p);
         let dst = out.data_mut(p);
+        // A line of it once, and copied: a pixel at a time over the whole
+        // frame, the bars cost more than the turn did.
+        let line: Vec<u8> = black[..bpp].iter().copied().cycle().take(w as usize * bpp).collect();
         for y in 0..h as usize {
-            let row = &mut dst[y * to..y * to + w as usize * bpp];
-            for px in row.chunks_exact_mut(bpp) {
-                px.copy_from_slice(&black[..bpp]);
-            }
+            let row = &mut dst[y * to..y * to + line.len()];
             if let Some(sy) = y.checked_sub(top).filter(|&sy| sy < fh) {
-                row[left * bpp..(left + fw) * bpp].copy_from_slice(&src[sy * from..sy * from + fw * bpp]);
+                let (a, b) = (left * bpp, (left + fw) * bpp);
+                row[..a].copy_from_slice(&line[..a]);
+                row[a..b].copy_from_slice(&src[sy * from..sy * from + fw * bpp]);
+                row[b..].copy_from_slice(&line[b..]);
+            } else {
+                row.copy_from_slice(&line);
             }
         }
     }
@@ -1561,6 +1620,44 @@ mod tests {
         assert_eq!(rgb_at(&out, 5, 5), [150, 50, 100]);
         wipe(&a, &b, &mut out, Side::Left, 0.5, false).unwrap();
         assert_eq!((rgb_at(&out, 0, 0), rgb_at(&out, 15, 0)), ([200, 100, 0], [100, 0, 200]));
+    }
+
+    /// A picture whose rows run up the memory is the picture it is the other
+    /// way about: its palette looked up, and its planes put the right way.
+    #[test]
+    fn rows_that_run_up_the_memory_are_read() {
+        use ff::format::Pixel as P;
+        for format in [P::PAL8, P::BGR24, P::BGRA] {
+            let step = match format { P::PAL8 => 1, P::BGR24 => 3, _ => 4 };
+            let mut f = ff::frame::Video::new(format, 5, 3);
+            let stride = f.stride(0);
+            for y in 0..3 {
+                for x in 0..5 * step {
+                    f.data_mut(0)[y * stride + x] = (x + 20 * y) as u8;
+                }
+            }
+            if format == P::PAL8 {
+                let table = unsafe { std::slice::from_raw_parts_mut((*f.as_mut_ptr()).data[1], 1024) };
+                table.iter_mut().enumerate().for_each(|(i, b)| *b = (i / 4) as u8);
+            }
+            assert!(rows_down(&f).is_none());
+            // The same memory, read from its last row up.
+            unsafe {
+                let p = f.as_mut_ptr();
+                (*p).data[0] = (*p).data[0].add(2 * stride);
+                (*p).linesize[0] = -(stride as i32);
+            }
+            let down = rows_down(&f).unwrap();
+            let looked = palette_as_rgba(&f);
+            assert_eq!(looked.is_some(), format == P::PAL8);
+            for (y, x) in (0..3).flat_map(|y| (0..5).map(move |x| (y, x))) {
+                let was = (x * step + 20 * (2 - y)) as u8;
+                assert_eq!(down.data(0)[y * down.stride(0) + x * step], was, "{format:?}");
+                if let Some(rgba) = &looked {
+                    assert_eq!(rgba.data(0)[y * rgba.stride(0) + 4 * x], was);
+                }
+            }
+        }
     }
 
     /// A palette picture's colours come out as its palette has them, alpha

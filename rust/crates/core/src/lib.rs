@@ -678,6 +678,7 @@ impl DroppedStream {
             "data stream" => "a data stream",
             "subtitle stream" => "a subtitle stream (its format is not one a cut carries)",
             "video stream" => "another video stream (a cut writes one)",
+            "sound stream" => "a sound stream (its codec is not one this program knows)",
             _ => "data broadcast",
         }
     }
@@ -1056,6 +1057,10 @@ pub(crate) struct Luma8<'a> {
     /// bitstream one counts its step in bits, and a row of it is an eighth
     /// of the width. Read as black rather than read wrongly or past the row.
     usable: bool,
+    /// The last row's number, where the rows run up the memory instead of
+    /// down it: an uncompressed `.avi` as Windows writes one, which libav
+    /// hands over with a negative `linesize`.
+    upward: Option<usize>,
 }
 
 impl<'a> Luma8<'a> {
@@ -1080,13 +1085,46 @@ impl<'a> Luma8<'a> {
             ),
             None => (width, 0, true),
         };
-        Luma8 { data: frame.data(0), stride: frame.stride(0), wide, step, offset, usable }
+        // Read as the count of bytes the binding takes it for, a negative
+        // stride made every row but the first black, and a slice of the
+        // plane longer than any can be.
+        // SAFETY: a decoded picture's own fields, borrowed as it is.
+        let (first, by) = unsafe { ((*frame.as_ptr()).data[0], (*frame.as_ptr()).linesize[0]) };
+        if by < 0 && !first.is_null() && frame.height() > 0 {
+            let (stride, last) = (by.unsigned_abs() as usize, frame.height() as usize - 1);
+            // SAFETY: `first` is the top row and each row after it is `stride`
+            // bytes in front of the one before, so the lowest address is the
+            // last row's. The top row is taken only as far as it has samples.
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    first.sub(stride * last),
+                    stride * last + (frame.width() as usize * step).min(stride),
+                )
+            };
+            return Luma8 { data, stride, wide, step, offset, usable, upward: Some(last) };
+        }
+        Luma8 {
+            data: frame.data(0),
+            stride: frame.stride(0),
+            wide,
+            step,
+            offset,
+            usable,
+            upward: None,
+        }
     }
 
-    /// Whether a row is a run of bytes, one a sample, which is what lets a
-    /// caller copy rows.
+    /// Whether a picture of `w` by `h` is all there to be read.
+    pub(crate) fn holds(&self, w: usize, h: usize) -> bool {
+        let row = if self.bytes() { w } else { 2 * w };
+        let row = if self.upward.is_some() { w * self.step } else { row };
+        w > 0 && h > 0 && self.data.len() >= (h - 1) * self.stride + row.min(self.stride)
+    }
+
+    /// Whether a row is a run of bytes, one a sample, and the rows follow one
+    /// another, which is what lets a caller copy rows.
     pub(crate) fn bytes(&self) -> bool {
-        self.usable && self.wide.is_none() && self.step == 1 && self.offset == 0
+        self.upward.is_none() && self.usable && self.wide.is_none() && self.step == 1 && self.offset == 0
     }
 
     #[inline]
@@ -1094,6 +1132,11 @@ impl<'a> Luma8<'a> {
         if !self.usable {
             return 0;
         }
+        let y = match self.upward {
+            None => y,
+            Some(last) if y <= last => last - y,
+            Some(_) => return 0,
+        };
         let i = y * self.stride + self.offset + x * self.step;
         match self.wide {
             None => self.data.get(i).copied().unwrap_or(0),
@@ -2674,6 +2717,22 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         .streams()
         .filter(|s| s.parameters().medium() == ff::media::Type::Audio)
         .filter(|s| !indexed(s.id()))
+        // **Nor is one in a codec libav has no name for**: an iPhone's
+        // spatial sound (`apac`), which its .mov carries beside the AAC. No
+        // muxer takes it and nothing decodes it, and every cut stopped on it
+        // with "Invalid argument". Listed with what is left behind, below.
+        .filter(|s| {
+            let known = s.parameters().id() != ff::codec::Id::None;
+            if !known {
+                note_once(format!(
+                    "note: the sound on {} of {path}{} is in a codec this program does not know. \
+                     It is left out; the rest of the recording is unaffected.",
+                    track_name(on_a_ts, s.id(), s.index()),
+                    codec_tag(&s.parameters(), on_a_ts).map(|t| format!(" ({t})")).unwrap_or_default(),
+                ));
+            }
+            known
+        })
         .map(|s| read_audio(&s))
         // A track the container never managed to describe is not a track
         // this program can carry. It happens on a broadcast recording whose
@@ -3056,6 +3115,12 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
                         what: "video stream",
                     })
                 }
+                // Sound of no codec libav knows: see `audios` above.
+                (ff::media::Type::Audio, ff::codec::Id::None) => Some(DroppedStream {
+                    pid: s.id(),
+                    stream_index: s.index(),
+                    what: "sound stream",
+                }),
                 // A subtitle stream none of the readers above takes: SubRip,
                 // ASS, mov_text or WebVTT, a DVD's subpictures where there is
                 // no DVD to name them (a .mkv, a loose .vob), a DVB
@@ -3645,7 +3710,8 @@ pub fn sound_ahead_left_out(src: &Source, range: (f64, f64)) -> Option<String> {
     }
     // Only where there is sound to leave out: a recording that begins in the
     // middle of a long GOP and whose sound starts late as well was said to
-    // have lost some.
+    // have lost some, and so was a silent one joined on. A track whose start
+    // libavformat does not state keeps its range as asked (`primed_from`).
     let starts = |ictx: &input::Demux| {
         let opens = |a: &AudioInfo| {
             let at = ictx.stream(a.stream_index)?.start_time();
@@ -3654,7 +3720,7 @@ pub fn sound_ahead_left_out(src: &Source, range: (f64, f64)) -> Option<String> {
         src.audios.iter().filter_map(opens).reduce(f64::min)
     };
     let sound = input::demux(&src.input.url).ok().as_ref().and_then(starts);
-    sound.is_none_or(|at| first - at > WORTH_A_LINE).then(|| {
+    sound.is_some_and(|at| first - at > WORTH_A_LINE).then(|| {
         format!(
             "note: the recording's pictures begin at {}, so the sound of range {}-{} is written \
              from there, as a cut with pictures has it; the sound before it is left out",
@@ -3972,6 +4038,24 @@ fn rate_of(shown: &[i64], tick: f64) -> Option<f64> {
         .filter(|r| *r > 0.0 && ((rate - r) / r).abs() <= slack)
         .min_by(|a, b| (rate - a).abs().total_cmp(&(rate - b).abs()))
         .or(Some(rate))
+}
+
+/// What the container calls a stream's codec, for one libav has no name for:
+/// a four-character code, or on a transport stream (`on_a_ts`) the stream
+/// type its map states. `None` where it says neither (a Matroska).
+fn codec_tag(params: &ff::codec::Parameters, on_a_ts: bool) -> Option<String> {
+    // SAFETY: the parameters belong to a stream still open.
+    let tag = unsafe { (*params.as_ptr()).codec_tag };
+    let code = tag.to_le_bytes();
+    if tag == 0 {
+        None
+    } else if on_a_ts {
+        Some(format!("stream type 0x{tag:02x}"))
+    } else if code.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        Some(String::from_utf8_lossy(&code).trim_end().to_string())
+    } else {
+        Some(format!("0x{tag:08x}"))
+    }
 }
 
 /// One of libav's colour enums read as the int it is. The three colour fields

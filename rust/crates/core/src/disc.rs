@@ -1349,12 +1349,19 @@ impl Volume {
     /// directory somewhere of their own, which is not this one.
     fn protected(&self) -> bool {
         match self {
-            // Where the directory really is, for one named `.` or `..` (the
-            // disc of a clip typed in its own folder): the path alone says
-            // the folder above either is the one the program runs in.
-            Volume::Dir { dir, .. } => named_folder(dir)
-                .parent()
-                .is_some_and(|root| at_name(root, "AACS").is_dir()),
+            // Beside the name it was given, and beside where the directory
+            // really is: for one named `.` or `..` (the disc of a clip typed
+            // in its own folder) the path alone says the folder above either
+            // is the one the program runs in, and beside a link of the
+            // user's own to a disc's `BDAV` there is no disc.
+            Volume::Dir { dir, .. } => {
+                let beside = |d: &Path| {
+                    d.parent()
+                        .is_some_and(|root| at_name(root, "AACS").is_dir())
+                };
+                (dir.file_name().is_some() && beside(dir))
+                    || std::fs::canonicalize(dir).is_ok_and(|real| beside(&real))
+            }
             Volume::Image { image, prefix, .. } => {
                 let beside = prefix
                     .trim_end_matches('/')
@@ -3553,6 +3560,15 @@ mod tests {
         // The same clip typed inside its own folder: the disc is then `..`.
         let inside = root.join("BDAV/STREAM/..");
         assert!(Volume::open(&inside).unwrap().protected());
+        // And its `BDAV` through a link of the user's own, kept elsewhere.
+        #[cfg(unix)]
+        {
+            let link = root.with_extension("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root.join("BDAV"), &link).unwrap();
+            assert!(Volume::open(&link).unwrap().protected());
+            let _ = std::fs::remove_file(&link);
+        }
         // The tools that decrypt a disc by moving its streams out put the
         // directory somewhere of their own, and that is not this one.
         let _ = std::fs::remove_dir_all(root.join("AACS"));

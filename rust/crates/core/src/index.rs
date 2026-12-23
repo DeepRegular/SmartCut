@@ -37,7 +37,8 @@ pub struct Index {
     /// which is where it ends up.
     pub bit_rate: Option<f64>,
     /// Where the last picture is, in rebased seconds, when the source read
-    /// far enough to know.
+    /// far enough to know -- or where the sound ends, where that is later
+    /// and the container says no length at all (see [`walk`]).
     ///
     /// A container usually says how long it is and is usually right. A
     /// program stream is the exception: nothing in it records the length, so
@@ -186,7 +187,27 @@ pub fn walk(
     // Only the pictures are counted here, and on some recordings a stream
     // left switched on costs the pictures. After the one seek above, for
     // the reason given at [`crate::input::keep_only`].
-    crate::input::keep_only(&mut ictx, &[stream_index]);
+    //
+    // **And the sound, where nothing says how long the recording is.** A
+    // browser's recorder writes a WebM with no length in it, and can go on
+    // with the microphone after the screen share has stopped. The length is
+    // then what this read finds, and off the pictures alone 25 s of them
+    // under 40 s of sound opened as 25 s: `--cut 5-10` left the last 15 s of
+    // the sound out without a word. The bytes are read either way.
+    let sounds: Vec<usize> = if states_no_length(&ictx) {
+        ictx.streams()
+            .filter(|s| s.parameters().medium() == ff::media::Type::Audio)
+            // Not a track no cut carries: see `outline_of`'s `audios`.
+            .filter(|s| s.parameters().id() != ff::codec::Id::None)
+            .map(|s| s.index())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut kept = vec![stream_index];
+    kept.extend(&sounds);
+    crate::input::keep_only(&mut ictx, &kept);
+    let mut sound_runs = vec![SoundRuns::default(); sounds.len()];
 
     // How far there is to read. Asked of the byte stream rather than of
     // the file, because what is open is not always a file: a DVD title is
@@ -273,6 +294,13 @@ pub fn walk(
             }
         }
         if s.index() != stream_index {
+            if let Some(k) = sounds.iter().position(|&i| i == s.index()) {
+                if let Some(at) = p.pts().or(p.dts()) {
+                    let tb = f64::from(s.time_base());
+                    let from = at as f64 * tb - start_time;
+                    sound_runs[k].see(from, from + p.duration().max(0) as f64 * tb);
+                }
+            }
             continue;
         }
         video_bytes += p.size() as u64;
@@ -420,6 +448,13 @@ pub fn walk(
         .filter(|span| *span > 0.0)
         .map(|span| video_bytes as f64 * 8.0 / span)
         .filter(|r| r.is_finite() && *r > 0.0);
+    // The recording's end, where the sound runs on past the pictures' and
+    // no container says so; see `sounds`. By more than a picture: less is
+    // the last frame of sound overhanging, and the length stays as it was.
+    let end = end.map(|pictures| {
+        let sound = sound_runs.iter().map(|r| r.end_past(pictures)).fold(pictures, f64::max);
+        if sound > pictures + video.frame_duration() { sound } else { pictures }
+    });
     // In the order they are shown, which for this question is the only
     // order there is: what is being asked is how long each picture is on
     // screen, and a picture is on screen until the next one shown replaces
@@ -448,6 +483,60 @@ pub fn walk(
         // stopped walk's points is not to be answered for by half the file.
         sets: sets.filter(|_| whole).and_then(crate::cut::SetsMet::finish),
     })
+}
+
+/// The stretches a track's sound comes in, for how far it runs on past the
+/// pictures of a recording whose container says no length (see [`walk`]).
+///
+/// **Not the last packet's time as it stands.** One wrong stamp there -- a
+/// block's, or a cluster's with all the blocks in it -- would have made a
+/// recording of half a minute hours long. A packet more than [`Self::APART`]
+/// from the end of the one before it, either way, begins another stretch, and
+/// a stretch is followed only from where the recording is known to have got
+/// to, and only over a silence it is not dwarfed by.
+#[derive(Clone, Default)]
+struct SoundRuns(Vec<(f64, f64)>);
+
+impl SoundRuns {
+    /// A second: a recorder that sends nothing in a silence still sends a
+    /// packet every 0.4 s (Opus).
+    const APART: f64 = 1.0;
+    /// The silence a stretch of any length is followed over.
+    const SILENCE: f64 = STRAY;
+    /// The stretch that is followed over any silence: longer than a Matroska
+    /// cluster can be (its blocks count 32.8 s from its time at most).
+    const LONG: f64 = 35.0;
+
+    fn see(&mut self, from: f64, to: f64) {
+        match self.0.last_mut() {
+            Some(run) if (from - run.1).abs() <= Self::APART => run.1 = to,
+            _ => self.0.push((from, to)),
+        }
+    }
+
+    /// Where the sound ends, `pictures` being where the pictures do; that
+    /// where the sound is over by then.
+    fn end_past(&self, pictures: f64) -> f64 {
+        self.0.iter().fold(pictures, |reached, &(from, to)| {
+            let (silence, lasts) = (from - reached, to - from);
+            if silence <= Self::SILENCE.max(lasts) || lasts >= Self::LONG {
+                reached.max(to)
+            } else {
+                reached
+            }
+        })
+    }
+}
+
+/// Whether the container leaves the recording's length unsaid: a Matroska or
+/// WebM written live, an MP4 whose header holds noughts. **Not an MPEG
+/// program or transport stream**, which never says it: libavformat measures
+/// one, over the sound as well, and where it declines to (a recorder's clip
+/// whose clock restarts) the length is settled off the seams. An FLV written
+/// live is not seen here either: libavformat takes its last tag's time.
+fn states_no_length(ictx: &crate::input::Demux) -> bool {
+    crate::container_duration(ictx) <= 0.0
+        && !ictx.format().name().split(',').any(|n| matches!(n.trim(), "mpeg" | "mpegts"))
 }
 
 /// How far, in seconds, a picture has to be shown after (or before) both of
@@ -3505,5 +3594,37 @@ mod tests {
         assert!(c.cut_short(&packet(-1, false), 700));
         // the next stretch's first picture would begin elsewhere and is whole
         assert!(!c.cut_short(&packet(900, false), 900));
+    }
+
+    /// How far the sound runs on past the pictures, in a recording whose
+    /// container says no length.
+    #[test]
+    fn a_wrong_stamp_is_not_the_end_of_the_sound() {
+        let ends = |steps: &[(f64, f64)], pictures: f64| {
+            let mut runs = SoundRuns::default();
+            for &(from, to) in steps {
+                let n = ((to - from) / 0.02).round().max(1.0) as usize;
+                for k in 0..n {
+                    let at = from + k as f64 * 0.02;
+                    runs.see(at, at + 0.02);
+                }
+            }
+            (runs.end_past(pictures) * 100.0).round() / 100.0
+        };
+        // Runs on, begins late, is over before the pictures, is not there.
+        assert_eq!(ends(&[(0.0, 40.0)], 25.0), 40.0);
+        assert_eq!(ends(&[(7.0, 31.0)], 24.0), 31.0);
+        assert_eq!(ends(&[(0.0, 10.0)], 25.0), 25.0);
+        assert_eq!(ends(&[], 25.0), 25.0);
+        // A pause after the pictures, short and long.
+        assert_eq!(ends(&[(0.0, 26.0), (30.0, 31.0)], 25.0), 31.0);
+        assert_eq!(ends(&[(0.0, 26.0), (600.0, 660.0)], 25.0), 660.0);
+        // The last packet hours on, or back at nought; one on the way.
+        assert_eq!(ends(&[(0.0, 40.0), (9000.0, 9000.02)], 25.0), 40.0);
+        assert_eq!(ends(&[(0.0, 40.0), (0.0, 0.02)], 25.0), 40.0);
+        assert_eq!(ends(&[(0.0, 30.0), (9000.0, 9000.02), (30.02, 40.0)], 25.0), 40.0);
+        assert_eq!(ends(&[(9000.0, 9000.02), (0.02, 40.0)], 25.0), 40.0);
+        // The last cluster hours on, with every block in it.
+        assert_eq!(ends(&[(0.0, 35.0), (9035.0, 9040.0)], 25.0), 35.0);
     }
 }

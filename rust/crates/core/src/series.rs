@@ -363,7 +363,15 @@ fn before_episode(name: &str) -> String {
     let folded: Vec<char> = raw.iter().map(|c| fold(*c)).collect();
     for i in 0..raw.len() {
         if episode_at(&raw, &folded, i) {
-            return raw[..i].iter().collect();
+            // And the bracket the episode was written in: `X（第3話）` is
+            // `X` and not `X（`.
+            return raw[..i]
+                .iter()
+                .collect::<String>()
+                .trim_end_matches(|c: char| {
+                    fold(c).is_whitespace() || matches!(fold(c), '(' | '「' | '『')
+                })
+                .to_string();
         }
     }
     name.to_string()
@@ -695,6 +703,10 @@ mod tests {
         assert_eq!(of("灯台守の休日　１・２話"), "灯台守の休日");
         assert_eq!(of("[字]『灯台守の休日』第2期 全12話一挙放送"), "『灯台守の休日』第2期");
         assert_eq!(of("灯台守の休日 全１２話"), "灯台守の休日");
+        // The bracket the episode stood in goes with it.
+        assert_eq!(of("灯台守の休日（第3話）"), "灯台守の休日");
+        assert_eq!(of("灯台守の休日「全12話一挙放送」"), "灯台守の休日");
+        assert_eq!(of("（第3話）灯台守の休日"), "（第3話）灯台守の休日");
         assert_eq!(of("灯台守の休日 第1～2期"), "灯台守の休日 第1～2期");
         assert_eq!(of("▼＜アニメギルド＞灯台守の休日"), "灯台守の休日");
         // Brackets in front of the number are the series', behind it the

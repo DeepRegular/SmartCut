@@ -1049,7 +1049,7 @@ fn held_to_the_end(span: Span, anchor: Option<f64>, seg: &Segment, src: &Source,
 /// the picture's frame, and holding the last picture of a range to the
 /// range's end instead cut it short of that and moved every range after it
 /// off the grid the source is on.
-fn coded_length_unbounded(v: &crate::VideoInfo) -> bool {
+pub(crate) fn coded_length_unbounded(v: &crate::VideoInfo) -> bool {
     v.variable_rate
         && (v.off_the_average()
             || !(v.base_rate.is_finite() && v.base_rate > 0.0)
@@ -1416,10 +1416,18 @@ struct AudioTrack {
     no_length: usize,
     /// Frames the muxer turned away as damaged. See [`Writer::push_audio`].
     refused: usize,
+    /// Seconds of the output before the track's first frame, and inside it
+    /// where the recording has none of it. A container that keeps no time
+    /// for its sound (an .avi) plays what follows that much early, and the
+    /// run says so.
+    unsounded: f64,
     /// Set by a frame past the range's end that did not carry on from the
     /// sound written: the range is not taken to end on it until the frame
     /// after it says so too. See `past_end` in [`take_audio`].
     end_doubted: bool,
+    /// Where the track's last frame read by the segment's loop ended, on the
+    /// recording's clock. See [`put_back_together`].
+    came: Option<f64>,
     /// Where the last frame handed to the re-encoder reaches, on the
     /// recording's clock: what `end_doubted` measures a re-encoded track's
     /// frame against, `end` being the copy's. See `past_end` in
@@ -1877,6 +1885,7 @@ struct GraphicsTrack {
 impl Writer {
     /// A segment of the plan begins. See [`Mpeg4Delay::next_segment`].
     fn next_segment(&mut self) {
+        self.audio.iter_mut().for_each(|t| t.came = None);
         if let Some(Some(delay)) = self.mpeg4_delay.as_mut() {
             delay.next_segment();
         }
@@ -2859,6 +2868,11 @@ impl Writer {
             (Some(late), None) => late > out_dur.max(0.05),
             (Some(late), Some(head)) => late - head > out_dur / 2.0,
             (None, _) => false,
+        };
+        t.unsounded += match late {
+            Some(late) if hole => late,
+            None => out_start.max(0.0),
+            _ => 0.0,
         };
         t.end = Some(match t.end {
             Some(_) if t.frame_secs > 0.0 => out_start.max(0.0) + out_dur,
@@ -4383,6 +4397,16 @@ fn take_audio(
             let said = own as f64 * audio.in_tb;
             writer.frame_length(&src.input.url, audio.in_index, &packet, audio.in_tb, said)
         }
+        // Nor is a clock finer than a sample exact where a frame is no whole
+        // number of its ticks: 1024 samples at 44.1 kHz are 2089.8 of a
+        // transport stream's, and libavformat says 2089. Summed so, every
+        // range opened a frame early on top of the one before: twelve of
+        // 270 s laid the last one's sound 216 ms late in the `.aac` beside
+        // the cut, and in any player that lays sound end to end.
+        own if own > 0 && !whole_in_ticks(audio.in_tb, audio.info.sample_rate) => {
+            let said = own as f64 * audio.in_tb;
+            writer.frame_length(&src.input.url, audio.in_index, &packet, audio.in_tb, said)
+        }
         own if own > 0 => own as f64 * audio.in_tb,
         // The measured length is an average of millisecond stamps, and a
         // TrueHD .mkv that ffmpeg remuxed starts on gaps of 13 or 75 ms
@@ -4678,6 +4702,36 @@ fn take_audio(
     }
     writer.push_audio(audio.track, packet, t + audio.offset, dur, cut_away)?;
     Ok(past_end)
+}
+
+/// Whether a clock of `tb` seconds a tick counts every frame of sound at
+/// `rate` in whole ticks, whatever multiple of 8 samples it is: on a
+/// transport stream's 90 kHz it does at 48 kHz, and at 44.1 it does not. An
+/// MP4 whose clock is the sample rate always does. Where it does not,
+/// [`crate::sound::Lengths::of`] has the length, as the sound-only writer
+/// asks it: the container's own where that was exact after all (at 32 kHz
+/// 1024 samples are 2880 ticks).
+fn whole_in_ticks(tb: f64, rate: u32) -> bool {
+    let ticks = 8.0 / (tb * f64::from(rate));
+    !ticks.is_finite() || (ticks - ticks.round()).abs() < 1e-6
+}
+
+#[cfg(test)]
+mod whole_in_ticks_tests {
+    use super::whole_in_ticks;
+
+    #[test]
+    fn a_44_1_khz_frame_is_no_whole_number_of_ticks() {
+        let tb = 1.0 / 90_000.0;
+        for rate in [48_000, 24_000, 16_000] {
+            assert!(whole_in_ticks(tb, rate), "{rate}");
+        }
+        assert!(whole_in_ticks(1.0 / 44_100.0, 44_100));
+        assert!(whole_in_ticks(tb, 0));
+        for rate in [44_100, 22_050] {
+            assert!(!whole_in_ticks(tb, rate), "{rate}");
+        }
+    }
 }
 
 /// Whether a TrueHD packet is one a track may open on.
@@ -5380,7 +5434,7 @@ fn take_graphics(
 /// decodes its pictures as the master's does.
 pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static str> {
     let codec = master.video.codec.as_str();
-    if reel.video.codec != codec || !matches!(codec, "utvideo" | "ffv1" | "theora") {
+    if reel.video.codec != codec || !matches!(codec, "utvideo" | "ffv1" | "theora" | "hap" | "rawvideo") {
         return None;
     }
     let record = |s: &Source| -> Option<Vec<u8>> {
@@ -5389,7 +5443,11 @@ pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static s
         // SAFETY: the stream's own record, read while its demuxer is open.
         Some(unsafe {
             let p = params.as_ptr();
-            if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            if codec == "hap" {
+                (*p).codec_tag.to_le_bytes().to_vec()
+            } else if codec == "rawvideo" {
+                vec![u8::from(stored_upward(&params))]
+            } else if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
                 Vec::new()
             } else {
                 std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize).to_vec()
@@ -5398,6 +5456,15 @@ pub(crate) fn record_unlike(master: &Source, reel: &Source) -> Option<&'static s
     };
     let (ours, theirs) = (record(master)?, record(reel)?);
     match codec {
+        // HAP keeps nothing but its kind, and that in the fourcc: HAP and
+        // HAP Q decode to one pixel format, and HAP Q's pictures under a HAP
+        // master's were "Invalid texture format", every one.
+        "hap" if ours != theirs => Some("the kind of HAP differs"),
+        // See [`stored_upward`]: copied under the other's record, every
+        // picture of the reel was upside down.
+        "rawvideo" if ours != theirs => {
+            Some("one stores its rows from the bottom up and the other from the top down")
+        }
         // Its version and the format it was made from (bytes 0..8) are only
         // said; the frame header's size and the flags -- slices, compression,
         // interlacing -- are what the decoder goes by.
@@ -5724,9 +5791,9 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
     // The track's own shape, for the silence laid in its holes (see
     // [`es_silence`]); FF_PROFILE_AAC_HE and _HE_V2 get none.
     // SAFETY: the parameters belong to a stream of the open context.
-    let (profile, rate, channels, in_band) = unsafe {
+    let (profile, rate, channels, in_band, bit_rate) = unsafe {
         let p = params.as_ptr();
-        ((*p).profile, (*p).sample_rate, (*p).ch_layout.nb_channels, (*p).extradata_size == 0)
+        ((*p).profile, (*p).sample_rate, (*p).ch_layout.nb_channels, (*p).extradata_size == 0, (*p).bit_rate)
     };
     let he = matches!(profile, 4 | 28);
     // A configuration that gives its channels by a program config element
@@ -5904,7 +5971,18 @@ fn write_one_track_out(cut: &str, output: &str, aac: AacVersion) -> Result<usize
                     None => None,
                 };
                 if let (Some(payload), Some(end)) = (made, reached) {
-                    let bytes = adts.map_or_else(|| payload.clone(), |f| f.wrap(payload));
+                    // About as big as the frame after it, or, at the head,
+                    // as the track's usual one (an encoder's first frame can
+                    // be near empty): a player reckons the file's length from
+                    // the rate at its head (see [`crate::sound::filled_aac`]).
+                    // Never over the 6144 bits a channel a frame may have.
+                    let mut to = packet.size().saturating_sub(if adts.is_some() { crate::adts::HEADER_LEN } else { 0 });
+                    if written == 0 {
+                        to = to.max((bit_rate.max(0) as f64 / 8.0 * secs) as usize);
+                    }
+                    let most = shape.map_or(0, |s| 768 * usize::from(s.0));
+                    let payload = crate::sound::filled_aac(payload, to.min(most));
+                    let bytes = adts.map_or_else(|| payload.clone(), |f| f.wrap(&payload));
                     for n in 0..count {
                         let mut quiet = ff::Packet::copy(&bytes);
                         quiet.set_flags(ff::packet::Flags::KEY);
@@ -7429,6 +7507,60 @@ where
     None
 }
 
+/// The frames of one packet of sound stamped ahead together, `packet` the
+/// first of them, put back where they belong, as the sound-only writer puts
+/// them: see [`crate::sound::knocked_together`]. Those after `packet` are read
+/// into `ahead` as [`next_sound_at`] reads.
+fn put_back_together<'a, I>(
+    audio: &AudioCtx,
+    src: &Source,
+    seg: &Segment,
+    packet: &mut ff::Packet,
+    ahead: &mut std::collections::VecDeque<(ff::format::stream::Stream<'a>, ff::Packet, bool)>,
+    packets: &mut poc_seam::Paired<'a, I>,
+    writer: &mut Writer,
+) where
+    I: Iterator<Item = (ff::format::stream::Stream<'a>, ff::Packet)>,
+{
+    use crate::sound::Knocked;
+    let time = |p: &ff::Packet| {
+        p.pts().map(|q| (q as f64 * audio.in_tb - src.start_time, p.duration() as f64 * audio.in_tb))
+    };
+    let Some(track) = writer.audio.get_mut(audio.track) else { return };
+    let reach = track.came.unwrap_or(seg.start);
+    if let Some(here) = time(packet).filter(|&(t, dur)| dur > 0.0 && t - reach > dur / 2.0 + 1e-3) {
+        let mut run = vec![here];
+        run.extend(ahead.iter().filter(|p| p.0.index() == audio.in_index).map_while(|p| time(&p.1)));
+        loop {
+            match crate::sound::knocked_together(track.came, &run) {
+                Knocked::Unknown if ahead.len() < 64 * crate::index::REORDERED => {
+                    let Some(item) = packets.read() else { break };
+                    let at = (item.0.index() == audio.in_index).then(|| time(&item.1));
+                    ahead.push_back(item);
+                    match at {
+                        Some(Some(at)) => run.push(at),
+                        Some(None) => break,
+                        None => {}
+                    }
+                }
+                Knocked::Back(n, by) => {
+                    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                        crate::say!("  {n} sound frames at {:.4} stamped {by:.4} ahead together, put back", here.0);
+                    }
+                    let rest = ahead.iter_mut().filter(|p| p.0.index() == audio.in_index).map(|p| &mut p.1);
+                    std::iter::once(&mut *packet)
+                        .chain(rest)
+                        .take(n)
+                        .for_each(|p| crate::sound::put_back(p, by, audio.in_tb));
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    track.came = time(packet).map(|(t, dur)| t + dur);
+}
+
 /// One sound packet of track `k` read by a segment's loop, through
 /// [`crate::input::LateFrames`] into [`take_audio`], with where the track's
 /// next frame is stamped wherever [`asks_next`] wants it: for a frame held
@@ -7451,6 +7583,10 @@ fn take_sound<'a, I>(
 where
     I: Iterator<Item = (ff::format::stream::Stream<'a>, ff::Packet)>,
 {
+    let mut packet = packet;
+    if src.on_a_ts {
+        put_back_together(audio, src, seg, &mut packet, ahead, packets, writer);
+    }
     let read = packet.pts();
     let read_now = read.map(|p| p as f64 * audio.in_tb - src.start_time);
     // What `late` hands on: the packet just read, or a frame it held back
@@ -8427,6 +8563,101 @@ struct SeamEncoder {
     scaler: Option<((u32, u32, ff::format::Pixel), ff::software::scaling::Context)>,
     /// What an HEVC encoder writes is renumbered with. See [`hevc_ids`].
     hevc_ids: Option<hevc_ids::Renumber>,
+    /// Written last row first. See [`stored_upward`].
+    upward: bool,
+}
+
+/// Whether an uncompressed recording stores its pictures last row first, as
+/// Windows writes an RGB `.avi`.
+///
+/// libavformat says so with `BottomUp` at the end of the stream's record,
+/// the output carries the record, and the decoder then turns every picture
+/// of the file over -- the re-encoded ones too, which the encoder, knowing
+/// nothing of it, writes first row first: a transition, a reel of another
+/// shape and a range too short to copy were all upside down in it, with
+/// nothing said. So they are handed to it last row first; see
+/// [`SeamEncoder::send_frame`]. Of one stored with colour masks
+/// (`BI_BITFIELDS`, 16-bit 5:6:5 above all) only the fourcc says it; see
+/// [`say_upward`].
+fn stored_upward(params: &ff::codec::Parameters) -> bool {
+    params.id() == ff::codec::Id::RAWVIDEO
+        // SAFETY: the parameters' own fields, read while they are borrowed.
+        && (unsafe { (*params.as_ptr()).codec_tag } == BI_BITFIELDS || says_upward(params))
+}
+
+/// The fourcc of an uncompressed `.avi` with colour masks, whose pictures
+/// libavcodec turns over by the fourcc alone.
+const BI_BITFIELDS: u32 = 3;
+
+/// Whether the record ends in libavformat's `BottomUp`.
+fn says_upward(params: &ff::codec::Parameters) -> bool {
+    // SAFETY: the parameters' own record, read while they are borrowed.
+    unsafe {
+        let p = params.as_ptr();
+        !(*p).extradata.is_null()
+            && (*p).extradata_size >= 9
+            && std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+                .ends_with(b"BottomUp\0")
+    }
+}
+
+/// Puts `BottomUp` on the output's record where the recording said it by a
+/// fourcc the output does not keep: a 5:6:5 `.avi` cut into a `.mov` was
+/// upside down, every picture of it, copied ones included.
+fn say_upward(source: &ff::codec::Parameters, out: &mut ff::codec::Parameters) {
+    // SAFETY: the output's own parameters, not yet handed to the muxer; the
+    // record is replaced whole, with the padding libav reads past its end.
+    unsafe {
+        let p = out.as_mut_ptr();
+        if !stored_upward(source) || (*p).codec_tag == BI_BITFIELDS || says_upward(out) {
+            return;
+        }
+        let had = if (*p).extradata.is_null() { 0 } else { (*p).extradata_size.max(0) as usize };
+        let room = had + 9 + ff::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        let buf = ff::ffi::av_mallocz(room) as *mut u8;
+        if buf.is_null() {
+            return;
+        }
+        if had > 0 {
+            std::ptr::copy_nonoverlapping((*p).extradata, buf, had);
+        }
+        std::ptr::copy_nonoverlapping(c"BottomUp".as_ptr().cast(), buf.add(had), 9);
+        ff::ffi::av_freep(std::ptr::addr_of_mut!((*p).extradata).cast());
+        (*p).extradata = buf;
+        (*p).extradata_size = (had + 9) as i32;
+    }
+}
+
+#[cfg(test)]
+mod upward_tests {
+    use super::*;
+
+    /// A bottom-up picture said by the fourcc alone is said by the record in
+    /// an output that keeps another fourcc, once, after what was there.
+    #[test]
+    fn a_fourcc_that_turns_pictures_over_is_said_in_the_record() {
+        let raw = |tag: u32| {
+            let mut p = ff::codec::Parameters::new();
+            // SAFETY: this test's own parameters.
+            unsafe {
+                (*p.as_mut_ptr()).codec_id = ff::codec::Id::RAWVIDEO.into();
+                (*p.as_mut_ptr()).codec_tag = tag;
+            }
+            p
+        };
+        let source = raw(BI_BITFIELDS);
+        assert!(stored_upward(&source) && !stored_upward(&raw(0)));
+        let mut kept = raw(BI_BITFIELDS);
+        say_upward(&source, &mut kept);
+        assert!(!says_upward(&kept));
+        let mut other = raw(0);
+        say_upward(&source, &mut other);
+        say_upward(&source, &mut other);
+        assert!(says_upward(&other) && unsafe { (*other.as_ptr()).extradata_size } == 9);
+        let mut plain = raw(0);
+        say_upward(&raw(0), &mut plain);
+        assert!(!says_upward(&plain));
+    }
 }
 
 impl std::ops::Deref for SeamEncoder {
@@ -8445,6 +8676,24 @@ impl std::ops::DerefMut for SeamEncoder {
 impl SeamEncoder {
     fn send_frame(&mut self, frame: &ff::frame::Video) -> Result<()> {
         let Some(into) = self.into.filter(|&f| f != frame.format()) else {
+            if self.upward && frame.height() > 0 {
+                // The same picture, its first plane read from the other end,
+                // which is all the decoder turns over.
+                let mut over = ff::frame::Video::empty();
+                // SAFETY: a second reference to the frame's own buffers, and
+                // its last row, which is inside them.
+                unsafe {
+                    let o = over.as_mut_ptr();
+                    if ff::ffi::av_frame_ref(o, frame.as_ptr()) < 0 {
+                        bail!("cannot hand a picture to the encoder last row first");
+                    }
+                    let by = (*o).linesize[0];
+                    (*o).data[0] = (*o).data[0].offset(by as isize * (frame.height() as isize - 1));
+                    (*o).linesize[0] = -by;
+                }
+                self.encoder.send_frame(&over)?;
+                return Ok(());
+            }
             self.encoder.send_frame(frame)?;
             return Ok(());
         };
@@ -8490,7 +8739,8 @@ impl SeamEncoder {
 /// libx264rgb takes packed: the same samples in another order. QuickTime
 /// Animation in "thousands of colours" decodes to 15-bit RGB in the
 /// machine's byte order and is written in the other one: the same samples
-/// again.
+/// again. HAP and HAP Q decode to RGB with a byte to spare where their
+/// encoder takes an alpha, which neither keeps.
 fn taken_as(codec: &ff::codec::codec::Codec, from: i32) -> Option<ff::format::Pixel> {
     use ff::ffi::AVPixelFormat as F;
     use ff::format::Pixel as P;
@@ -8518,6 +8768,7 @@ fn taken_as(codec: &ff::codec::codec::Codec, from: i32) -> Option<ff::format::Pi
             &[P::BGRZ, P::BGR24, P::RGB24]
         }
         f if id == ff::codec::Id::QTRLE && f == F::AV_PIX_FMT_RGB555LE as i32 => &[P::RGB555BE],
+        f if id == ff::codec::Id::HAP && f == F::AV_PIX_FMT_RGB0 as i32 => &[P::RGBA],
         _ => &[],
     };
     instead.iter().copied().find(|p| listed.contains(p))
@@ -11976,6 +12227,21 @@ fn open_encoder_as(
             }
         }
     }
+    // HAP's texture is an option of its encoder, and the output's fourcc,
+    // which the decoder goes by, is the recording's: written as the default
+    // under a HAP Alpha's, every picture of a transition or of a reel written
+    // afresh was "Invalid texture format", with nothing said.
+    if params.id() == ff::codec::Id::HAP {
+        match &unsafe { (*params.as_ptr()).codec_tag }.to_le_bytes() {
+            b"Hap5" => eopts.set("format", "hap_alpha"),
+            b"HapY" => eopts.set("format", "hap_q"),
+            b"HapM" | b"HapA" | b"Hap7" | b"HapH" => bail!(
+                "these pictures are a kind of HAP that can be read but not written, so none can \
+                 be written afresh: join recordings of one shape, with no transition"
+            ),
+            _ => {}
+        }
+    }
     // QuickTime Animation in 256 colours or greys decodes to a palette,
     // which its encoder does not write: said as such, rather than as the
     // bare "Invalid argument" the open gives.
@@ -12015,6 +12281,7 @@ fn open_encoder_as(
         scaler: None,
         hevc_ids: (params.id() == ff::codec::Id::HEVC)
             .then(|| hevc_ids::Renumber::new(signalling.hevc_ids)),
+        upward: stored_upward(params),
     })
 }
 
@@ -12371,11 +12638,12 @@ fn frame_rate_parts(fps: f64) -> (i64, i64) {
 /// hardly move -- a black card, a still -- weighs a few kilobits a second, and
 /// a clip joined onto one as its master was written at that and came out a
 /// flat grey. Nothing broadcast is anywhere near the floor: a 1080i channel
-/// runs at thirty times it.
+/// runs at thirty times it. Nor under a kilobit a second, which is x264's
+/// own unit: a 64x48 flat card came to nought of them, and it would not open.
 fn default_bit_rate(src: &Source) -> usize {
     let v = &src.video;
     let px = v.width as f64 * v.height as f64 * v.frame_rate.max(1.0);
-    let floor = (px * 0.02) as usize;
+    let floor = ((px * 0.02) as usize).max(1000);
     if let Some(measured) = v.bit_rate.filter(|r| r.is_finite() && *r > 0.0) {
         return ((measured * 1.2) as usize).max(floor);
     }
@@ -12552,12 +12820,6 @@ fn theora_span_quality(src: &Source, seg: &Segment) -> Option<u8> {
     theora_quality(src, from, to.max(seg.end))
 }
 
-/// Whether this run writes its pictures back smaller, and what with.
-///
-/// Only MPEG-2, and only where a share was asked for. A recording in
-/// anything else says so rather than quietly coming out the size it always
-/// was: the caller worked out that share because something has to fit, and a
-/// cut that ignores it leaves them to find out from the disc.
 /// Whether this recording's pictures can be written back smaller without
 /// decoding them: MPEG-2's can. **So can an MPEG-2 recording libav calls
 /// MPEG-1**, which a damaged packet reading as a sequence header makes of a
@@ -12576,6 +12838,12 @@ pub(crate) fn shrinkable(src: &Source) -> bool {
     }
 }
 
+/// Whether this run writes its pictures back smaller, and what with.
+///
+/// Only MPEG-2, and only where a share was asked for. A recording in
+/// anything else says so rather than quietly coming out the size it always
+/// was: the caller worked out that share because something has to fit, and a
+/// cut that ignores it leaves them to find out from the disc.
 fn shrink_for(src: &Source, opts: &CutOptions) -> Option<Shrink> {
     let share = opts.video_share.filter(|s| *s > 0.0 && *s < 1.0)?;
     if !shrinkable(src) {
@@ -14475,6 +14743,19 @@ pub(crate) fn lossless_master_refusal(
     )
 }
 
+/// The same for a master whose codec no encoder here writes at all -- WMA
+/// Pro, Monkey's Audio -- where a reel's sound would have to be written
+/// afresh to fit it. "no encoder for WMAPRO" alone named neither the
+/// recording nor a way round.
+pub(crate) fn no_encoder_refusal(reel: &str, master_path: &str, codec: ff::codec::Id, why: &str) -> anyhow::Error {
+    anyhow!(
+        "{reel} cannot be joined onto {master_path} as it stands: its sound is not the shape of \
+         the master's ({why}), and no encoder here writes {codec:?}, so it could not be written \
+         afresh to fit it. Name a codec for the whole track (--audio-codec), or leave the track \
+         out (--drop-stream)"
+    )
+}
+
 /// What a file of sound alone ([`crate::sound`]) tells [`plan_audio`] about
 /// itself, before it is created.
 pub(crate) struct SoundFile<'a> {
@@ -15969,6 +16250,10 @@ fn coding_named(coding: &Option<Vec<u8>>) -> String {
     }
 }
 
+/// One reel's carried PIDs, as (in that recording, in the output), and the
+/// PID that recording's clock is on.
+type ReelCarry = (Vec<(u16, u16)>, u16);
+
 /// What a join's other recordings carry of their own data broadcast.
 ///
 /// **Each recording's own carousel goes out over its own stretch of the
@@ -15984,10 +16269,6 @@ fn coding_named(coding: &Option<Vec<u8>>) -> String {
 /// component the master's map has no entry for is announced on the PID it
 /// came on, with that recording's own description of it -- where that PID is
 /// free in the output. Where it is not, it is left out and said so.
-/// One reel's carried PIDs, as (in that recording, in the output), and the
-/// PID that recording's clock is on.
-type ReelCarry = (Vec<(u16, u16)>, u16);
-
 #[derive(Default)]
 struct ReelCarousels {
     /// Per reel: each PID carried, as (on in that recording, in the output),
@@ -16725,6 +17006,38 @@ fn ranges_with_transitions(
         .collect()
 }
 
+/// [`record_unlike`] of every reel against the master.
+fn unlike_records(reels: &[Reel], master: usize) -> Vec<Option<&'static str>> {
+    reels
+        .iter()
+        .enumerate()
+        .map(|(n, r)| if n == master { None } else { record_unlike(reels[master].src, r.src) })
+        .collect()
+}
+
+/// What each reel has to have done to it to go in beside the master: what
+/// [`crate::conform::fit`] says, and a reel of another record (`unlike`, see
+/// [`unlike_records`]) written afresh too. One answer for the cut and for
+/// what the sound-only file asks of it ([`crossed_sound`], [`stills_secs`]):
+/// asked of `fit` alone there, a reel with an FFV1 or Ut Video record of its
+/// own was laid out as a copied one, and its crossings a frame off the cut's.
+fn fits_of(reels: &[Reel], master: usize, unlike: &[Option<&'static str>]) -> Vec<crate::conform::Fit> {
+    let shape = reels[master].src;
+    reels
+        .iter()
+        .enumerate()
+        .map(|(n, r)| {
+            if n == master {
+                crate::conform::Fit::as_is(shape.audios.len())
+            } else {
+                let mut fit = crate::conform::fit(shape, r.src);
+                fit.video |= unlike.get(n).is_some_and(|u| u.is_some());
+                fit
+            }
+        })
+        .collect()
+}
+
 /// What the overlapping crossing after each reel comes to, for a file of the
 /// join's sound alone ([`crate::sound`]): where the sound of the clip after
 /// it opens, on that clip's own clock, and how much longer the crossing runs
@@ -16747,14 +17060,7 @@ pub(crate) fn crossed_sound(reels: &[Reel], master: usize, opts: &CutOptions) ->
     if !reels.iter().any(|r| r.after.kind.overlaps()) {
         return none;
     }
-    let fits: Vec<crate::conform::Fit> = reels
-        .iter()
-        .enumerate()
-        .map(|(n, r)| match n == master {
-            true => crate::conform::Fit::as_is(shape.audios.len()),
-            false => crate::conform::fit(shape, r.src),
-        })
-        .collect();
+    let fits = fits_of(reels, master, &unlike_records(reels, master));
     let step = conformed::crossing_step(&shape.video);
     let plans = ranges_with_transitions(reels, master, &fits, opts);
     // How much longer than itself a segment comes out.
@@ -16805,14 +17111,7 @@ pub(crate) fn stills_secs(reels: &[Reel], master: usize, opts: &CutOptions) -> V
     {
         return Vec::new();
     }
-    let fits: Vec<crate::conform::Fit> = reels
-        .iter()
-        .enumerate()
-        .map(|(n, r)| match n == master {
-            true => crate::conform::Fit::as_is(shape.audios.len()),
-            false => crate::conform::fit(shape, r.src),
-        })
-        .collect();
+    let fits = fits_of(reels, master, &unlike_records(reels, master));
     let plans = ranges_with_transitions(reels, master, &fits, opts);
     let secs = |n: usize, plan: &RangePlan| -> Option<f64> {
         let crossing = |s: &Segment| matches!(s.retouch, Some(crate::plan::Retouch::Cross { .. }));
@@ -17554,24 +17853,30 @@ fn cut_into(
     // track is declared as.
     // And a reel whose pictures are decoded by a record that is not the
     // master's, which [`crate::conform`] does not read. See [`record_unlike`].
-    let unlike_records: Vec<Option<&'static str>> = reels
-        .iter()
-        .enumerate()
-        .map(|(n, r)| if n == master { None } else { record_unlike(src, r.src) })
-        .collect();
-    let fits: Vec<crate::conform::Fit> = reels
-        .iter()
-        .enumerate()
-        .map(|(n, r)| {
-            if n == master {
-                crate::conform::Fit::as_is(src.audios.len())
-            } else {
-                let mut fit = crate::conform::fit(src, r.src);
-                fit.video |= unlike_records[n].is_some();
-                fit
+    let unlike_records = unlike_records(reels, master);
+    let mut fits = fits_of(reels, master, &unlike_records);
+    // **A container that cannot say how its pictures are turned shows them as
+    // they are stored**: a `.ts`, `.m2ts` or `.avi`, and every disc. A clip
+    // that is not turned stands upright there as it is, whatever turn the
+    // master would have had elsewhere, and nothing else differing it is
+    // copied. Turned to the master's own, a sideways clip joined after an
+    // upright phone's was written afresh into the `.ts` lying on its side,
+    // between bars.
+    let file_turn = match src.video.shape.turn {
+        turn if turn == Default::default() => turn,
+        _ if unopened(output, None).is_ok_and(|o| !states_a_turn(o.format().name())) => {
+            for (n, fit) in fits.iter_mut().enumerate() {
+                let clip = reels[n].src;
+                if fit.video && clip.video.shape.turn == Default::default() && unlike_records[n].is_none() {
+                    fit.video = crate::conform::compare(src, clip)
+                        .iter()
+                        .any(|m| m.what.costs_pictures() && m.what != crate::conform::What::Turn);
+                }
             }
-        })
-        .collect();
+            Default::default()
+        }
+        turn => turn,
+    };
     // What each reel is written as: its own ranges, planned afresh where it
     // does not match the master -- there is no picture in such a reel a copy
     // could carry -- and with the transitions cut into them. A run with
@@ -18017,6 +18322,22 @@ fn cut_into(
         let Some(k) = src.audios.iter().position(|x| x.stream_index == a.stream_index) else {
             continue;
         };
+        let why = |n: usize| {
+            let found: Vec<String> = crate::conform::compare(src, reels[n].src)
+                .iter()
+                .filter(|m| matches!(m.what, crate::conform::What::Sound(nth, _) if nth == k))
+                .map(crate::conform::Mismatch::describe)
+                .collect();
+            found.join("; ")
+        };
+        // And one no encoder here writes at all.
+        if setup.mode == AudioMode::Reencode
+            && ff::encoder::find(crate::audio::encoder_for(setup.target)).is_none()
+        {
+            if let Some(n) = fits.iter().position(|f| f.audio.get(k) == Some(&true)) {
+                return Err(no_encoder_refusal(&reels[n].src.path, &src.path, setup.target, &why(n)));
+            }
+        }
         if !recast[k] || setup.mode == AudioMode::Reencode {
             continue;
         }
@@ -18033,18 +18354,13 @@ fn cut_into(
         }) else {
             continue;
         };
-        let why: Vec<String> = crate::conform::compare(src, reels[n].src)
-            .iter()
-            .filter(|m| matches!(m.what, crate::conform::What::Sound(nth, _) if nth == k))
-            .map(crate::conform::Mismatch::describe)
-            .collect();
         return Err(lossless_master_refusal(
             &reels[n].src.path,
             n,
             reels[n].src.audios.get(k).map_or("", |a| a.codec.as_str()),
             &src.path,
             setup.target,
-            &why.join("; "),
+            &why(n),
         ));
     }
 
@@ -18704,6 +19020,7 @@ fn cut_into(
                 _ if tag_is_the_codec => source_tag,
                 _ => 0,
             };
+            say_upward(&params, &mut ost.parameters());
             set_pid(&mut ost, to_ts, pids.video(video_pid));
             // Where the copied pictures go out in start codes -- see
             // `unframe` -- into a container that keeps the record it is
@@ -19191,7 +19508,13 @@ fn cut_into(
         // needs it back. Anything still in here is an option this muxer did
         // not recognise -- worth tripping over while developing.
         open_file(&mut octx, output)?;
-        let left = octx.write_header_with(muxer_opts)?;
+        let mxf = octx.format().name().starts_with("mxf");
+        let left = octx.write_header_with(muxer_opts).map_err(|e| match mxf {
+            // Its muxer holds a file to rules of its own and says only
+            // "Invalid argument".
+            true => anyhow!("an .mxf cannot be written of this recording ({e}): write a .mov, .mkv or .ts"),
+            false => e.into(),
+        })?;
         debug_assert!(
             left.iter().next().is_none(),
             "muxer ignored an option: {:?}",
@@ -19354,7 +19677,9 @@ fn cut_into(
             frame_secs: setup.frame_secs.unwrap_or(0.0),
             no_length: 0,
             refused: 0,
+            unsounded: 0.0,
             end_doubted: false,
+            came: None,
             fed_to: None,
             adts: (setup.mode != AudioMode::Reencode
                 && setup.target == ff::codec::Id::AAC
@@ -19643,11 +19968,12 @@ fn cut_into(
         // stamps VC-1 with its decode times alone. An H.264 recording with a
         // B pyramid joined onto a VC-1 disc's put every picture of the `.mkv`
         // 63 ms further ahead of its sound than the disc's own cut has it.
+        // H.263 (a `.3gp`) is stamped and encoded the same way: 120 ms.
         depth: opts.reorder_depth.unwrap_or(
             reels
                 .iter()
                 .zip(&fits)
-                .filter(|(_, fit)| !(fit.video && matches!(src.video.codec.as_str(), "vc1" | "wmv3")))
+                .filter(|(_, fit)| !(fit.video && matches!(src.video.codec.as_str(), "vc1" | "wmv3" | "h263" | "h263p" | "h263i")))
                 .map(|(r, _)| r.src.video.has_b_frames.max(0) as i64)
                 .chain(std::iter::once(src.video.has_b_frames.max(0) as i64))
                 .max()
@@ -19715,6 +20041,7 @@ fn cut_into(
     let shaped = conformed::Shaped {
         video: &src.video,
         params: &params,
+        turn: file_turn,
         bit_rate: default_bit_rate(src),
     };
     let mut display_base: i64 = 0;
@@ -20693,6 +21020,20 @@ fn cut_into(
             crate::track_name(writer.on_a_ts, t.info.pid, t.info.stream_index),
         );
     }
+    // An .avi numbers its sound frame by frame and has no place for a time
+    // without any: what comes after one is heard that much early.
+    for t in &writer.audio {
+        if t.unsounded < 0.1 || writer.octx.format().name() != "avi" {
+            continue;
+        }
+        crate::say!(
+            "note: {:.2}s of the cut has no sound on {} -- before its first frame, or in a \
+             dropout -- and an .avi has no way to say so: its sound plays up to that much \
+             ahead of the pictures from there on. A .mkv, .mp4 or .mov keeps the time.",
+            t.unsounded,
+            crate::track_name(writer.on_a_ts, t.info.pid, t.info.stream_index),
+        );
+    }
     for t in &writer.audio {
         if t.refused == 0 {
             continue;
@@ -21303,9 +21644,6 @@ mod tests {
         writer.octx.write_trailer().unwrap();
     }
 
-    /// Stills are written a frame each only while the Ogg muxer can file
-    /// them as what they are: one more and the count of frames since the
-    /// key overflows its bits and the granule calls the still a key.
     /// A Theora record's KFGSHIFT is read and rewritten in place: bits 0-1
     /// of byte 40 and 5-7 of byte 41 of the identification header, the
     /// pixel format and reserved bits beside them left as they were.
@@ -21449,6 +21787,9 @@ mod tests {
         assert_eq!(with_theora_setup(&ident, &theirs), None);
     }
 
+    /// Stills are written a frame each only while the Ogg muxer can file
+    /// them as what they are: one more and the count of frames since the
+    /// key overflows its bits and the granule calls the still a key.
     #[test]
     fn ogg_stills_stop_short_of_a_granule_that_says_key() {
         let mut ogg = OggTheora {

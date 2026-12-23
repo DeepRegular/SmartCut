@@ -19,7 +19,7 @@ list to a finished export.
 
 ---
 
-## First: four screens, four windows
+## First: four screens, and the windows beside them
 
 The screens are laid out in the order you use them.
 
@@ -42,10 +42,12 @@ on the input screen, or the `Batch tool…` item on the menu. Its
 own process, because a queue lined up at midnight has to go on being written
 after the window it was lined up in is closed.
 
-The fourth window is the **magnifier** — a tool rather than a screen. It shows
+Two more windows are tools rather than screens. The **magnifier** shows
 part of the cut editor's picture at the recording's own pixels, holds no
 settings and no edit of its own, and closes with the editor
-([Looking closely](#looking-closely)).
+([Looking closely](#looking-closely)). **Between the clips** settles how the
+clips of a joined file meet
+([Transitions between the clips](#transitions-between-the-clips)).
 
 Each window keeps its own size and its own place. Widening the
 list window does not touch the editor's; each one comes back at the size and in
@@ -1027,7 +1029,7 @@ there.
 rebuilt immediately, and the lines below tell you what will be written:
 
 ```
-Output 00:02:44.94 (2 ranges, 1 cuts) — copied losslessly 164.94s (100%) / re-encoded 0.00s
+Output 00:02:44.94 (2 ranges, 1 cut) — copied losslessly 164.94s (100%) / re-encoded 0.00s
 copy 00:00:00.00 → 00:01:00.05 (1800 frames)
 copy 00:02:00.11 → 00:03:45.00 (3143 frames)
 ```
@@ -1132,7 +1134,7 @@ program deciding what the recording is for.
   begins, since the station's next may be hours away.
 - Data broadcasting is not a track this menu switches: it is one standing
   answer, in [the preferences](#output-settings), because it can only go into
-  a `.ts`. Left off there, it appears here as `not carried`. For a recording off a disc, a
+  a `.ts`. It appears here as `data broadcast — answered in the preferences`. For a recording off a disc, a
   menu and the text subtitles drawn with the disc's own typeface really cannot be
   carried, and say so here. So do the subtitles of a file SmartCut has no way to
   carry — SubRip, ASS, `mov_text` or WebVTT in an `.mkv` or an `.mp4`, a DVB
@@ -1312,7 +1314,7 @@ is going on to be edited further, there is no second generation of loss.
 
 **Audio that came off a disc.** Blu-ray LPCM is smart rendered, the same as AAC.
 DTS-HD and TrueHD are lossless, so no mode rebuilds a frame of either: they are
-copied whichever mode is set, boundaries and all, and SmartCut says so.
+copied whichever mode is set, boundaries and all, and the [run log](#the-run-log) says so.
 
 ### Joining the list into one file
 
@@ -1341,13 +1343,11 @@ A row that matches the master is smart-rendered exactly as it would be on its
 own. **A row that does not is decoded and written afresh to fit** — another
 size is scaled, another frame rate is converted by holding or passing over
 pictures, another sound is re-encoded. Only that row. Which rows, and why, is
-listed under the master clip on the output settings screen, and the output
-screen says it again as the run writes them:
+listed under the master clip on the output settings screen, and where the
+pictures are written afresh the output screen says it again under the picture:
 
 ```
-note: holiday.mp4 is not the shape of episode01.ts, so its pictures and its
-sound are written afresh to fit it -- frame size: 1440x1080 vs 1920x1080;
-frame rate: 29.97 vs 25; channels: 2 vs 6.
+holiday.mp4 — its pictures are not the shape of the master (episode01.ts), so every one of them is written afresh (frame size 1440x1080 → 1920x1080  /  frame rate 25 → 29.97)
 ```
 
 Where the master's sound is TrueHD or DTS, a row whose sound is another codec
@@ -1394,7 +1394,7 @@ in this window as soon as it is made. Up to 0.8.33, unless the list was on
 
 | Field | |
 |---|---|
-| **Which join** | Which join is being described. A transition belongs to the clip that gives way, so the list is every row but the last. The two thumbnails above it are the clips either side |
+| **Which join** | Which join is being described. The two thumbnails are the clips either side of it; click them to choose among all the joins in the list |
 | **Effect** | `None`, a fade through black or white, a dissolve, or a wipe or slide from any of the four sides |
 | **Duration** | Up to thirty seconds, by the slider or typed |
 | **Easing** | How fast it runs at each point of itself: twelve curves, each in In, Out, In-out or Out-in. `None` is a straight line |
@@ -1549,8 +1549,8 @@ long as the video would be. Up to 0.8.23 that time was written as silence,
 sound, as when the camera came on partway through a recorded call, the sound
 starts at the first picture, as it does in a video output. If that leaves out more
 than two seconds, the export screen says so. Where the sound begins after the
-pictures, silence is put in front of it. FLAC, DTS and a few others can hold no
-such silence; the export screen then says how late the sound starts. Choose
+pictures, silence is put in front of it. DTS, FLAC copied into a `.mka` and a few others can hold
+no such silence; the export screen then says how late the sound starts. Choose
 `Linear PCM` as the **Audio codec** for a `.wav`, which always keeps the time.
 
 It belongs to the file output. Switch to the disc tab and the recordings are
@@ -1690,6 +1690,8 @@ There is a great deal more of this in [Writing a disc](../technical/bdav.md).
 `Start export` writes the list out from the top down. Each row carries its own
 progress and result, and above them are the overall state, the elapsed time and
 the time remaining. At the end it says `4 of 4 written`.
+A row still being read when `Start export` is pressed is not written; it is named
+under the bar and again at the end.
 
 **Anything the run has to say that is not its state gets a line of its own under
 the bar** — the folder it was given a branch number for, a disc index or an image
@@ -1852,7 +1854,7 @@ carries progressive-coded frames inside a 1080i stream constantly. The same
 programme two weeks running comes back one way and then the other — and a
 single recording holds both kinds of picture anyway (two measured over a
 minute each: 31% against 69%, and 72% against 28%). Every picture carries its
-own, so they are copied together and the run says it saw the difference.
+own, so they are copied together and the [run log](#the-run-log) says the difference was seen.
 
 While the list is being written the picture follows along. When the run ends it
 **stays on the last frame encoded** rather than going back to the top.
@@ -1890,7 +1892,7 @@ back under **Recover work** ([Autosave and recovery](projects.md#autosave-and-re
 it is the program's own set of answers, and it is still in force the next time
 you start it.
 
-The six groups are the list down the left. There is no OK: every change takes
+The seven groups are the list down the left. There is no OK: every change takes
 effect as you make it.
 
 ### Windows
@@ -1984,7 +1986,7 @@ session has not seen.
 A fade turns the step in the sound into a pause. What it costs is the programme:
 that many seconds either side of every join are quieter than they were recorded.
 **It needs sound this program is writing.** Smart rendering and a whole re-encode
-both write it; a track set to be copied is copied, and the export says so. Sound
+both write it; a track set to be copied is copied, and the [run log](#the-run-log) says so. Sound
 carried through whole because re-encoding it would lose what makes it lossless —
 TrueHD, DTS-HD MA — is not faded either.
 
@@ -2025,6 +2027,17 @@ environment variable.
 The proxy and the FFmpeg log can also be set from the environment (see
 [Building](../technical/building.md)). The environment is the value each of
 them starts at; a preference settled here beats it.
+
+### Updates
+
+**Check for a new version at startup** looks up the latest release on GitHub a
+few seconds after the start. When there is a newer one, the **SmartCut** button
+at the top right gets a blue dot and its menu offers the update. Nothing is
+downloaded until you ask for it. **Check now** asks there and then.
+
+The Windows installer and portable versions, the Linux tar.gz and the AppImage
+update themselves this way. The deb is updated by APT and the Flatpak by
+`flatpak update`.
 
 ## About
 

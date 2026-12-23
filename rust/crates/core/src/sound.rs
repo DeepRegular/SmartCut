@@ -349,7 +349,10 @@ fn run(
                 || (!carried
                     && (t.sample_rate != info.sample_rate
                         || t.channels != info.channels
-                        || framing(p.src, t) != shape_framing))
+                        || framing(p.src, t) != shape_framing
+                        // Nor one whose codec's own record is another
+                        // (Vorbis of another quality), as the cut asks it.
+                        || crate::conform::sound_record_unlike(shape.src, &info, p.src, t).is_some()))
         })
     });
     // Unless the master's is lossless sound carried through as it is, which
@@ -362,17 +365,7 @@ fn run(
             if t.codec == info.codec {
                 return None;
             }
-            let why: Vec<String> = [
-                (t.codec != info.codec).then(|| format!("audio codec: {} vs {}", info.codec, t.codec)),
-                (t.sample_rate != info.sample_rate).then(|| {
-                    format!("sample rate: {} Hz vs {} Hz", info.sample_rate, t.sample_rate)
-                }),
-                (t.channels != info.channels)
-                    .then(|| format!("channels: {} vs {}", info.channels, t.channels)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let why = track_unlike(&info, t);
             (!why.is_empty()).then(|| (n, p.src, t.codec.clone(), why.join("; ")))
         });
         if let Some((n, reel, codec, why)) = found {
@@ -387,6 +380,29 @@ fn run(
         }
     }
     if unlike && setup.mode != AudioMode::Reencode {
+        // Nor is there anything to write it afresh with where no encoder
+        // here writes the master's codec (WMA Pro, Monkey's Audio): said as
+        // the picture writer says it, with the first clip that differs.
+        if ff::encoder::find(crate::audio::encoder_for(setup.target)).is_none() {
+            let found = pieces.iter().enumerate().filter(|&(n, _)| n != master).find_map(|(n, p)| {
+                let t = track_for(pieces, master, n, opts).ok()?;
+                let mut why = track_unlike(&info, t);
+                if let Some((ours, theirs)) =
+                    crate::conform::sound_record_unlike(shape.src, &info, p.src, t)
+                {
+                    why.push(format!("audio codec settings: {ours} vs {theirs}"));
+                }
+                (!why.is_empty()).then(|| (p.src, why.join("; ")))
+            });
+            if let Some((reel, why)) = found {
+                return Err(crate::cut::no_encoder_refusal(
+                    &reel.path,
+                    &shape.src.path,
+                    setup.target,
+                    &why,
+                ));
+            }
+        }
         setup.mode = AudioMode::Reencode;
         // Smart mode frames what it encodes so it can sit among the copied
         // frames; a whole re-encode has none to sit among, and into a file
@@ -709,7 +725,7 @@ fn run(
         // Each range's sound where its pictures start and end in the cut
         // with pictures, which is what that cut lays its sound from. See
         // [`on_its_pictures`].
-        let afresh = n != master && crate::conform::fit(shape.src, piece.src).video;
+        let afresh = n != master && written_afresh(shape.src, piece.src);
         let count = ranges.len();
         for (k, range) in ranges.iter_mut().enumerate() {
             // Not where a transition meets the range: the crossing's own
@@ -889,10 +905,15 @@ fn run(
         // left out, which makes the file that much shorter than the cut
         // with pictures, and that is said.
         let Some((track, ranges, windows, patches)) = prepared else {
-            crate::note_once(format!(
-                "note: {} has no sound, so its part of the join is left out of the audio file",
-                piece.src.path,
-            ));
+            let line =
+                format!("note: {} has no sound, so its part of the join is left out of the audio file", piece.src.path);
+            // And to the window.
+            if let Some(Ok(mut notes)) = opts.notes.as_deref().map(|n| n.lock()) {
+                if !notes.contains(&line) {
+                    notes.push(line.clone());
+                }
+            }
+            crate::note_once(line);
             ranges_done += piece.ranges.len();
             say(ranges_done);
             continue;
@@ -926,10 +947,17 @@ fn run(
         let mut prev: Option<i64> = None;
         // Whether this recording's pictures are written afresh on the
         // master's frames. See [`crate::cut::afresh_secs`].
-        let afresh = n != master && crate::conform::fit(shape.src, piece.src).video;
+        let afresh = n != master && written_afresh(shape.src, piece.src);
         // See `whole_adts`.
         let adts_in = gap.bare()
             && track.codec == "aac"
+            && matches!(crate::aac::of_track(piece.src, track.stream_index), Some(crate::aac::Framing::Adts(_)));
+        // See `headed` in [`take_range`]: HE-AAC, whose holes are closed up.
+        let headed = !adts_in
+            && gap.closes()
+            && recoder.is_none()
+            && track.codec == "aac"
+            && octx.format().flags().contains(ff::format::Flags::NO_TIMESTAMPS)
             && matches!(crate::aac::of_track(piece.src, track.stream_index), Some(crate::aac::Framing::Adts(_)));
         for (k, &range) in ranges.iter().enumerate() {
             let at = base + k;
@@ -1028,7 +1056,7 @@ fn run(
                 // where the last picture written stops there.
                 on_frames().map_or(range.1, |secs| range.0 + secs)
             } else {
-                shown_to(piece.src, range.1)
+                shown_to(piece.src, range.0, range.1)
             };
             // **A recording joined on, re-encoded, opens where the cut opens
             // it.** Laid end to end, its sound came after the samples the
@@ -1096,12 +1124,13 @@ fn run(
                 Clock { tb: out_tb, rate: out_rate, frame_secs: setup.frame_secs },
                 written,
                 range.0 + drift,
-                joins_at_sync && at > 0,
+                joins_at_sync && (at > 0 || gap.closes()),
                 at_out,
                 mender.as_mut(),
                 &mut gap,
                 owed,
                 adts_in,
+                headed,
                 &mut late_start,
             )?;
             closed += lost;
@@ -1155,6 +1184,15 @@ fn run(
                     // The silence before it is in the file: counted on the
                     // cut's own time, as a range after another is.
                     blank - (opens.unwrap_or(range.0) - range.0)
+                } else if joins_at_sync
+                    && gap.closes()
+                    && before.is_some()
+                    && (t - (range.0 + drift)).abs() <= HALF_A_SYNC
+                {
+                    // Opened on the nearest sync (`by_sync` in [`take_range`]),
+                    // with nothing in the file to say where: a drift, which the
+                    // next range takes back.
+                    0.0
                 } else {
                     -(t - (range.0 + drift))
                 };
@@ -1341,13 +1379,24 @@ fn on_its_pictures(
     };
     let first = src.points.first().map_or(0.0, |p| p.time);
     let from = if a > first + slack && (moved(a, from) || onto_the_next(a, from)) { from } else { a };
-    let to = if moved(b, to) && to > from { to } else { b };
+    // **Not the end on a recording whose pictures vary**: the cut holds its
+    // last picture to the range's own end there, and lays the next range
+    // from it. Taken to the next picture, every range came out up to one
+    // too long, six of them 0.12 s and thirteen 0.38 s.
+    let to = if moved(b, to) && to > from && !crate::cut::coded_length_unbounded(&src.video) { to } else { b };
     (from, to)
 }
 
-/// Where the cut with pictures puts the next range after one that ends at
-/// `b`: `b`, unless `b` falls inside the recording's last picture, which
-/// the cut shows whole.
+/// Where the cut with pictures puts the next range after one from `a` that
+/// ends at `b`: `b`, unless `b` falls inside the recording's last picture,
+/// which the cut shows whole.
+///
+/// **Or past its last picture, where the sound runs on: whole fields from
+/// the range's first picture**, as the cut counts its pictures off
+/// (`held_to_the_end` there). Counted to `b`, whole clips whose sound runs a
+/// few milliseconds past their pictures, joined on end to end, went out by up
+/// to a quarter of a frame each and all the same way: the twentieth of
+/// twenty 25p clips 0.13 to 0.19 s off the cut.
 ///
 /// **The cut lays what follows where its pictures end** (`target_start` in
 /// [`crate::cut`]), and a range ending part of the way into the last
@@ -1358,10 +1407,18 @@ fn on_its_pictures(
 /// AAC frame) ahead of where the cut has it, from the join to the end.
 ///
 /// [`sound_span`]: crate::cut::sound_span
-fn shown_to(src: &Source, b: f64) -> f64 {
+fn shown_to(src: &Source, a: f64, b: f64) -> f64 {
     let fd = src.video.frame_duration();
-    if !(fd.is_finite() && fd > 0.0 && b.is_finite()) || b >= src.duration {
+    if !(fd.is_finite() && fd > 0.0 && b.is_finite()) {
         return b;
+    }
+    let on_fields = || {
+        let first = src.points.first().map_or(a, |p| p.time.max(a));
+        let end = first + ((b - first) / (fd / 2.0)).round() * (fd / 2.0);
+        if src.video.variable_rate || end <= first || (end - b).abs() < 1e-6 { b } else { end }
+    };
+    if b >= src.duration {
+        return on_fields();
     }
     // Not on a recording whose pictures vary: there the cut holds the last
     // picture to the range's end, not for an average frame past its start
@@ -1410,7 +1467,7 @@ fn shown_to(src: &Source, b: f64) -> f64 {
         (None, Some(_)) => b,
         // The last picture, which the cut shows whole.
         (Some(s), None) if s + fd > b + slack => (s + fd).min(src.duration),
-        _ => b,
+        (_, None) => on_fields(),
     }
 }
 
@@ -2159,7 +2216,7 @@ fn take_range(
     octx: &mut ff::format::context::Output,
     clock: Clock,
     mut written: f64,
-    pick_from: f64,
+    mut pick_from: f64,
     mut need_sync: bool,
     // Where on the output a re-encoded range's first sample belongs, where
     // that is decided (see `placed` in `run`).
@@ -2175,6 +2232,15 @@ fn take_range(
     // Whether the track is ADTS-framed AAC going into a file with no clock,
     // where a broken frame is left out. See `whole_adts`.
     adts_in: bool,
+    // Whether it is such a track whose holes are closed up (HE-AAC): there
+    // only what has no ADTS header is left out, the rest of a frame whose
+    // start was lost, which went into the file as bytes no player reads and
+    // was counted as a frame of sound in the note of what was closed up. No
+    // more than that: libavformat hands whole frames over in one packet after
+    // a loss (1.2 s of them seen), and those play -- the ones behind such a
+    // rest in the same packet too (see [`frames_behind`]): left out with it,
+    // a tenth of the good sound went where one TS packet in fifty was lost.
+    headed: bool,
     // The file's first sound, where nothing of the track is laid yet.
     late_start: &mut LateStart,
 ) -> Result<(f64, Option<Opening>, f64, bool, f64)> {
@@ -2255,6 +2321,17 @@ fn take_range(
         // Whether a frame of the track has been read yet: the first says
         // whether the read reached back far enough (see `by_track`).
         let mut met = false;
+        // Where the last frame read ended. See [`knocked_together`].
+        let mut came: Option<f64> = None;
+        // **A bare `.thd` opens a range on the sync nearest its start**, on
+        // either side, as any other track opens on the nearest frame: nothing
+        // plays before a sync, and the file cannot say how long that was. A
+        // wait for the next one (up to a tenth of a second) lost at every
+        // range put twelve of them 0.5 s early, and at the first range, whose
+        // frames in front of the sync went into the file for nothing, a
+        // Blu-ray's was 93 ms early. Half that at most now, either way, and
+        // it does not add up. A file with a clock keeps the wait as silence.
+        let mut by_sync = need_sync && gap.closes();
         let again = landing > 0.0 && !tried;
         // After the seek, for the reason [`crate::input::keep_only`] gives, and
         // with the pictures, which say when the range is over where the track
@@ -2347,7 +2424,35 @@ fn take_range(
                     continue;
                 }
             };
-            let Some(pts) = packet.pts() else { continue };
+            let mut packet = packet;
+            let Some(mut pts) = packet.pts() else { continue };
+            // A sound packet of several frames stamped ahead, put back before
+            // anything here goes by its times. See [`knocked_together`].
+            if src.on_a_ts {
+                let time = |p: &ff::Packet| {
+                    p.pts().map(|q| (q as f64 * in_tb - src.start_time, p.duration() as f64 * in_tb))
+                };
+                let reach = came.unwrap_or(range.0);
+                while let Some(here) = time(&packet).filter(|&(t, dur)| dur > 0.0 && t - reach > dur / 2.0 + 1e-3) {
+                    let mut run = vec![here];
+                    run.extend(due.iter().map_while(&time));
+                    match knocked_together(came, &run) {
+                        Knocked::Unknown if run.len() == due.len() + 1 && !read_over => {
+                            read_on(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track.stream_index, src.start_time, range.1);
+                        }
+                        Knocked::Back(n, by) => {
+                            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                                crate::say!("  {n} sound frames at {:.4} stamped {by:.4} ahead together, put back", here.0);
+                            }
+                            std::iter::once(&mut packet).chain(due.iter_mut()).take(n).for_each(|p| put_back(p, by, in_tb));
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                came = time(&packet).map(|(t, dur)| t + dur);
+                pts = packet.pts().unwrap_or(pts);
+            }
             let t = pts as f64 * in_tb - src.start_time;
             if !met {
                 met = true;
@@ -2367,6 +2472,36 @@ fn take_range(
                     continue 'read;
                 }
             }
+            if std::mem::take(&mut by_sync) {
+                let sync = |p: &ff::Packet| {
+                    p.pts().filter(|_| opens_on_sync(p.data())).map(|q| q as f64 * in_tb - src.start_time)
+                };
+                let mut nearest = sync(&packet);
+                let mut n = 0;
+                while nearest.is_none_or(|s| s < pick_from) {
+                    let Some(p) = due.get(n) else {
+                        if read_over {
+                            break;
+                        }
+                        read_on(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track.stream_index, src.start_time, range.1);
+                        continue;
+                    };
+                    n += 1;
+                    if let Some(s) = sync(p) {
+                        if nearest.is_none_or(|was| (s - pick_from).abs() < (was - pick_from).abs()) {
+                            nearest = Some(s);
+                        }
+                        if s >= pick_from {
+                            break;
+                        }
+                    }
+                }
+                // Not across a dropout: opened on the last sync in front of
+                // one, a range began on half a second of removed sound.
+                if let Some(s) = nearest.filter(|&s| s < range.1 && (s - pick_from).abs() <= HALF_A_SYNC) {
+                    pick_from = s;
+                }
+            }
             // A frame that comes with no length at all, on a track whose
             // packets otherwise carry theirs: the first sound block of an
             // `ffmpeg -c copy` .mkv of a broadcast, read as the open read it.
@@ -2382,6 +2517,16 @@ fn take_range(
                 (_, Some(frame)) if frame > 0.0 => lengths.of(&packet, in_tb, frame),
                 _ => lengths.own(&packet).unwrap_or(0.0),
             };
+            // What is left of a frame whose start was lost, off the front of
+            // the whole ones behind it. See `headed`.
+            if headed {
+                if let Some(whole) = packet.data().and_then(frames_behind) {
+                    packet = with_body(&packet, &whole);
+                }
+            }
+            // As many frames as such a packet holds. See `headed`.
+            let held = if headed { packet.data().map_or(1, adts_frames) as f64 } else { 1.0 };
+            let dur = dur * held;
             // See `behind_by`. Where a Vorbis packet's own length was not
             // asked for above (a clock in samples, an Ogg file's: the stamps
             // are taken as they are), it is asked for now, once, so the parser
@@ -2456,7 +2601,7 @@ fn take_range(
             // one. `at` is where the frame is counted from.
             let whole = dur;
             let (dur, at, long) = match lengths.again(&packet) {
-                Some(own) if own > 0.0 && dur > 4.0 * own => {
+                Some(own) if own > 0.0 && dur > 4.0 * own * held => {
                     let at = t.max(range.0);
                     (((t + dur).min(range.1) - at).max(own), at, true)
                 }
@@ -2539,7 +2684,10 @@ fn take_range(
             // up, and the sound after it ran a frame early for each one,
             // where written as it is, as up to 0.9.16, it keeps its place.
             // Its header is still checked.
-            let mut broken = adts_in && reached.or(before).is_some() && packet.data().is_some_and(|d| !whole_adts(d));
+            let mut broken = reached.or(before).is_some()
+                && packet.data().is_some_and(|d| {
+                    (adts_in && !whole_adts(d)) || (headed && crate::adts::AdtsFormat::parse(d).is_none())
+                });
             let bare = packet.data().is_some_and(bare_adts);
             if adts_in && reached.or(before).is_some() && !broken && !bare {
                 if let Some(dec) = tried_on.as_mut() {
@@ -2777,6 +2925,15 @@ fn take_range(
                 continue;
             }
             let mut hole = hole_before(reached, t, dur);
+            // Vorbis's slip, however short of half a frame: its blocks are
+            // 512 and 1024 under 26 kHz, and it is an eighth of one there. Not
+            // counted, the file stated 1 % less than it plays, and the next
+            // range opened that much early (0.27 s after 30 s at 22.05 kHz).
+            if let (Some(slip), Some(end)) = (slip, reached) {
+                if hole <= 0.0 && (t - end - slip).abs() < 5e-4 {
+                    hole = t - end;
+                }
+            }
             // **A hole that is only this frame's stamp.** One frame of a
             // damaged recording stamped ahead of where it belongs, by more than
             // half a frame or by seconds, with the frame after it stamped where
@@ -2828,7 +2985,7 @@ fn take_range(
                     }
                     None => lay_from = Some(belongs),
                 }
-                laid_len += vorbis_own.or_else(|| lengths.again(&packet)).filter(|&own| own > 0.0).unwrap_or(dur);
+                laid_len += vorbis_own.or_else(|| lengths.again(&packet)).filter(|&own| own > 0.0).map_or(dur, |own| own * held);
             }
             laid_any = true;
             if hole > 0.0 && std::env::var("SMARTCUT_DEBUG").is_ok() {
@@ -2911,7 +3068,12 @@ fn take_range(
                     // Left out, but its instant is still spent, so what follows
                     // stays where the recording had it -- as the picture writer
                     // counts it.
-                    written += dur;
+                    //
+                    // **Not in a file with no clock** (a bare `.thd`), which
+                    // plays nothing for it: see `by_sync` above.
+                    if matches!(gap, Gap::Timed) {
+                        written += dur;
+                    }
                     continue;
                 }
                 need_sync = false;
@@ -2973,7 +3135,14 @@ fn take_range(
         // The middle of what was measured last, up to the holes closed up.
         let mut trail: Vec<f64> = behind_by.into_iter().collect();
         trail.sort_by(f64::total_cmp);
-        let lost = trail.get(trail.len() / 2).copied().unwrap_or(0.0).clamp(0.0, closed_holes);
+        // Or the holes themselves where the stamps are a transport stream's,
+        // which do not wander: the middle left out what was lost in a range's
+        // last second or so, 0.13 s said of 0.30.
+        let lost = if headed {
+            closed_holes
+        } else {
+            trail.get(trail.len() / 2).copied().unwrap_or(0.0).clamp(0.0, closed_holes)
+        };
         return Ok((written, first, holes, kept_owed, lost + closed_head));
     }
 }
@@ -3064,6 +3233,87 @@ fn next_starts_before(
         let after = after as f64 * track.time_base - src.start_time;
         after < before && after < end
     })
+}
+
+/// In what a clip's track differs from the master's, as far as the two say it
+/// on their face, in [`crate::conform::Mismatch::describe`]'s words.
+fn track_unlike(ours: &AudioInfo, theirs: &AudioInfo) -> Vec<String> {
+    [
+        (theirs.codec != ours.codec)
+            .then(|| format!("audio codec: {} vs {}", ours.codec, theirs.codec)),
+        (theirs.sample_rate != ours.sample_rate)
+            .then(|| format!("sample rate: {} Hz vs {} Hz", ours.sample_rate, theirs.sample_rate)),
+        (theirs.channels != ours.channels)
+            .then(|| format!("channels: {} vs {}", ours.channels, theirs.channels)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Half the longest a TrueHD or MLP stream goes between two major syncs, in
+/// seconds, and a little: 128 access units of 40 samples at 44.1 kHz are
+/// 0.116 s. See `by_sync` in [`take_range`].
+const HALF_A_SYNC: f64 = 0.06;
+
+/// The longest a run of frames stamped ahead together can be, in seconds:
+/// what one packet of a transport stream carries. Broadcasts put up to six
+/// frames of AAC in one (0.13 s); FFmpeg's muxer closes one after 0.35 s.
+const ONE_PES: f64 = 0.5;
+
+/// What [`knocked_together`] makes of a run of frames.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Knocked {
+    /// The frames given do not say yet: ask again with the next one.
+    Unknown,
+    No,
+    /// The first so many are stamped this many seconds ahead.
+    Back(usize, f64),
+}
+
+/// **Whether the first frames of `run` were stamped ahead together**: the
+/// (start, length) of a frame that does not carry on from the one before it,
+/// which ended at `reached`, and of the frames after it.
+///
+/// A transport stream states one time for a whole packet of sound, and
+/// several stations put six frames in each. One bit of it wrong, and all six
+/// are stamped ahead, each carrying on from the one before; the frame after
+/// them is where it belongs. Taken as they came, six frames past the range's
+/// end ended it (up to a whole range silent), and inside it every frame up
+/// to that time was left out as already written. The frame that steps back
+/// says where they belong: end to end up to it.
+///
+/// Not a clock that really leaps, or a dropout: nothing steps back there
+/// within [`ONE_PES`]. Nor one that steps back over sound already read. Nor a
+/// frame on its own, which `stray` in [`take_range`], and the cut's
+/// `take_audio`, know what to do with.
+pub(crate) fn knocked_together(reached: Option<f64>, run: &[(f64, f64)]) -> Knocked {
+    let (mut end, mut long) = (None::<f64>, 0.0);
+    for (n, &(t, dur)) in run.iter().enumerate() {
+        if dur <= 0.0 {
+            return Knocked::No;
+        }
+        let leeway = dur / 2.0 + 1e-3;
+        if let Some(end) = end {
+            if end - t > leeway {
+                let fits = reached.is_none_or(|r| t - long > r - leeway);
+                return if n > 1 && fits { Knocked::Back(n, end - t) } else { Knocked::No };
+            }
+            if t - end > leeway {
+                return Knocked::No;
+            }
+        }
+        end = Some(t + dur);
+        long += dur;
+    }
+    if long > ONE_PES { Knocked::No } else { Knocked::Unknown }
+}
+
+/// Take `by` seconds off a packet's times, in ticks of `tb`.
+pub(crate) fn put_back(packet: &mut ff::Packet, by: f64, tb: f64) {
+    let ticks = (by / tb).round() as i64;
+    packet.set_pts(packet.pts().map(|p| p - ticks));
+    packet.set_dts(packet.dts().map(|p| p - ticks));
 }
 
 /// When a read for a sound track's range is over by the pictures: once they
@@ -3265,7 +3515,11 @@ impl Gap {
             .clone();
         let Some((payload, secs)) = silent else { return Ok(None) };
         let count = (hole / secs).round() as usize;
-        let bytes = adts.map_or(payload.clone(), |f| f.wrap(&payload));
+        let bytes = match adts {
+            Some(f) => f.wrap(&filled_aac(&payload, next.len().saturating_sub(crate::adts::HEADER_LEN))),
+            None if id == ff::codec::Id::AAC => filled_aac(&payload, next.len()),
+            None => payload,
+        };
         for n in 0..count {
             let mut packet = ff::Packet::copy(&bytes);
             packet.set_flags(ff::packet::Flags::KEY);
@@ -3434,8 +3688,8 @@ impl LateStart {
     }
 
     /// The silent frame that goes before `next`, `secs` long as the track's
-    /// are.
-    fn frame(&self, next: &[u8], (channels, rate): (u16, u32), secs: f64) -> Option<Silent> {
+    /// are. `said`: the track's bit rate, where the recording states it.
+    fn frame(&self, next: &[u8], (channels, rate): (u16, u32), secs: f64, said: Option<usize>) -> Option<Silent> {
         use ff::codec::Id;
         if !self.makes {
             return None;
@@ -3464,6 +3718,16 @@ impl LateStart {
         if secs > long * 1.5 && secs < long * 2.5 {
             return None;
         }
+        // In a file with no clock, of about the size the track's frames are:
+        // see [`filled_aac`]. By the track's rate where it is stated, for a
+        // track whose first frame is an encoder's near-empty one.
+        let bytes = if self.timed {
+            bytes
+        } else {
+            let head = if adts.is_some() { crate::adts::HEADER_LEN } else { 0 };
+            let usual = said.map_or(0, |r| (r as f64 * long / 8.0) as usize).min(768 * usize::from(channels));
+            filled_aac(&bytes, next.len().saturating_sub(head).max(usual))
+        };
         Some((adts.map_or(bytes.clone(), |f| f.wrap(&bytes)), long))
     }
 
@@ -3487,7 +3751,7 @@ impl LateStart {
                 silent.push((vec![0; n * sample * usize::from(track.channels)], n as f64 / rate));
                 left -= n;
             }
-        } else if let Some((bytes, long)) = self.frame(next, (track.channels, track.sample_rate), secs) {
+        } else if let Some((bytes, long)) = self.frame(next, (track.channels, track.sample_rate), secs, track.bit_rate) {
             silent = vec![(bytes, long); (by / long).round() as usize];
         } else if self.timed {
             self.stamped = by;
@@ -3622,6 +3886,52 @@ fn silent_frame(
     got.into_iter().nth(middle).map(|bytes| (bytes, size as f64 / f64::from(rate)))
 }
 
+/// `raw`, a raw AAC frame of ours, brought up to about `to` bytes (never
+/// over) with fill elements, which decoders skip: `raw` itself where it is
+/// that long already, or does not close as our encoder's frames do.
+///
+/// **For a file with no clock**, whose length FFmpeg's players reckon from
+/// the bit rate at its head. A second of silent frames of a few bytes each
+/// in front of ten minutes at 192 kbit/s had them say an hour and forty
+/// minutes, and seek by that.
+pub(crate) fn filled_aac(raw: &[u8], to: usize) -> Vec<u8> {
+    // The frame closes on ID_END, three ones, and noughts up to the byte.
+    let Some(&last) = raw.last().filter(|&&b| b != 0) else { return raw.to_vec() };
+    let end = raw.len() * 8 - last.trailing_zeros() as usize;
+    let bit = |n: usize| raw[n / 8] >> (7 - n % 8) & 1;
+    if raw.len() + 2 > to || end < 3 || !(end - 3..end).all(|n| bit(n) == 1) {
+        return raw.to_vec();
+    }
+    let mut bits: Vec<u8> = (0..end - 3).map(bit).collect();
+    let mut put = |value: u32, n: u32| bits.extend((0..n).rev().map(|i| (value >> i & 1) as u8));
+    let mut left = to - raw.len();
+    while left >= 2 {
+        // ID_FIL and its count: 4 bits, or 8 more from 15 on.
+        let count = if left >= 17 { (left - 2).min(269) } else { (left - 1).min(14) };
+        put(6, 3);
+        if count >= 15 {
+            put(15, 4);
+            put(count as u32 - 14, 8);
+            left -= count + 2;
+        } else {
+            put(count as u32, 4);
+            left -= count + 1;
+        }
+        // EXT_FILL_DATA, as ISO 14496-3 spells it out.
+        put(0x10, 8);
+        (1..count).for_each(|_| put(0xA5, 8));
+    }
+    put(7, 3);
+    bits.chunks(8).map(|c| c.iter().enumerate().fold(0, |b, (i, &v)| b | v << (7 - i))).collect()
+}
+
+/// Whether the cut writes the pictures of `reel` afresh to go in beside the
+/// master's: by their shape, or because their codec's record is another. The
+/// picture writer's own answer (`fits_of` in [`crate::cut`]).
+fn written_afresh(master: &Source, reel: &Source) -> bool {
+    crate::conform::fit(master, reel).video || crate::cut::record_unlike(master, reel).is_some()
+}
+
 /// Whether a frame of a range starts before the latest one the range laid
 /// (`latest`) by more than a millisecond's rounding: a frame for instants
 /// already written, which the picture writer leaves out as clashing. One
@@ -3630,6 +3940,23 @@ fn silent_frame(
 /// rounded a fraction of one before the frame ahead of it.
 fn behind(latest: Option<f64>, t: f64) -> bool {
     latest.is_some_and(|l| t < l - 1e-3)
+}
+
+/// Whether a clock of `tb` seconds a tick counts every frame of sound at
+/// `rate` in whole ticks: every codec's frame is a multiple of 8 samples. The
+/// same rule as `whole_in_ticks` in [`crate::cut`].
+fn whole_in_ticks(tb: f64, rate: i32) -> bool {
+    let ticks = 8.0 / (tb * f64::from(rate));
+    !ticks.is_finite() || (ticks - ticks.round()).abs() < 1e-6
+}
+
+/// A frame the container calls `said`, in whole ticks of `tb`, by its `own`
+/// length or as many of it as the packet holds (HE-AAC's are two of the
+/// core's); `said` where the two do not agree to a tick. The same rule as
+/// `unrounded` in [`crate::cut`].
+fn unrounded(said: f64, own: f64, tb: f64) -> f64 {
+    let exact = own * (said / own).round();
+    if own > 0.0 && (exact - said).abs() < tb { exact } else { said }
 }
 
 /// How long a frame really lasts, where the container's clock is too coarse
@@ -3644,6 +3971,13 @@ fn behind(latest: Option<f64>, t: f64) -> bool {
 /// is taken where it rounds to what the container said, and only where the
 /// container counts more coarsely than one sample, so a transport stream or
 /// an MP4 is laid exactly as it was.
+///
+/// **Or in ticks a frame is no whole number of**, however fine: at 44.1 kHz
+/// 1024 samples are 2089.8 of a transport stream's, handed over as 2089.
+/// Summed, a range came out 9 microseconds a frame short, and every later
+/// one opened that much earlier than the cut has it, 0.1 s for every five
+/// minutes kept. The rule is `take_audio`'s in [`crate::cut`]. At 48 kHz
+/// every frame is whole ticks, and nothing changes.
 ///
 /// libavcodec answers for the codecs whose frames are all one length. FLAC,
 /// Vorbis and Opus frames are not, and it answers nought for them: the
@@ -3688,8 +4022,16 @@ impl Lengths {
     pub(crate) fn of(&mut self, packet: &ff::Packet, tb: f64, said: f64) -> f64 {
         let Some(par) = self.par.as_ref() else { return said };
         let rate = unsafe { (*par.as_ptr()).sample_rate };
-        if rate <= 0 || tb * f64::from(rate) <= 1.0 {
+        if rate <= 0 {
             return said;
+        }
+        if tb * f64::from(rate) <= 1.0 {
+            use ff::codec::Id;
+            // Not of the three [`Lengths::again`] leaves out.
+            if whole_in_ticks(tb, rate) || matches!(par.id(), Id::VORBIS | Id::TRUEHD | Id::MLP) {
+                return said;
+            }
+            return self.own(packet).map_or(said, |own| unrounded(said, own, tb));
         }
         let Some(exact) = self.own(packet) else { return said };
         if (exact - said).abs() < tb {
@@ -3730,6 +4072,10 @@ impl Lengths {
             // not a whole frame): libavcodec, with no frame size to go by,
             // answers nought, and a dropout in one was summed whole.
             ff::codec::Id::AAC => (adts_samples(data).unwrap_or(0), rate),
+            // Matroska's milliseconds are whole for it at 48 and 32 kHz; at
+            // 44.1 they hand 34.83 over as 34, and a minute of an .mkv's
+            // looked 1.4 s short, laid as silence in an `.eac3`.
+            ff::codec::Id::EAC3 => (eac3_samples(data).unwrap_or(0), rate),
             ff::codec::Id::OPUS => (opus_samples(data).unwrap_or(0), 48_000),
             ff::codec::Id::VORBIS if !self.vorbis.is_null() && !data.is_empty() => {
                 let mut flags = 0;
@@ -3833,6 +4179,28 @@ fn flac_block(data: &[u8]) -> Option<i64> {
     }
 }
 
+/// The samples in a packet of E-AC-3: of every frame of its first programme
+/// (independent, substream 0; six frames of one block each are one packet of
+/// a Blu-ray's or an MP4's), the frames that only add channels left out. An
+/// AC-3 frame in front of those is the whole of its packet.
+fn eac3_samples(data: &[u8]) -> Option<i64> {
+    let (mut at, mut samples) = (0usize, 0i64);
+    while let Some(h) = data.get(at..at + 6) {
+        if h[..2] != [0x0B, 0x77] {
+            return None;
+        }
+        if h[5] >> 3 <= 10 {
+            return (at == 0).then_some(1536);
+        }
+        if h[2] >> 6 != 1 && h[2] >> 3 & 7 == 0 {
+            let blocks = if h[4] >> 6 == 3 { 6 } else { [1, 2, 3, 6][usize::from(h[4] >> 4 & 3)] };
+            samples += 256 * blocks;
+        }
+        at += 2 * ((usize::from(h[2] & 7) << 8 | usize::from(h[3])) + 1);
+    }
+    (samples > 0).then_some(samples)
+}
+
 /// The samples in a DTS frame and the rate they are counted at, from its
 /// core header: a block count of 32 samples each, and the core's own rate,
 /// which is what the frame lasts by whatever an extension raises the rate
@@ -3909,7 +4277,12 @@ fn opening(packet: ff::Packet) -> ff::Packet {
     let Some(body) = packet.data().and_then(|d| crate::adts::with_pce(d, &pce)) else {
         return packet;
     };
-    let mut out = ff::Packet::copy(&body);
+    with_body(&packet, &body)
+}
+
+/// `packet` with `body` for its bytes.
+fn with_body(packet: &ff::Packet, body: &[u8]) -> ff::Packet {
+    let mut out = ff::Packet::copy(body);
     out.set_flags(packet.flags());
     out.set_stream(packet.stream());
     out.set_duration(packet.duration());
@@ -3925,6 +4298,60 @@ fn whole_adts(data: &[u8]) -> bool {
     crate::adts::AdtsFormat::parse(data).is_some()
         && data.len() >= 7
         && ((usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | (usize::from(data[5]) >> 5)) == data.len()
+}
+
+/// The whole ADTS frames of a packet that opens on something else, the rest
+/// of a frame whose header was lost: each that ends on another header or with
+/// the packet (two bytes of sound can read as a header), and one behind such a
+/// frame that ends on neither, the frame after it having lost its own header --
+/// unless a whole one begins inside it: then it is the one cut short, and is
+/// left out. Every run of them, not the first alone: a packet is often broken
+/// more than once, and up to 1.5 s of good sound went with the second break.
+/// `None` where it opens on a header, or holds none. See `headed` in
+/// [`take_range`].
+fn frames_behind(data: &[u8]) -> Option<Vec<u8>> {
+    if crate::adts::AdtsFormat::parse(data).is_some() {
+        return None;
+    }
+    // On another header, or on nothing more than the first bytes of one.
+    let ends = |rest: &[u8]| {
+        crate::adts::AdtsFormat::parse(rest).is_some()
+            || (rest.len() < 7 && rest.iter().zip([0xFF, 0xF0]).all(|(&b, sync)| b & sync == sync))
+    };
+    let whole = |at: usize| adts_size(&data[at..]).filter(|&size| ends(&data[at + size..]));
+    let mut kept = Vec::new();
+    let (mut at, mut follows) = (1, false);
+    while at < data.len() {
+        let size = whole(at).or_else(|| {
+            let size = adts_size(&data[at..]).filter(|_| follows)?;
+            // Runs on into a whole frame: it is the one that is cut short.
+            (at + 1..at + size).all(|n| whole(n).is_none()).then_some(size)
+        });
+        follows = size.is_some();
+        if let Some(size) = size {
+            kept.extend_from_slice(&data[at..at + size]);
+        }
+        at += size.unwrap_or(1);
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The length of the whole ADTS frame `data` opens on, where it does.
+fn adts_size(data: &[u8]) -> Option<usize> {
+    crate::adts::AdtsFormat::parse(data)?;
+    let size = (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | (usize::from(data[5]) >> 5);
+    (7..=data.len()).contains(&size).then_some(size)
+}
+
+/// How many whole ADTS frames a packet holds, one where it says nothing: more
+/// after a loss. See `headed` in [`take_range`].
+fn adts_frames(data: &[u8]) -> usize {
+    let (mut at, mut n) = (0, 0);
+    while let Some(size) = adts_size(&data[at..]) {
+        at += size;
+        n += 1;
+    }
+    n.max(1)
 }
 
 /// Whether an ADTS-framed AAC packet names its channels by a program config
@@ -4148,6 +4575,73 @@ mod tests {
     };
 
     #[test]
+    fn a_silent_frame_filled_to_size_decodes() {
+        use ffmpeg_next::codec::{context::Context, Id};
+        crate::init().unwrap();
+        for (channels, config) in [(1u16, 1u8), (2, 2), (3, 3), (6, 6)] {
+            let (raw, _) = silent_frame(Id::AAC, channels, 48_000, 0, None).unwrap();
+            let format = crate::adts::AdtsFormat {
+                mpeg2: true,
+                profile: 1,
+                sampling_index: 3,
+                channel_config: config,
+                private: false,
+                original: false,
+                home: false,
+            };
+            for to in (0..60).chain([270, 285, 286, 287, 290, 512, 700, 1500]) {
+                let filled = super::filled_aac(&raw, to);
+                assert!(filled.len() <= to.max(raw.len()) && filled.len() + 3 >= to, "{channels} {to} {}", filled.len());
+                let mut dec = Context::new_with_codec(ffmpeg_next::decoder::find(Id::AAC).unwrap()).decoder().audio().unwrap();
+                // SAFETY: set before the first packet.
+                unsafe { (*dec.as_mut_ptr()).err_recognition = ffmpeg_next::ffi::AV_EF_EXPLODE };
+                dec.send_packet(&ffmpeg_next::Packet::copy(&format.wrap(&filled))).unwrap();
+                let mut out = ffmpeg_next::frame::Audio::empty();
+                dec.receive_frame(&mut out).unwrap();
+                assert_eq!((out.samples(), out.channels()), (1024, channels));
+                assert!(out.plane::<f32>(0).iter().all(|v| v.abs() < 1e-4));
+            }
+        }
+    }
+
+    #[test]
+    fn frames_stamped_ahead_together() {
+        use super::{knocked_together, Knocked};
+        let d = 1024.0 / 48e3;
+        let run = |from: f64, n: usize| (0..n).map(move |k| (from + k as f64 * d, d));
+        let then = |a: f64, n: usize, b: f64| run(a, n).chain(run(b, 1)).collect::<Vec<_>>();
+        // Six frames 2.9 s ahead, the seventh where it belongs.
+        let six = then(12.9, 6, 10.0 + 6.0 * d);
+        let Knocked::Back(6, by) = knocked_together(Some(10.0), &six) else { panic!() };
+        assert!((by - 2.9).abs() < 1e-9);
+        assert!((0..6).all(|n| knocked_together(Some(10.0), &six[..=n]) == Knocked::Unknown));
+        // With nothing read before them, and after frames that were lost.
+        assert!(matches!(knocked_together(None, &six), Knocked::Back(6, _)));
+        assert!(matches!(knocked_together(Some(9.8), &six), Knocked::Back(6, _)));
+        // A leap that stays, one frame alone, one that goes back over sound
+        // already read, and one that leaps again.
+        assert_eq!(knocked_together(Some(10.0), &run(12.9, 40).collect::<Vec<_>>()), Knocked::No);
+        assert_eq!(knocked_together(Some(10.0), &then(12.9, 1, 10.0 + d)), Knocked::No);
+        assert_eq!(knocked_together(Some(10.0), &then(12.9, 6, 10.0)), Knocked::No);
+        assert_eq!(knocked_together(Some(10.0), &then(12.9, 6, 14.0)), Knocked::No);
+    }
+
+    #[test]
+    fn a_frame_of_no_whole_number_of_ticks() {
+        use super::{unrounded, whole_in_ticks};
+        let tb = 1.0 / 90_000.0;
+        assert!([48_000, 24_000, 16_000, 8_000].iter().all(|&r| whole_in_ticks(tb, r)));
+        assert!(whole_in_ticks(1.0 / 44_100.0, 44_100));
+        assert!([44_100, 22_050, 11_025].iter().all(|&r| !whole_in_ticks(tb, r)));
+        let own = 1024.0 / 44_100.0;
+        assert_eq!(unrounded(2089.0 * tb, own, tb), own);
+        assert_eq!(unrounded(4179.0 * tb, own, tb), 2.0 * own);
+        // 960 samples, and a frame that holds a dropout.
+        assert_eq!(unrounded(1959.0 * tb, own, tb), 1959.0 * tb);
+        assert_eq!(unrounded(90_000.0 * tb, own, tb), 1.0);
+    }
+
+    #[test]
     fn ranges_lose_the_unwritten_stretches() {
         let holes = [(10.0, 12.0), (20.0, 20.5)];
         let eps = 0.0167;
@@ -4311,28 +4805,28 @@ mod tests {
         let secs = 1024.0 / 48e3;
         // AAC takes the shape of the frame it goes before, whatever the track says.
         for (config, channels) in [(1, 1), (2, 2), (3, 3), (6, 6), (7, 8)] {
-            let (bytes, _) = late(Id::AAC, true, None).frame(&header(config, 1), (2, 48_000), secs).unwrap();
+            let (bytes, _) = late(Id::AAC, true, None).frame(&header(config, 1), (2, 48_000), secs, None).unwrap();
             assert_eq!(decoded(Id::AAC, &bytes), (channels, 3072, 0.0), "config {config}");
         }
         // Or of the file, where the frame is written again in it.
         let mut mended = late(Id::AAC, true, None);
         mended.shape = Some(6);
-        assert_eq!(decoded(Id::AAC, &mended.frame(&header(2, 1), (6, 48_000), secs).unwrap().0).0, 6);
+        assert_eq!(decoded(Id::AAC, &mended.frame(&header(2, 1), (6, 48_000), secs, None).unwrap().0).0, 6);
         // None for channels named by an element, another profile, frames of
         // twice the length, or raw AAC of a shape not known.
         let aac = late(Id::AAC, true, None);
-        assert!(aac.frame(&header(0, 1), (2, 48_000), secs).is_none());
-        assert!(aac.frame(&header(2, 0), (2, 48_000), secs).is_none());
-        assert!(aac.frame(&header(2, 1), (2, 48_000), 2.0 * secs).is_none());
-        assert!(late(Id::AAC, false, None).frame(&[0; 8], (2, 48_000), secs).is_none());
-        assert!(late(Id::AAC, false, Some((2, 48_000))).frame(&[0; 8], (2, 48_000), secs).is_some());
+        assert!(aac.frame(&header(0, 1), (2, 48_000), secs, None).is_none());
+        assert!(aac.frame(&header(2, 0), (2, 48_000), secs, None).is_none());
+        assert!(aac.frame(&header(2, 1), (2, 48_000), 2.0 * secs, None).is_none());
+        assert!(late(Id::AAC, false, None).frame(&[0; 8], (2, 48_000), secs, None).is_none());
+        assert!(late(Id::AAC, false, Some((2, 48_000))).frame(&[0; 8], (2, 48_000), secs, None).is_some());
         for (id, channels) in [(Id::AC3, 6), (Id::EAC3, 2), (Id::MP2, 2), (Id::MP3, 2)] {
-            let (bytes, long) = late(id, false, None).frame(&[], (channels, 48_000), 0.0).unwrap();
+            let (bytes, long) = late(id, false, None).frame(&[], (channels, 48_000), 0.0, None).unwrap();
             let (got, n, _) = decoded(id, &bytes);
             assert_eq!(got, i32::from(channels), "{id:?}");
             assert!(n >= 2 * (long * 48e3).round() as usize, "{id:?}");
         }
-        let (bytes, long) = late(Id::OPUS, false, None).frame(&[], (2, 48_000), 0.0).unwrap();
+        let (bytes, long) = late(Id::OPUS, false, None).frame(&[], (2, 48_000), 0.0, None).unwrap();
         assert_eq!(opus_samples(&bytes), Some(960));
         assert_eq!(long, 0.02);
         // LC 48 kHz stereo; HE-AAC said after it; a program config element.
@@ -4435,6 +4929,18 @@ mod tests {
         let mut bare = frame;
         bare[3] &= 0x3F;
         assert!(whole_adts(&bare));
+        // What `headed` keeps of a packet that opens on the rest of a frame.
+        let glued = [&frame[2..], &frame[..], &frame[..]].concat();
+        assert_eq!(super::frames_behind(&glued), Some([frame, frame].concat()));
+        assert_eq!(super::frames_behind(&glued[..glued.len() - 1]), Some(frame.to_vec()));
+        // Past a second break as well, the frame cut short there left out; and
+        // the last frame before a rest with no header kept.
+        let twice = [&glued[..glued.len() - 1], &frame[..], &frame[..]].concat();
+        assert_eq!(super::frames_behind(&twice), Some([frame, frame, frame].concat()));
+        let rest = [&glued[..], &frame[2..]].concat();
+        assert_eq!(super::frames_behind(&rest), Some([frame, frame].concat()));
+        assert_eq!(super::frames_behind(&frame), None);
+        assert_eq!(super::frames_behind(&frame[2..]), None);
         assert!(bare_adts(&bare));
         // And with one of its own (id 5 first), whose hole is not laid as
         // silence either: written as it is, not tried on the decoder.
@@ -4459,6 +4965,22 @@ mod tests {
         assert_eq!(adts_samples(&[0xFF, 0xFD, 0x90, 0x64, 0x00, 0x00, 0x00]), None);
         assert_eq!(adts_samples(&[0x21, 0x1A, 0x4C, 0x80, 0x2E, 0x7F, 0xFC]), None);
         assert_eq!(adts_samples(&[0xFF, 0xF1, 0x4C]), None);
+    }
+
+    #[test]
+    fn eac3_packet_samples() {
+        use super::eac3_samples;
+        // Four words a frame: type, substream, fscod, numblkscod, bsid.
+        let frame = |kind: u8, sub: u8, fscod: u8, blocks: u8, bsid: u8| {
+            [0x0B, 0x77, kind << 6 | sub << 3, 3, fscod << 6 | blocks << 4 | 0x04, bsid << 3, 0, 0]
+        };
+        assert_eq!(eac3_samples(&frame(0, 0, 1, 3, 16)), Some(1536));
+        assert_eq!(eac3_samples(&frame(0, 0, 3, 0, 16)), Some(1536));
+        assert_eq!(eac3_samples(&frame(0, 0, 0, 0, 16).repeat(6)), Some(1536));
+        assert_eq!(eac3_samples(&[frame(0, 0, 0, 3, 16), frame(1, 0, 0, 3, 16)].concat()), Some(1536));
+        assert_eq!(eac3_samples(&[frame(0, 0, 0, 3, 16), frame(0, 1, 0, 3, 16)].concat()), Some(1536));
+        assert_eq!(eac3_samples(&[frame(0, 0, 0, 3, 6), frame(1, 0, 0, 3, 16)].concat()), Some(1536));
+        assert_eq!(eac3_samples(&[0; 8]), None);
     }
 
     #[test]

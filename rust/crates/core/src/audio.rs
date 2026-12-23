@@ -1949,9 +1949,11 @@ impl Reencoder {
         self.convert()?;
         self.flush_resampler()?;
         self.drain(out)?;
+        let mut pad = 0;
         if !self.ready[0].is_empty() {
             if self.fixed && !self.short_last {
                 let short = self.frame_size - self.ready[0].len();
+                pad = short;
                 for ch in 0..self.channels {
                     self.ready[ch].extend(std::iter::repeat_n(0.0, short));
                 }
@@ -1965,6 +1967,25 @@ impl Reencoder {
                 // so the track ends where the recording did rather than up to
                 // a frame of silence later.
                 self.frame_size = self.ready[0].len();
+            }
+            self.drain(out)?;
+        }
+        // **An encoder with a delay and no flush keeps the last of the track.**
+        // AC-3's, E-AC-3's and MP2's packets reach their delay (256 and 481
+        // samples) short of what they were fed, and end of stream gives no
+        // more. The padding covers that where it is long enough; where not,
+        // up to 5 ms (MP2 10 ms) of the last sound was missing. One more
+        // frame of silence brings it out.
+        // SAFETY: the encoder is open; its context is read, not kept.
+        let kept_back = unsafe {
+            let c = &*self.encoder.as_ptr();
+            let flushes = c.codec.is_null()
+                || (*c.codec).capabilities & ff::ffi::AV_CODEC_CAP_DELAY as i32 != 0;
+            if self.fixed && !self.short_last && !flushes { c.initial_padding.max(0) as usize } else { 0 }
+        };
+        if kept_back > pad {
+            for ch in 0..self.channels {
+                self.ready[ch].extend(std::iter::repeat_n(0.0, self.frame_size));
             }
             self.drain(out)?;
         }
@@ -5152,5 +5173,48 @@ mod tests {
         re.take(&packet(96000), &audio, 0.0, next, Fades::NONE, Some(1.0)).unwrap();
         assert!(re.ahead.is_none());
         assert_eq!((re.laid_secs() * 48000.0).round() as i64, 49024);
+    }
+
+    /// AC-3's and MP2's encoders hold their delay back and give nothing at
+    /// end of stream: the packets still reach the last sample fed.
+    #[test]
+    fn the_last_samples_leave_an_encoder_with_no_flush() {
+        for (id, size) in [(ff::codec::Id::AC3, 1536i64), (ff::codec::Id::MP2, 1152)] {
+            for over in [0, 1, 100, 250, 400, 900] {
+                let total = 4 * size + over;
+                let mut params = ff::codec::Parameters::new();
+                // SAFETY: the parameters are this test's own.
+                unsafe {
+                    let p = &mut *params.as_mut_ptr();
+                    p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                    p.codec_id = ff::ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE;
+                    p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 as i32;
+                    p.sample_rate = 48000;
+                    ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+                }
+                let audio = AudioInfo {
+                    stream_index: 0,
+                    pid: 0,
+                    language: None,
+                    codec: "pcm_s16le".into(),
+                    sample_rate: 48000,
+                    channels: 1,
+                    bits: 16,
+                    time_base: 1.0 / 48000.0,
+                    bit_rate: None,
+                    said: None,
+                };
+                let mut re = Reencoder::new(params, id, None, &audio, 1, 48000, 128_000, None).expect("an encoder");
+                let mut p = ff::Packet::copy(&vec![1u8; 2 * total as usize]);
+                p.set_pts(Some(0));
+                p.set_duration(total);
+                re.take(&p, &audio, 0.0, (0, total), Fades::NONE, None).unwrap();
+                let mut out = Vec::new();
+                re.drain(&mut out).unwrap();
+                re.finish(&mut out).unwrap();
+                let ends = out.last().expect("packets").1 + size;
+                assert!((total..total + size).contains(&ends), "{id:?} +{over}: {ends} of {total}");
+            }
+        }
     }
 }

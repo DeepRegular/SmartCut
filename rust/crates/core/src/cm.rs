@@ -1007,6 +1007,16 @@ fn logo_blocks(
         })
         .collect();
 
+    // How late an absence may begin and still be the head's. The recording's
+    // zero is its earliest stream, which on a broadcast is the sound, and two
+    // of 150 recordings had no entry picture until more than [`EDGE`] after it
+    // (1.50 and 1.63 s): a break the recording opened in began at that
+    // picture then, was snapped to a junction seconds on, and what stood in
+    // front of the junction was left as programme.
+    let head = pictures
+        .and_then(|src| src.points.first().map(|p| p.time + src.video.frame_duration()))
+        .filter(|t| t.is_finite())
+        .map_or(EDGE, |t| t.max(EDGE));
     let mut out: Vec<Block> = logo_absent
         .iter()
         .map(|&(a, b)| {
@@ -1037,7 +1047,7 @@ fn logo_blocks(
             // At the head there is nothing before the recording to keep, so
             // the block runs from the very start rather than from the first
             // picture the logo was missing on.
-            let at_head = a <= EDGE;
+            let at_head = a <= head;
             let start = if at_head { 0.0 } else { start };
             // ...and at the tail nothing after it: an absence that runs off
             // the end is the recording having stopped inside the break, and

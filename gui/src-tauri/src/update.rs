@@ -376,17 +376,20 @@ pub fn status(app: &tauri::AppHandle) -> Status {
     Status { kind: name, current: env!("CARGO_PKG_VERSION").into(), blocked, ready }
 }
 
+/// What the window says of a folder an update cannot go into.
+fn unwritable(at: &Path, e: &std::io::Error) -> String {
+    trf!(
+        "{} に書き込めないため、自動更新できません（{}）",
+        "Cannot update automatically: {} cannot be written to ({})",
+        at.display(),
+        e
+    )
+}
+
 /// Whether files can be put in `dir` (made if it is not there), said as the
 /// reason they cannot.
 fn writable(dir: &Path) -> Result<(), String> {
-    let fail = |e: std::io::Error| {
-        trf!(
-            "{} に書き込めないため、自動更新できません（{}）",
-            "Cannot update automatically: {} cannot be written to ({})",
-            dir.parent().unwrap_or(dir).display(),
-            e
-        )
-    };
+    let fail = |e: std::io::Error| unwritable(dir.parent().unwrap_or(dir), &e);
     // Asked every time the window or 環境設定 looks: a folder made only to
     // ask is not left beside somebody's AppImage.
     //
@@ -422,6 +425,9 @@ fn writable(dir: &Path) -> Result<(), String> {
 fn swappable(k: &Kind) -> Result<(), String> {
     match k {
         Kind::LinuxTar { root } => {
+            // Renamed under the running program: the asking would make an
+            // empty folder in its old name, and leave it there.
+            std::fs::metadata(root).map_err(|e| unwritable(root, &e))?;
             static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = ASKED.fetch_add(1, Ordering::Relaxed);
             writable(&root.join(format!(".smartcut-probe-{}-{n}", std::process::id())))
@@ -614,14 +620,17 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
         // Whatever was waiting in `new` is replaced by this one.
         with_state(|s| s.staged = None);
     }
-    let path = prepare(k, &dir, &file).inspect_err(|_| {
+    let path = prepare(k, &dir, &file, &found.version).inspect_err(|_| {
         let _ = std::fs::remove_file(&file);
         // As a failed fetch leaves it (see `failed`).
         let _ = std::fs::remove_dir(&dir);
     })?;
     // Which version the unpacked folder is, for a start after a way out that
-    // could not put it in place (see `tidy`).
-    if matches!(k, Kind::LinuxTar { .. } | Kind::WindowsPortable { .. }) {
+    // could not put it in place (see `tidy`). The tar.gz's is there already
+    // (see `make_new`), unless the start of another SmartCut took it away.
+    if matches!(k, Kind::LinuxTar { .. } | Kind::WindowsPortable { .. })
+        && waiting_version(&dir) != parse_version(&found.version)
+    {
         std::fs::write(dir.join(NEW_VERSION), &found.version).map_err(|e| e.to_string())?;
     }
     with_state(|s| s.staged = Some(Staged { version: found.version.clone(), path }));
@@ -632,9 +641,14 @@ fn fetch_now(app: &tauri::AppHandle, mut progress: impl FnMut(u64, u64)) -> Resu
 /// Beside the unpacked `new` folder: the version it holds.
 const NEW_VERSION: &str = "new.version";
 
+/// The version beside `new`, where there is one to read.
+fn waiting_version(dir: &Path) -> Option<(u64, u64, u64)> {
+    std::fs::read_to_string(dir.join(NEW_VERSION)).ok().and_then(|v| parse_version(v.trim()))
+}
+
 /// Make the fetched `file` ready to put in place, and say what is to be
 /// started on the way out.
-fn prepare(k: &Kind, dir: &Path, file: &Path) -> Result<PathBuf, String> {
+fn prepare(k: &Kind, dir: &Path, file: &Path, version: &str) -> Result<PathBuf, String> {
     match k {
         Kind::WindowsSetup => Ok(file.to_path_buf()),
         Kind::AppImage { image } => {
@@ -699,18 +713,62 @@ fn prepare(k: &Kind, dir: &Path, file: &Path) -> Result<PathBuf, String> {
                     return Err(e);
                 }
             };
-            let new = dir.join("new");
-            // What was waiting there (another version) is gone with it.
-            let _ = std::fs::remove_file(dir.join(NEW_VERSION));
-            let _ = std::fs::remove_dir_all(&new);
-            if let Err(e) = std::fs::rename(&unpacking, &new) {
+            if let Err(e) = make_new(k, dir, &unpacking, version) {
                 let _ = std::fs::remove_dir_all(&unpacking);
-                return Err(e.to_string());
+                return Err(e);
             }
-            Ok(new.join(top.file_name().ok_or("no name")?))
+            Ok(dir.join("new").join(top.file_name().ok_or("no name")?))
         }
         Kind::Elsewhere(_) => Err("nothing to update".into()),
     }
+}
+
+/// `unpacking`, which holds release `version` whole, made `new`.
+fn make_new(k: &Kind, dir: &Path, unpacking: &Path, version: &str) -> Result<(), String> {
+    let tar = matches!(k, Kind::LinuxTar { .. });
+    let new = dir.join("new");
+    let noted = dir.join(NEW_VERSION);
+    // Not a release waiting there but the tree one replaced, with the user's
+    // things in it (see `tidy`, which leaves one with no version for an
+    // hour): put aside for the next start to take back. Where it cannot be
+    // moved it is not thrown away either, and this update waits.
+    if let (true, Ok(top)) = (tar, only_folder(&new)) {
+        if waiting_version(dir).is_none_or(|v| v <= current()) {
+            if let Err(e) = std::fs::rename(&top, aside(dir)) {
+                if std::fs::symlink_metadata(&top).is_ok() {
+                    return Err(unwritable(&top, &e));
+                }
+            }
+        }
+    }
+    // What was waiting there (another version) is gone with it.
+    let _ = std::fs::remove_file(&noted);
+    // Out of its name in one step before it is deleted file by file: another
+    // SmartCut on its way out may be about to put that very tree in place,
+    // and is to find it whole or not at all.
+    let going = dir.join(format!("unpack-{}-gone", std::process::id()));
+    let _ = std::fs::remove_dir_all(&going);
+    let _ = std::fs::rename(&new, &going);
+    let _ = std::fs::remove_dir_all(&going);
+    let _ = std::fs::remove_dir_all(&new);
+    // Its version first, and on the disk: a kill or a power cut after the
+    // rename left a newer release with no version beside it, which is what
+    // the tree a swap replaced looks like. A version with no `new` is only
+    // removed by the next start.
+    if tar && std::fs::symlink_metadata(&new).is_err() {
+        let wrote = std::fs::File::create(&noted).and_then(|mut f| {
+            f.write_all(version.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&noted);
+            return Err(e.to_string());
+        }
+    }
+    std::fs::rename(unpacking, &new).map_err(|e| {
+        let _ = std::fs::remove_file(&noted);
+        e.to_string()
+    })
 }
 
 /// Whether `top` is a whole SmartCut of packaging `k`.
@@ -1254,13 +1312,11 @@ pub fn tidy(app: &tauri::AppHandle) {
             // Unpacked by a session whose way out could not put it in place
             // -- another SmartCut was running out of the folder. Offered
             // again, as ready, if it is still newer than this one.
-            let version = std::fs::read_to_string(dir.join(NEW_VERSION))
-                .ok()
-                .and_then(|v| parse_version(v.trim()));
+            let version = waiting_version(&dir);
             // No version yet beside a `new` just put there: another SmartCut's
-            // `prepare` renames its unpacked tree to `new` and its fetch writes
-            // the version only after that. Left for an hour, as an unpack still
-            // going on is.
+            // fetch writes the version only after its `prepare` has made `new`
+            // (the zip's, and the tar.gz's up to 0.9.18). Left for an hour, as
+            // an unpack still going on is.
             if version.is_none() && !stale(&path, 3600) {
                 continue;
             }
@@ -1277,9 +1333,11 @@ pub fn tidy(app: &tauri::AppHandle) {
                     // tree it replaced, with the user's things still in it.
                     // Put aside as any old tree is, not thrown away. An older
                     // version too: a newer release may have been unpacked
-                    // over the folder by hand since.
-                    if let (Kind::LinuxTar { root }, Some(v), Ok(top)) = (kind(), v, only_folder(&path)) {
-                        if v <= current() {
+                    // over the folder by hand since. And one with no version
+                    // to read: the power cut can take that small file's few
+                    // bytes with it.
+                    if let (Kind::LinuxTar { root }, Ok(top)) = (kind(), only_folder(&path)) {
+                        if v.is_none_or(|v| v <= current()) {
                             let put = aside(&dir);
                             if std::fs::rename(&top, &put).is_err() {
                                 // Not thrown away with `new` either: tried
@@ -1496,6 +1554,56 @@ mod tests {
         // What clashes is left aside, not removed.
         assert_eq!(std::fs::read_to_string(old.join("docs/mine.txt")).unwrap(), "mine");
         std::fs::set_permissions(root.join("VIDEO_TS"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_tree_in_new_is_never_thrown_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("sc-upd-n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join(".smartcut-update");
+        let k = Kind::LinuxTar { root: base.join("SmartCut") };
+        let top = dir.join("new/SmartCut-x");
+        let unpacking = dir.join("unpack-1");
+        let lay = |version: Option<&str>| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::write(top.join("mine.txt"), "user").unwrap();
+            if let Some(v) = version {
+                std::fs::write(dir.join(NEW_VERSION), v).unwrap();
+            }
+            std::fs::create_dir_all(unpacking.join("SmartCut-y")).unwrap();
+        };
+        let kept = || {
+            std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with("old-") && e.path().join("mine.txt").is_file()
+            })
+        };
+        // No version, one cut short by a power cut, and this build's own.
+        for v in [None, Some(""), Some(env!("CARGO_PKG_VERSION"))] {
+            lay(v);
+            make_new(&k, &dir, &unpacking, "999.0.0").unwrap();
+            assert!(kept(), "{v:?}");
+            assert!(dir.join("new/SmartCut-y").is_dir() && !top.exists());
+            assert_eq!(waiting_version(&dir), Some((999, 0, 0)));
+        }
+        // A newer release waiting there is no user's.
+        lay(Some("998.0.0"));
+        make_new(&k, &dir, &unpacking, "999.0.0").unwrap();
+        assert!(!kept() && !top.exists());
+        assert_eq!(waiting_version(&dir), Some((999, 0, 0)));
+        // One that cannot be moved stays where it is (root can move it).
+        lay(None);
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if make_new(&k, &dir, &unpacking, "999.0.0").is_err() {
+            assert_eq!(std::fs::read_to_string(top.join("mine.txt")).unwrap(), "user");
+            assert_eq!(waiting_version(&dir), None);
+            std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            assert!(kept());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

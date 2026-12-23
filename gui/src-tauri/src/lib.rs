@@ -6560,11 +6560,29 @@ fn past_the_pictures(src: &Source, ranges: &[(f64, f64)], heard: bool) -> Vec<St
 /// ([`ClipInfo::first_point`]), so a recording whose head nobody cut is asked
 /// for from there and not from the file's start. Handed over as it stood, the
 /// line was never said: no range of the window's reaches before the pictures.
-fn sound_ahead(src: &Source, ranges: &[(f64, f64)]) -> Option<String> {
+///
+/// Asked of the one track that is written, the one in `place`
+/// ([`written_place`]): of every track, it said this of a second one the file
+/// never holds, and of a recording with none in that place, whose sound is
+/// not written at all.
+fn sound_ahead(src: &Source, ranges: &[(f64, f64)], place: usize) -> Option<String> {
     let &(from, to) = ranges.first()?;
     let head = src.points.first()?.time;
     let from = if (from - head).abs() < 1e-3 { 0.0 } else { from };
-    smartcut_core::sound_ahead_left_out(src, (from, to))
+    let mut written = src.clone();
+    written.audios = src.audios.get(place).cloned().into_iter().collect();
+    smartcut_core::sound_ahead_left_out(&written, (from, to))
+}
+
+/// Where the one track a file of sound alone is written from sits among the
+/// sound tracks of the recording it is shaped like: the first not switched
+/// off.
+fn written_place(shaped_like: &Source, dropped: &[usize]) -> usize {
+    shaped_like
+        .audios
+        .iter()
+        .position(|a| !dropped.contains(&a.stream_index))
+        .unwrap_or(shaped_like.audios.len())
 }
 
 /// Which of a recording's streams to leave out, from the two ways of naming
@@ -7088,7 +7106,7 @@ async fn export(
         let dropped = streams_to_drop(&src, drop_streams, drop_pids.clone());
         let heard = src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
         let notes = std::sync::Arc::new(Mutex::new(if sound_only {
-            sound_ahead(&src, &ranges).into_iter().collect()
+            sound_ahead(&src, &ranges, written_place(&src, &dropped)).into_iter().collect()
         } else {
             past_the_pictures(&src, &ranges, heard)
         }));
@@ -7241,7 +7259,7 @@ struct CheckClip {
     #[serde(default)]
     after: Option<Crossing>,
     /// What of this clip was left out, as `export_joined` was given it. Read
-    /// only of a join's master: see `verify_output`.
+    /// only of a join's master, or of the one recording: see `verify_output`.
     #[serde(default, rename = "dropStreams")]
     drop_streams: Option<Vec<usize>>,
     #[serde(default, rename = "dropPids")]
@@ -7488,8 +7506,25 @@ async fn verify_output(
         // master's first track left out, a clip of one track has none in the
         // output's first place, and counted in the output's order the check
         // called that track's sound off. Worked out as `export_joined` works
-        // out what it drops. A single recording needs none of it.
-        let places: Option<Vec<usize>> = master.filter(|_| sources.len() > 1).map(|m| {
+        // out what it drops. A single recording needs it where a track of its
+        // own was left out: paired by length, the one written could be held
+        // to another. Not where the cut may leave out one more that its ranges
+        // do not hear, which this list would not know of (a transport stream
+        // with more than one track kept). And always of its sound alone
+        // (`compare` is `none` of one recording for nothing else): the first
+        // of the tracks kept, whatever else there is.
+        let one = match sources.as_slice() {
+            [src] => {
+                let drop =
+                    streams_to_drop(src, clips[0].drop_streams.clone(), clips[0].drop_pids.clone());
+                let kept = src.audios.iter().filter(|a| !drop.contains(&a.stream_index)).count();
+                let alone = compare == smartcut_core::verify::Compare::Nothing;
+                let told = kept < src.audios.len() && !(src.on_a_ts && kept > 1);
+                (kept > 0 && src.audios.len() > 1 && (alone || told)).then_some(0)
+            }
+            _ => None,
+        };
+        let places: Option<Vec<usize>> = master.filter(|_| sources.len() > 1).or(one).map(|m| {
             let m = m.min(sources.len() - 1);
             let drop = streams_to_drop(
                 &sources[m],
@@ -7786,6 +7821,7 @@ async fn export_joined(
         // all of it switched off there is none in any recording's stretch.
         let dropped = streams_to_drop(reels[master].src, by_index, by_pid.clone());
         let heard = reels[master].src.audios.iter().any(|a| !dropped.contains(&a.stream_index));
+        let place = written_place(reels[master].src, &dropped);
         let notes = std::sync::Arc::new(Mutex::new({
             sources
                 .iter()
@@ -7800,7 +7836,7 @@ async fn export_joined(
                         .filter(|n| !n.trim().is_empty())
                         .unwrap_or_else(|| clip_name(&clip.path));
                     let lines: Vec<String> = if sound_only {
-                        sound_ahead(src, &clip.ranges).into_iter().collect()
+                        sound_ahead(src, &clip.ranges, place).into_iter().collect()
                     } else {
                         past_the_pictures(src, &clip.ranges, heard)
                     };

@@ -756,6 +756,29 @@ pub fn plan_range(
     let stills = crate::cut::comes_as_stills(video);
     let eps = if stills { crate::cut::on_a_picture_slack(video) } else { gap / 2.0 };
     let min_copy = opts.min_copy.unwrap_or_else(|| (2.0 * fd).max(0.5));
+    // The least a window with a whole picture in it runs. On a variable
+    // recording kept in a coarse clock -- a `.mkv` or `.webm`, in
+    // milliseconds -- two pictures a sixtieth apart are stored 16 or 17 ms
+    // apart, and the closest they come is not always the 16: held to 16.67,
+    // a range opening on the last picture before an entry point lost it.
+    //
+    // **And on a fine clock at any rate it does not divide evenly**: 23.976
+    // is 3753.75 ticks of 90 kHz and 59.94 is 1501.5, so one interval in four
+    // of a `.ts` or an MP4 at the first, and one in two at the second, is
+    // stored a fraction of a tick under a frame, and a range opening there
+    // lost its first picture the same way. By a tick, and never by more than
+    // the cutter's own slack of a bound on a picture (a thousandth of a
+    // frame). A constant recording on a coarse clock has had its bounds
+    // moved ahead of the pictures already: see [`on_the_pictures`].
+    let tick = video.time_base;
+    let coarse = tick.is_finite() && tick > gap * 0.01;
+    let whole = gap - if coarse && video.variable_rate {
+        (1.5 * tick).min(gap / 4.0)
+    } else if !coarse && tick.is_finite() && tick > 0.0 {
+        tick.min(gap * 1e-3).max(1e-9)
+    } else {
+        1e-9
+    };
 
     let finish = |mut segments: Vec<Segment>| -> RangePlan {
         for s in &mut segments {
@@ -766,6 +789,11 @@ pub fn plan_range(
             // recording, is not the empty window `retain` below is for.
             if s.frames == 0 && gap < fd {
                 s.frames = frames_in(video, points, 1.0 / gap, s.start, s.end, duration);
+            }
+            // And on a coarse clock, where that window was found wide enough
+            // for a picture and is a tick short of one by the rate.
+            if s.frames == 0 && video.variable_rate && s.end - s.start >= whole {
+                s.frames = 1;
             }
             // A still is up through any window wider than a bound's slack,
             // and that picture is what a re-encode of it writes.
@@ -852,7 +880,7 @@ pub fn plan_range(
     // Where there is none, the range simply begins at the entry point
     // instead, and the audio is anchored there with it: that is what
     // `effective_in` below reports back.
-    if body_start - t_in >= gap - 1e-9 || (stills && body_start - t_in > eps) {
+    if body_start - t_in >= whole || (stills && body_start - t_in > eps) {
         segments.push(Segment {
             kind: SegmentKind::Reencode,
             start: t_in,
@@ -1782,6 +1810,48 @@ mod tests {
         steady.closest = 0.011;
         assert!(!steady.off_the_average());
         assert_eq!(steady.least_gap(), steady.frame_duration());
+    }
+
+    /// A variable 60 in Matroska's milliseconds: the last picture before an
+    /// entry point is stored 16 ms ahead of it, and a range opening there
+    /// keeps it. Not on a clock that would tell 16 ms from a sixtieth, and
+    /// not a window with room for no picture.
+    #[test]
+    fn a_range_opening_on_the_last_picture_before_an_entry_point_keeps_it() {
+        let mut video = video();
+        video.codec = "h264".into();
+        video.field_order = 1;
+        video.time_base = 0.001;
+        video.frame_rate = 54.0;
+        video.base_rate = 60.0;
+        video.variable_rate = true;
+        let points: Vec<AccessPoint> = [0.0, 1.783, 3.55, 5.317, 7.1]
+            .iter()
+            .map(|&time| AccessPoint {
+                time,
+                lead_start: time,
+                lead_indices: Vec::new(),
+                droppable: true,
+                pos: -1,
+                measured: true,
+            })
+            .collect();
+        let from = |video: &VideoInfo, t_in: f64| {
+            let plan = plan_range(video, 9.0, &points, t_in, 7.1, &PlanOptions::default());
+            assert!(plan.segments.iter().all(|s| s.frames > 0), "{:?}", plan.segments);
+            (plan.t_in, plan.segments[0].kind)
+        };
+        assert_eq!(from(&video, 1.767), (1.767, SegmentKind::Reencode));
+        assert_eq!(from(&video, 1.766), (1.766, SegmentKind::Reencode));
+        assert_eq!(from(&video, 1.773), (1.783, SegmentKind::Copy));
+        video.time_base = 1.0 / 90_000.0;
+        assert_eq!(from(&video, 1.767), (1.783, SegmentKind::Copy));
+        // A constant 59.94 on that clock: 1501 ticks where a frame is 1501.5.
+        video.variable_rate = false;
+        (video.frame_rate, video.base_rate) = (60_000.0 / 1001.0, 60_000.0 / 1001.0);
+        let before = 1.783 - 1501.0 / 90_000.0;
+        assert_eq!(from(&video, before), (before, SegmentKind::Reencode));
+        assert_eq!(from(&video, 1.783 - 0.0160), (1.783, SegmentKind::Copy));
     }
 
     /// A screen recording declares 30 and averages 12.8: a range opened on

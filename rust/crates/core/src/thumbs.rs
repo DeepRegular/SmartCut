@@ -227,14 +227,11 @@ pub type Signature = [u8; SIG];
 /// anything finer would answer camera shake as loudly.
 fn signature(frame: &ff::frame::Video) -> [u8; SIG] {
     let (w, h) = (frame.width() as usize, frame.height() as usize);
-    let stride = frame.stride(0);
-    let data = frame.data(0);
     let mut out = [0u8; SIG];
     // Eight bits a sample whatever the picture was decoded in. See
     // [`crate::Luma8`].
     let luma = crate::Luma8::of(frame);
-    let row_bytes = if luma.bytes() { w } else { 2 * w };
-    if w == 0 || h == 0 || data.len() < (h - 1) * stride + row_bytes {
+    if !luma.holds(w, h) {
         return out;
     }
     for cy in 0..SIG_H {

@@ -112,8 +112,26 @@ A clip matches when it agrees with the master on the codec, the frame size, the
 pixel format, the frame rate, the scan, the pixel aspect, the rotation the file
 states (a phone held upright films on its side and says so) and the three colour
 fields. A clip turned otherwise than the master is written afresh the way up it is
-seen, and one a quarter turn off stands between black bars. A sound track matches when it agrees on codec, sample rate and channel
-count. Anything else is a mismatch, reported by name:
+seen, and one a quarter turn off stands between black bars.
+
+Five kinds of picture carry settings the frame size and the pixel format do not
+show, and those have to agree as well: the record of FFV1 and of Ut Video, the
+setup header of Theora, the kind of HAP (HAP and HAP Q are not one), and whether
+uncompressed pictures are stored from the top row down or from the bottom row up.
+
+A sound track matches when it agrees on codec, sample rate and channel count,
+**and on the codec's own settings where the packets do not carry them**. The
+file states those settings once, the master's, and a decoder goes by them for
+every packet: a Vorbis clip encoded at another quality, copied under the
+master's, plays as near silence or as loud noise. What is compared is the
+setup header of Vorbis; the bit depth of FLAC, ALAC and TTA, with FLAC's
+longest block and ALAC's coding parameters; the gain and channel map of Opus;
+the object type, core rate, channel configuration and frame length of AAC, and
+whether it is HE-AAC; and the block size and codec data of WMA and ADPCM.
+MPEG audio, AC-3, E-AC-3, DTS and TrueHD say it in every frame and are not
+asked. Clips from one encoder with one setting agree, and are copied.
+
+Anything else is a mismatch, reported by name:
 
 ```
 note: other.ts is not the shape of one.ts, so its pictures and its sound are

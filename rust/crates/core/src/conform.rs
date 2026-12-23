@@ -94,6 +94,9 @@ pub enum Sound {
     Codec,
     Rate,
     Channels,
+    /// The codec's own record: what its packets are decoded by and do not
+    /// carry themselves. See [`SoundRecord`].
+    Record,
 }
 
 impl What {
@@ -151,7 +154,10 @@ impl What {
             What::Aspect => "aspect",
             What::Colour => "colour",
             What::Turn => "turn",
-            What::Sound(_, Sound::Codec) => "audioCodec",
+            // The record under the codec's name: its two values are said as
+            // the codec and its settings, which is what a window has a word
+            // for.
+            What::Sound(_, Sound::Codec | Sound::Record) => "audioCodec",
             What::Sound(_, Sound::Rate) => "audioRate",
             What::Sound(_, Sound::Channels) => "audioChannels",
             What::SoundTracks => "audioTracks",
@@ -169,6 +175,7 @@ impl What {
             What::Colour => "colour",
             What::Turn => "rotation",
             What::Sound(_, Sound::Codec) => "audio codec",
+            What::Sound(_, Sound::Record) => "audio codec settings",
             What::Sound(_, Sound::Rate) => "sample rate",
             What::Sound(_, Sound::Channels) => "channels",
             What::SoundTracks => "audio tracks",
@@ -213,7 +220,404 @@ impl Fit {
 /// callers lean on: a list where every clip matches is a list that joins by
 /// copying.
 pub fn compare(master: &Source, clip: &Source) -> Vec<Mismatch> {
-    of_parts(&master.video, &master.audios, &clip.video, &clip.audios)
+    let mut out = of_parts(&master.video, &master.audios, &clip.video, &clip.audios);
+    for (nth, (m, t)) in master.audios.iter().zip(&clip.audios).enumerate() {
+        if let Some((ours, theirs)) = sound_record_unlike(master, m, clip, t) {
+            out.push(Mismatch {
+                what: What::Sound(nth, Sound::Record),
+                master: ours,
+                theirs,
+            });
+        }
+    }
+    out
+}
+
+/// **Two tracks of one codec, rate and channel count whose packets are not
+/// read by one record**, and what each of the two says; `None` where the
+/// clip's packets decode under the master's record, or where either does not
+/// say.
+///
+/// A track is declared once, with the master's record. Vorbis keeps its
+/// codebooks there and nowhere else, a set for each quality setting: a
+/// `-q:a 5` clip copied beside a `-q:a 3` one was near silence or full-scale
+/// noise, with no decoder complaining. 24 bit ALAC under a 16 bit record is
+/// noise as well, and 24 bit FLAC is refused by the decoder. Such a clip goes
+/// the way one of another sample rate does. Recordings made with one
+/// encoder's one setting have one record, and are copied as they were.
+///
+/// Opens both files, once each while they do not change, and only for the
+/// codecs of [`has_record`].
+pub(crate) fn sound_record_unlike(
+    master: &Source,
+    ours: &AudioInfo,
+    clip: &Source,
+    theirs: &AudioInfo,
+) -> Option<(String, String)> {
+    if ours.codec != theirs.codec
+        || ours.sample_rate != theirs.sample_rate
+        || ours.channels != theirs.channels
+        || !has_record(&ours.codec)
+        || (master.input.url == clip.input.url && ours.stream_index == theirs.stream_index)
+    {
+        return None;
+    }
+    let m = sound_record(&master.input, ours.stream_index)?;
+    let t = sound_record(&clip.input, theirs.stream_index)?;
+    (!t.reads_under(&m)).then(|| (m.to_string(), t.to_string()))
+}
+
+/// The codecs whose packets are not decoded by what they carry themselves
+/// alone. MPEG audio, AC-3, E-AC-3, DTS, TrueHD and LATM say all of it in
+/// every frame, and linear PCM of another width is another codec.
+fn has_record(codec: &str) -> bool {
+    codec.starts_with("adpcm_")
+        || matches!(
+            codec,
+            "aac" | "vorbis" | "opus" | "speex" | "flac" | "alac" | "tta" | "ape"
+                | "wmav1" | "wmav2" | "wmapro" | "wmavoice" | "wmalossless"
+        )
+}
+
+/// What a sound track's packets are decoded by, as far as they do not say it
+/// themselves: the part of the stream's record a decoder goes by, and none of
+/// the tags, lengths and encoder names beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SoundRecord {
+    /// AAC: the object type, the core's rate, the channel configuration and
+    /// the frame length out of the AudioSpecificConfig, `None` where the
+    /// frames are ADTS and say those themselves; and the profile the decoder
+    /// found, where it did. Not the bytes of the config: one that says there
+    /// is no SBR and one that does not mention it are the same sound.
+    Aac {
+        config: Option<Vec<u32>>,
+        profile: Option<i32>,
+    },
+    /// FLAC: bits a sample, and the longest block. A decoder takes shorter
+    /// blocks than the record promises and refuses longer ones.
+    Flac { bits: u8, block: u16 },
+    /// Everything that has to be the same: the codec's name, what of it can
+    /// be said in words, and the bytes.
+    Exact {
+        codec: &'static str,
+        said: String,
+        record: Vec<u8>,
+    },
+}
+
+impl SoundRecord {
+    /// Whether packets made for this record decode under `master`.
+    fn reads_under(&self, master: &SoundRecord) -> bool {
+        use SoundRecord::{Aac, Flac};
+        match (self, master) {
+            (Flac { bits, block }, Flac { bits: b, block: most }) => bits == b && block <= most,
+            (
+                Aac { config, profile },
+                Aac {
+                    config: c,
+                    profile: p,
+                },
+            ) => match (config, c) {
+                (Some(ours), Some(theirs)) => ours == theirs,
+                // Frames that say their own shape on one side at least. The
+                // one thing left is whether there is SBR on them, or
+                // parametric stereo: 2048 samples a frame against 1024.
+                _ => match (profile, p) {
+                    (Some(ours), Some(theirs)) => ours == theirs,
+                    _ => true,
+                },
+            },
+            (a, b) => a == b,
+        }
+    }
+
+    /// Out of a stream's parameters. `None` for one that says nothing, or
+    /// nothing this can read.
+    fn read(params: &ff::codec::Parameters) -> Option<SoundRecord> {
+        use ff::codec::Id;
+        // SAFETY: the parameters are the caller's, and the record is as long
+        // as they say it is.
+        let (extra, align, bit_rate, profile) = unsafe {
+            let p = params.as_ptr();
+            let extra: &[u8] = if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+            };
+            (extra, (*p).block_align, (*p).bit_rate, (*p).profile)
+        };
+        let exact = |codec, said: String, record: Vec<u8>| {
+            Some(SoundRecord::Exact {
+                codec,
+                said,
+                record,
+            })
+        };
+        match params.id() {
+            Id::AAC => Some(SoundRecord::Aac {
+                config: aac_config(extra),
+                // LC, HE-AAC and HE-AAC v2, the three told apart here.
+                profile: matches!(profile, 1 | 4 | 28).then_some(profile),
+            }),
+            Id::FLAC => {
+                let info = extra.strip_prefix(b"fLaC").and_then(|x| x.get(4..)).unwrap_or(extra);
+                let block = u16::from_be_bytes(info.get(2..4)?.try_into().ok()?);
+                let packed = u16::from_be_bytes(info.get(12..14)?.try_into().ok()?);
+                (block > 0).then_some(SoundRecord::Flac {
+                    bits: ((packed >> 4) & 0x1f) as u8 + 1,
+                    block,
+                })
+            }
+            // The last 24 bytes, in an atom of its own or not: the frame
+            // length, the version, the depth, the three Rice parameters and
+            // the channels. The longest run, the largest frame, the average
+            // bit rate and the sample rate after them are not decoded by.
+            Id::ALAC => {
+                let cookie = extra.get(extra.len().checked_sub(24)?..)?;
+                exact(
+                    "alac",
+                    format!("{} bit", cookie[5]),
+                    cookie[..10].to_vec(),
+                )
+            }
+            // The block sizes out of the first header and the whole of the
+            // third, the setup. Never the second, which holds the tags.
+            Id::VORBIS => {
+                let [first, _, setup] = xiph_headers(extra)?;
+                let mut record = vec![*first.get(28)?];
+                record.extend_from_slice(setup);
+                exact("vorbis", format!("setup {:08x}", fingerprint(&record)), record)
+            }
+            // The gain, and how the streams make up the channels. Not the
+            // samples to skip at the start nor the rate it was made from.
+            // Family 0 is one stream, written out the long way.
+            Id::OPUS => {
+                let head = extra.strip_prefix(b"OpusHead")?;
+                let channels = *head.get(1)?;
+                let gain = i16::from_le_bytes(head.get(8..10)?.try_into().ok()?);
+                let map = match *head.get(10)? {
+                    0 => vec![1, channels.saturating_sub(1), 0, 1][..2 + usize::from(channels.min(2))].to_vec(),
+                    _ => head.get(11..13 + usize::from(channels))?.to_vec(),
+                };
+                let mut record = gain.to_le_bytes().to_vec();
+                record.extend_from_slice(&map);
+                exact(
+                    "opus",
+                    format!("gain {:.1} dB, channel map {:08x}", f64::from(gain) / 256.0, fingerprint(&map)),
+                    record,
+                )
+            }
+            // The mode and its bitstream, the frame size, and the frames in
+            // a packet.
+            Id::SPEEX => {
+                let mut record = extra.get(40..48)?.to_vec();
+                record.extend_from_slice(extra.get(56..60)?);
+                record.extend_from_slice(extra.get(64..68)?);
+                exact("speex", format!("settings {:08x}", fingerprint(&record)), record)
+            }
+            // Not the length of the recording it states at the end.
+            Id::TTA => exact(
+                "tta",
+                format!("{} bit", extra.get(8)?),
+                extra.get(4..14)?.to_vec(),
+            ),
+            Id::APE if !extra.is_empty() => {
+                exact("ape", format!("settings {:08x}", fingerprint(extra)), extra.to_vec())
+            }
+            // The bit rate and the block are what the decoder of the first
+            // two lays its bands and its escape codes out by, as much as the
+            // two bytes of flags in the record.
+            id @ (Id::WMAV1 | Id::WMAV2) if align > 0 => {
+                let flags = extra.get(if id == Id::WMAV1 { 2..4 } else { 4..6 })?;
+                let mut record = align.to_le_bytes().to_vec();
+                record.extend_from_slice(&bit_rate.to_le_bytes());
+                record.extend_from_slice(flags);
+                exact(
+                    id.name(),
+                    format!(
+                        "{} kb/s, {align}-byte blocks, settings {:08x}",
+                        bit_rate / 1000,
+                        fingerprint(flags)
+                    ),
+                    record,
+                )
+            }
+            // Never by the bit rate for the later ones, whose decoders do not
+            // ask it: it is an average there, another for every recording,
+            // and there is no encoder to write one afresh with -- two lossless
+            // recordings of one setting would be refused. Of Pro's and
+            // Lossless's record, the depth, the speakers and the flags.
+            id @ (Id::WMAPRO | Id::WMALOSSLESS) if align > 0 => {
+                let mut read = extra.get(..6)?.to_vec();
+                read.extend_from_slice(extra.get(14..16)?);
+                let mut record = align.to_le_bytes().to_vec();
+                record.extend_from_slice(&read);
+                exact(
+                    id.name(),
+                    format!("{align}-byte blocks, settings {:08x}", fingerprint(&read)),
+                    record,
+                )
+            }
+            Id::WMAVOICE if align > 0 && !extra.is_empty() => {
+                let mut record = align.to_le_bytes().to_vec();
+                record.extend_from_slice(extra);
+                exact(
+                    "wmavoice",
+                    format!("{align}-byte blocks, settings {:08x}", fingerprint(extra)),
+                    record,
+                )
+            }
+            id if id.name().starts_with("adpcm_") && align > 0 => exact(
+                id.name(),
+                format!("{align}-byte blocks"),
+                align.to_le_bytes().to_vec(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SoundRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SoundRecord::Aac { config, profile } => {
+                let name = match profile {
+                    Some(4) => "HE-AAC",
+                    Some(28) => "HE-AAC v2",
+                    _ => "AAC",
+                };
+                match config.as_deref() {
+                    Some([object, rate, channels, short]) => write!(
+                        f,
+                        "{name} (object type {object}, core {rate}, channel configuration \
+                         {channels}, {} samples a frame)",
+                        if *short == 0 { 1024 } else { 960 }
+                    ),
+                    Some(_) => write!(f, "{name} (a configuration of its own)"),
+                    None => write!(f, "{name}"),
+                }
+            }
+            SoundRecord::Flac { bits, block } => write!(f, "flac ({bits} bit, blocks of {block})"),
+            SoundRecord::Exact { codec, said, .. } => write!(f, "{codec} ({said})"),
+        }
+    }
+}
+
+/// What an AudioSpecificConfig says of the AAC under any SBR: the object
+/// type, the rate, the channel configuration and whether frames are the
+/// short 960. SBR stated first (object type 5 or 29) is read through to the
+/// core it is on, which is what a config stating it last, or not at all,
+/// opens with. A config of another kind -- another object type, or channels
+/// laid out in the config itself -- is every byte of it.
+fn aac_config(extra: &[u8]) -> Option<Vec<u32>> {
+    let mut at = 0usize;
+    let mut bits = |n: usize| -> Option<u32> {
+        let mut out = 0;
+        for _ in 0..n {
+            out = out << 1 | u32::from(extra.get(at / 8)? >> (7 - at % 8) & 1);
+            at += 1;
+        }
+        Some(out)
+    };
+    let mut object = bits(5)?;
+    let index = bits(4)?;
+    let rate = |index: u32, bits: &mut dyn FnMut(usize) -> Option<u32>| match index {
+        15 => bits(24),
+        n => Some(*[96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+            .get(n as usize)?),
+    };
+    let core = rate(index, &mut bits)?;
+    let channels = bits(4)?;
+    if matches!(object, 5 | 29) {
+        let index = bits(4)?;
+        rate(index, &mut bits)?;
+        object = bits(5)?;
+    }
+    if !(1..=4).contains(&object) || channels == 0 {
+        return Some(extra.iter().map(|&b| u32::from(b)).collect());
+    }
+    Some(vec![object, core, channels, bits(1)?])
+}
+
+/// The three headers of a Vorbis record: laced as Matroska keeps them, or
+/// each after its length in two bytes.
+fn xiph_headers(extra: &[u8]) -> Option<[&[u8]; 3]> {
+    if extra.first() == Some(&2) {
+        let mut at = 1;
+        let mut lace = || -> Option<usize> {
+            let mut n = 0;
+            loop {
+                let b = *extra.get(at)?;
+                at += 1;
+                n += usize::from(b);
+                if b < 255 {
+                    return Some(n);
+                }
+            }
+        };
+        let (a, b) = (lace()?, lace()?);
+        let rest = extra.get(at..)?;
+        return Some([rest.get(..a)?, rest.get(a..a + b)?, rest.get(a + b..)?]);
+    }
+    let mut rest = extra;
+    let mut next = || -> Option<&[u8]> {
+        let n = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+        let packet = rest.get(2..2 + n)?;
+        rest = &rest[2 + n..];
+        Some(packet)
+    };
+    Some([next()?, next()?, next()?])
+}
+
+/// A short name for some bytes, to say two of them apart by (FNV-1a). What is
+/// compared is the bytes.
+fn fingerprint(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0x811c_9dc5, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+/// The record of one of a file's sound tracks. Kept while the file keeps its
+/// size and time of change, since a join asks it of every pair several times:
+/// the image or the folder's file, for a disc's title or a file read as
+/// several joined, each of whose opens reads megabytes.
+fn sound_record(input: &crate::input::Input, stream: usize) -> Option<SoundRecord> {
+    use std::sync::Mutex;
+    type Records = Vec<Option<SoundRecord>>;
+    type Seen = Vec<(String, Option<(u64, std::time::SystemTime)>, Records)>;
+    /// Enough for any list, and no more held than that.
+    const KEPT: usize = 256;
+    static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+    let url = input.url.as_str();
+    let identity = std::fs::metadata(&input.file)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if identity.is_some() {
+        let seen = SEEN.lock().ok()?;
+        if let Some((_, _, records)) = seen.iter().find(|(u, i, _)| u == url && *i == identity) {
+            return records.get(stream).cloned().flatten();
+        }
+    }
+    let ictx = crate::input::demux(url).ok()?;
+    let records: Records = ictx
+        .streams()
+        .map(|s| {
+            let params = s.parameters();
+            (params.medium() == ff::media::Type::Audio)
+                .then(|| SoundRecord::read(&params))
+                .flatten()
+        })
+        .collect();
+    let found = records.get(stream).cloned().flatten();
+    if identity.is_some() {
+        let mut seen = SEEN.lock().ok()?;
+        seen.retain(|(u, _, _)| u != url);
+        if seen.len() >= KEPT {
+            seen.remove(0);
+        }
+        seen.push((url.to_string(), identity, records));
+    }
+    found
 }
 
 /// What [`compare`] found, turned into what the cut will do about it.
@@ -671,6 +1075,136 @@ mod tests {
     fn the_same_shape_matches() {
         assert!(video_mismatches(&video(), &video()).is_empty());
         assert!(sound_mismatches(&[sound()], &[sound()]).is_empty());
+    }
+
+    fn record(id: ff::codec::Id, extra: &[u8], align: i32, bit_rate: i64) -> SoundRecord {
+        let mut params = ff::codec::Parameters::new();
+        // SAFETY: the parameters are this test's own, and free the record
+        // with themselves; it is padded as libav asks.
+        unsafe {
+            let p = params.as_mut_ptr();
+            (*p).codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            (*p).codec_id = id.into();
+            (*p).block_align = align;
+            (*p).bit_rate = bit_rate;
+            let buf = ff::ffi::av_mallocz(extra.len() + 64) as *mut u8;
+            std::ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
+            (*p).extradata = buf;
+            (*p).extradata_size = extra.len() as i32;
+        }
+        SoundRecord::read(&params).unwrap()
+    }
+
+    /// Vorbis is told apart by its setup and its block sizes, in either form
+    /// the record comes in, and not by its tags.
+    #[test]
+    fn a_vorbis_clip_of_another_setup_is_unlike() {
+        let first = |blocks: u8| {
+            let mut id = vec![0u8; 30];
+            id[28] = blocks;
+            id
+        };
+        let laced = |blocks: u8, tags: &[u8], setup: &[u8]| {
+            let mut out = vec![2, 30];
+            out.extend(std::iter::repeat_n(255u8, tags.len() / 255));
+            out.push((tags.len() % 255) as u8);
+            out.extend(first(blocks));
+            out.extend(tags);
+            out.extend(setup);
+            record(ff::codec::Id::VORBIS, &out, 0, 0)
+        };
+        let counted = |blocks: u8, tags: &[u8], setup: &[u8]| {
+            let mut out = Vec::new();
+            for part in [&first(blocks)[..], tags, setup] {
+                out.extend((part.len() as u16).to_be_bytes());
+                out.extend(part);
+            }
+            record(ff::codec::Id::VORBIS, &out, 0, 0)
+        };
+        let master = laced(0xb8, &[7; 600], b"books of q3");
+        assert!(laced(0xb8, &[1; 12], b"books of q3").reads_under(&master));
+        assert!(counted(0xb8, &[1; 12], b"books of q3").reads_under(&master));
+        assert!(!laced(0xb8, &[7; 600], b"books of q5").reads_under(&master));
+        assert!(!laced(0xa9, &[7; 600], b"books of q3").reads_under(&master));
+    }
+
+    /// Lossless sound by its depth; FLAC of shorter blocks than the record
+    /// promises is read, and of longer ones is not.
+    #[test]
+    fn lossless_sound_of_another_depth_is_unlike() {
+        let flac = |bits: u8, block: u16| {
+            let mut info = vec![0u8; 34];
+            info[2..4].copy_from_slice(&block.to_be_bytes());
+            info[12] = 0x02 | (bits - 1) >> 4;
+            info[13] = (bits - 1) << 4;
+            record(ff::codec::Id::FLAC, &info, 0, 0)
+        };
+        assert_eq!(flac(24, 4096), SoundRecord::Flac { bits: 24, block: 4096 });
+        assert!(flac(16, 4096).reads_under(&flac(16, 4096)));
+        assert!(flac(16, 1152).reads_under(&flac(16, 4096)));
+        assert!(!flac(16, 4096).reads_under(&flac(16, 1152)));
+        assert!(!flac(24, 4096).reads_under(&flac(16, 4096)));
+
+        let alac = |bits: u8, average: u8| {
+            let mut atom = vec![0u8; 36];
+            atom[12..16].copy_from_slice(&4096u32.to_be_bytes());
+            atom[17] = bits;
+            atom[21] = 2;
+            atom[31] = average;
+            record(ff::codec::Id::ALAC, &atom, 0, 0)
+        };
+        assert!(alac(16, 9).reads_under(&alac(16, 200)));
+        assert!(!alac(24, 9).reads_under(&alac(16, 9)));
+        let wma = |rate: i64, align: i32| {
+            record(ff::codec::Id::WMAV2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0], align, rate)
+        };
+        assert!(wma(128_000, 2973).reads_under(&wma(128_000, 2973)));
+        assert!(!wma(64_000, 1487).reads_under(&wma(128_000, 2973)));
+
+        // WMA Lossless states an average for its bit rate.
+        let lossless = |bits: u8, rate: i64| {
+            let mut extra = [0u8; 18];
+            extra[0] = bits;
+            extra[2] = 3;
+            record(ff::codec::Id::WMALOSSLESS, &extra, 13_375, rate)
+        };
+        assert!(lossless(16, 701_000).reads_under(&lossless(16, 655_000)));
+        assert!(!lossless(24, 701_000).reads_under(&lossless(16, 701_000)));
+    }
+
+    /// AAC by what the frames are decoded as, not by how the config spells
+    /// it; and a broadcast's ADTS, which says nothing here, matches.
+    #[test]
+    fn aac_is_compared_by_its_core() {
+        let aac = |extra: &[u8]| record(ff::codec::Id::AAC, extra, 0, 0);
+        // LC 48 kHz stereo: bare, and with "no SBR" said after it.
+        let lc = aac(&[0x11, 0x90]);
+        assert!(aac(&[0x11, 0x90, 0x56, 0xe5, 0x00]).reads_under(&lc));
+        // HE-AAC on a 24 kHz core: said last, not said, said first.
+        let he = aac(&[0x13, 0x10, 0x56, 0xe5, 0x98]);
+        assert!(!he.reads_under(&lc));
+        assert!(aac(&[0x13, 0x10]).reads_under(&he));
+        assert!(aac(&[0x2b, 0x11, 0x88, 0x00]).reads_under(&he));
+        // 960 samples a frame.
+        assert!(!aac(&[0x11, 0x94]).reads_under(&lc));
+        assert!(aac(&[]).reads_under(&lc));
+        assert!(lc.reads_under(&aac(&[])));
+    }
+
+    /// Opus by its gain and channel map, not by the samples it skips.
+    #[test]
+    fn opus_of_another_gain_is_unlike() {
+        let opus = |skip: u8, gain: u8, tail: &[u8]| {
+            let mut head = b"OpusHead\x01\x02".to_vec();
+            head.extend([skip, 1, 0x80, 0xbb, 0, 0, 0, gain]);
+            head.extend(tail);
+            record(ff::codec::Id::OPUS, &head, 0, 0)
+        };
+        let plain = opus(0x38, 0, &[0]);
+        assert!(opus(0, 0, &[0]).reads_under(&plain));
+        assert!(opus(0x38, 0, &[1, 1, 1, 0, 1]).reads_under(&plain));
+        assert!(!opus(0x38, 3, &[0]).reads_under(&plain));
+        assert!(!opus(0x38, 0, &[1, 2, 0, 0, 1]).reads_under(&plain));
     }
 
     /// 29.97 and 30 are not the same rate, and the tolerance that lets a

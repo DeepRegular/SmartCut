@@ -159,11 +159,12 @@ function tellHold() {
     clearTimeout(syncTimer);
     syncTimer = null;
     const state = captureEdit();
-    if (state && emit) emit("editor-state", state);
+    if (state) tell("editor-state", state);
   }
   // And a ✂ still asking the stage where OUT's picture ends (`cutting`):
   // the cross closed the page in that wait, and the cut never landed.
-  const want = owesWalk() || walkWait !== null || cutting !== null;
+  // Nor one not sent yet, behind a message still on its way (`tell`).
+  const want = owesWalk() || walkWait !== null || cutting !== null || tellBehind > 0;
   if (want !== heldClose && invoke) {
     heldClose = want;
     invoke("hold_editor_close", { hold: want }).catch((e) => jlog(`hold_editor_close: ${e}`));
@@ -7701,7 +7702,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
       clearTimeout(syncTimer);
       syncTimer = null;
       const state = captureEdit();
-      if (state && emit) emit("editor-state", state);
+      if (state) tell("editor-state", state);
     }
     // And one that has not landed in that time: it cuts nothing now (`exactEnd`), and OK on this row
     // must not wait for its answer, as where a row switch gives up on one
@@ -8760,7 +8761,7 @@ function whileCutting(p) {
     // copied or divided the row the ✂ is on without it.
     if (cutTold === null && emit && !leaving) {
       cutTold = showingLeft() ? shownId : editId;
-      emit("editor-cutting", { id: cutTold, pending: true });
+      tell("editor-cutting", { id: cutTold, pending: true });
     }
   }
   return p;
@@ -8776,26 +8777,73 @@ function cutSaid() {
   if (cutTold === null) return;
   const id = cutTold;
   cutTold = null;
-  if (!emit) return;
-  let first = null;
   if (syncTimer && !leaving) {
     clearTimeout(syncTimer);
     syncTimer = null;
     const state = captureEdit();
-    if (state) first = emit("editor-state", state);
+    if (state) tell("editor-state", state);
   }
   // Once the report is through: a row taken out of the list took no report
   // of a ✂ it no longer waited for.
-  emitAfter(first, "editor-cutting", { id, pending: false });
+  tell("editor-cutting", { id, pending: false });
 }
 
-/// Send the list `event` once `first`, the send before it, is through: two
-/// events sent in one breath can arrive the other way round (21 pairs of 150,
-/// measured). `first` may be null, for nothing to wait for.
-function emitAfter(first, event, payload) {
-  const send = () => emit(event, payload);
-  if (first) first.then(send, send);
-  else send();
+/// The last message to the list that is not through yet, or null.
+let telling = null;
+/// How many are behind it and not sent yet: the window's cross waits for
+/// them (`tellHold`), as they go with the window.
+let tellBehind = 0;
+/// Which window this is, and how many it has sent: see `tell`.
+const TOLD_BY = `${Date.now()}-${Math.random()}`;
+let toldCount = 0;
+
+/// Send the list `event` after every message before it: two events sent in
+/// one breath can arrive the other way round (21 pairs of 150, measured), and
+/// the list keeps what the later one says -- a ✂ on a variable-rate recording
+/// that took nothing is told as waiting and as over in the same moment, and
+/// the other way round the list waited on it until the window closed.
+///
+/// At once where nothing is on its way. Otherwise behind it, for a second at
+/// most each: a send that never comes back holds up nothing for good, and
+/// one that fails holds up nothing at all. Done once this one is through, or
+/// given up on; never fails.
+///
+/// Numbered (`told`), for one given up on that arrives after all, behind
+/// those sent since: the list passes it by (`overtaken` in app.js).
+function tell(event, payload) {
+  if (!emit) return Promise.resolve();
+  const told = { by: TOLD_BY, n: ++toldCount };
+  const send = () => {
+    let timer = null;
+    const late = new Promise((r) => (timer = setTimeout(r, 1000)));
+    const sent = emit(event, { ...payload, told }).catch((e) => jlog(`${event}: ${e}`));
+    return Promise.race([sent, late]).then(() => clearTimeout(timer));
+  };
+  const behind = telling;
+  const p = behind
+    ? behind.then(() => {
+        tellBehind -= 1;
+        return send();
+      })
+    : send();
+  telling = p;
+  p.then(() => {
+    if (telling === p) telling = null;
+  });
+  if (behind) {
+    tellBehind += 1;
+    if (!heldClose) tellHold();
+  }
+  return p;
+}
+
+/// Until everything told so far is through (`tell`), before the window goes:
+/// what is still in the queue goes with it. So does what was done on the
+/// timeline while it waited, whose report is still held back (`sync`).
+async function toldAll() {
+  while (telling || (syncTimer && !leaving)) {
+    await (telling || new Promise((r) => setTimeout(r, 30)));
+  }
 }
 
 /// The row a double-click in the list asked for while a row switch waits
@@ -9791,6 +9839,8 @@ function renderTracks() {
     "subtitle stream": "tracks.subtitleStream",
     // A picture track beside the one written (two video tracks in an .mp4).
     "video stream": "tracks.videoStream",
+    // A sound track in a codec libav has no name for.
+    "sound stream": "tracks.soundStream",
   };
   for (const track of dropped) {
     const li = document.createElement("li");
@@ -10072,7 +10122,7 @@ function takeFlatFound(said) {
 /// tells that one by its sentence; a flat one has none it could tell by).
 function tellFlatLanded() {
   const state = captureEdit();
-  if (state && emit) emit("editor-flat", state);
+  if (state) tell("editor-flat", state);
 }
 
 /// One of the two detections, on the menu line that asks for it.
@@ -10469,7 +10519,7 @@ function sync() {
     syncTimer = null;
     if (leaving) return;
     const state = captureEdit();
-    if (state && emit) emit("editor-state", state);
+    if (state) tell("editor-state", state);
   }, 150);
 }
 
@@ -10520,7 +10570,7 @@ el("editor-ok").addEventListener("click", async () => {
       clearTimeout(syncTimer);
       syncTimer = null;
       const left = captureEdit();
-      if (left && emit) emit("editor-state", left);
+      if (left) tell("editor-state", left);
       return;
     }
   }
@@ -10560,7 +10610,7 @@ el("editor-ok").addEventListener("click", async () => {
     clearTimeout(syncTimer);
     syncTimer = null;
     const left = captureEdit();
-    if (left && emit) emit("editor-state", left);
+    if (left) tell("editor-state", left);
     return;
   }
   // Said now rather than after the debounce, and followed by word that it
@@ -10574,8 +10624,9 @@ el("editor-ok").addEventListener("click", async () => {
   // `swapping`) the cut made on it went nowhere. Sent as the row OK waited
   // on, still owing its files (`filesDue`), which its next visit reads.
   const state = captureEdit(swapping && shownId !== null && shownId === about);
-  if (state && emit) {
-    emitAfter(emit("editor-state", state), "editor-ok", { id: state.id });
+  if (state) {
+    tell("editor-state", state);
+    tell("editor-ok", { id: state.id });
   }
   // A moment for that to cross before the window goes. The list can send a
   // row in that moment -- the same one pressed again, or another -- and the
@@ -10584,10 +10635,15 @@ el("editor-ok").addEventListener("click", async () => {
   // back to where the visit began, and the cut OK handed over was gone.
   okClosing = about;
   clearTimeout(okTimer);
-  okTimer = setTimeout(() => {
+  // Nor before it has crossed, where that takes longer (`toldAll`); a row
+  // sent in that wait still keeps the window.
+  const timer = setTimeout(async () => {
+    await toldAll();
+    if (okTimer !== timer) return;
     okTimer = null;
     invoke("close_editor");
   }, 220);
+  okTimer = timer;
 });
 
 /// The row OK was pressed on, while the window waits to close; see above.
@@ -10595,6 +10651,9 @@ let okClosing = null;
 /// The row OK was pressed on, while it waits for that row's files (above).
 let okWaiting = null;
 let okTimer = null;
+/// How many rows somebody has asked for (`pressed` in `editor-open`); see
+/// `editor-close-asked`.
+let rowsPressed = 0;
 
 /// Leave without what was done in here. The list is told to drop it -- `sync`
 /// has been reporting every cut as it happened -- and the window goes. Both
@@ -10618,12 +10677,16 @@ function cancelEdit(shown = showingLeft() ? shownId : null) {
   // not editing and nothing was put back -- the cut dropped here was written.
   // The same in a ✂'s wait (`cutSwitch`).
   const pend = walkWait && switchAsked !== null ? switchAsked : cutSwitch;
-  let back = null;
-  if (emit && pend !== null && editId !== null && editId !== pend) {
-    back = emit("editor-back", { id: editId, failed: pend });
+  if (pend !== null && editId !== null && editId !== pend) {
+    tell("editor-back", { id: editId, failed: pend });
   }
-  if (emit) emitAfter(back, "editor-cancel", { id: editId, shown });
-  setTimeout(() => invoke("close_editor"), 80);
+  tell("editor-cancel", { id: editId, shown });
+  // Not before the cancel is through: a window closed without one is a
+  // window left with OK, and the list kept the cut thrown away here.
+  setTimeout(async () => {
+    await toldAll();
+    invoke("close_editor");
+  }, 80);
 }
 
 el("editor-cancel").addEventListener("click", askCancelEdit);
@@ -10709,26 +10772,28 @@ if (listen) {
   // window goes once the walk has landed and what it moved is handed over,
   // and stays where the wait is stopped. See `owesWalk`.
   hear("editor-close-asked", async () => {
+    const pressed = rowsPressed;
     // The ✂ the cross was held for (`tellHold`), landed before what the
     // window holds is handed over.
     await cutsLanded();
     if (owesWalk() && !(await waitForWalk())) return;
-    if (leaving || okClosing !== null) return;
+    // Nor over a row double-clicked in that wait, as OK's closing gives way
+    // to one: the window went, and the row asked for last with it.
+    if (leaving || okClosing !== null || rowsPressed !== pressed) return;
     clearTimeout(syncTimer);
     syncTimer = null;
     const state = captureEdit();
-    // Through before the window is told to go (`emitAfter`), but the cross
-    // is answered even where it never is.
-    if (state && emit) {
-      const sent = emit("editor-state", state).catch(() => {});
-      await Promise.race([sent, new Promise((r) => setTimeout(r, 1000))]);
-    }
-    invoke("close_editor");
+    // Through before the window is told to go (`tell`), but the cross is
+    // answered even where it never is.
+    if (state) tell("editor-state", state);
+    await toldAll();
+    if (rowsPressed === pressed) invoke("close_editor");
   });
   hear("editor-open", async (ev) => {
     const { id, path, name, side, chapters, dropPids, plays } = ev.payload;
-    let { cm, saved } = ev.payload;
+    let { cm, saved, ranTo } = ev.payload;
     const asked = ++opensAsked;
+    if (ev.payload.pressed) rowsPressed += 1;
     // A row sent while the window waits to close after OK: somebody wants
     // to edit, so it stays. On the row OK was pressed on, what OK handed over
     // is what this visit arrives with now (the list has it as the point
@@ -10766,13 +10831,13 @@ if (listen) {
       // back about the dropped row.
       if (walkWait && switchAsked !== null && switchAsked !== id && editId === id) {
         switchAsked = null;
-        if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+        if (!leaving && ev.payload.pressed) tell("editor-stay", { id });
       }
       // The same in a ✂'s wait (`cutSwitch`, below), where the ✂ was made
       // while this row's own files were still being read after its walk.
       if (cutSwitch !== null && cutSwitch !== id && editId === id) {
         cutSwitch = null;
-        if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+        if (!leaving && ev.payload.pressed) tell("editor-stay", { id });
       }
       return;
     }
@@ -10787,7 +10852,7 @@ if (listen) {
     // as in the walk's wait above (`editor-stay`).
     if (!arriving && cutSwitch !== null && cutSwitch !== id && editId === id) {
       cutSwitch = null;
-      if (emit && !leaving && ev.payload.pressed) emit("editor-stay", { id });
+      if (!leaving && ev.payload.pressed) tell("editor-stay", { id });
     }
     // A ✂ on the row being left still asking the stage where OUT's
     // picture ends (`cutting`): this open replaced the recording under it,
@@ -10818,8 +10883,15 @@ if (listen) {
       if (showingLeft() && shownId === id) {
         const now = captureEdit();
         if (now) {
-          const { shown: _shown, walkOwed: _owed, seen: _seen, outlineEnd: _end, ...edit } = now;
+          const { shown: _shown, walkOwed: _owed, seen, outlineEnd, ...edit } = now;
           saved = edit;
+          // And the end a last cut of it runs to, which what the list sent
+          // is as much from before: 範囲外を削除 landing in that wait on a
+          // recording still being written was not run on to the end the new
+          // walk finds, and the tail grown since was written.
+          const end = Number.isFinite(seen) ? seen : outlineEnd;
+          const last = edit.cuts.reduce((m, c) => Math.max(m, c.b), -Infinity);
+          if (Number.isFinite(end) && Math.abs(last - end) <= frame() / 2) ranTo = end;
         }
       }
       if (okClosing !== null) {
@@ -10847,7 +10919,7 @@ if (listen) {
       switchAsked = null;
       if (!go) {
         // Not after キャンセル, which has said so itself (`cancelEdit`).
-        if (emit && !leaving && editId !== null && editId !== id) emit("editor-back", { id: editId, failed: id });
+        if (!leaving && editId !== null && editId !== id) tell("editor-back", { id: editId, failed: id });
         return;
       }
       // OK pressed in that wait has handed the row over and set the window
@@ -10885,7 +10957,7 @@ if (listen) {
         const state = captureEdit(waited);
         // Not once キャンセル has thrown the visit away (`leaving`): sent
         // after `editor-cancel`, the report put the dropped cut back.
-        if (state && emit && !leaving) emit("editor-state", state);
+        if (state && !leaving) tell("editor-state", state);
       }
       walkOwedSaid = false;
       opening = id;
@@ -10901,7 +10973,7 @@ if (listen) {
       walkWaived = null;
       try {
         await openPath(path, saved, side, name, chapters, dropPids, ev.payload.detected, plays,
-          Number.isFinite(ev.payload.ranTo) ? ev.payload.ranTo : undefined);
+          Number.isFinite(ranTo) ? ranTo : undefined);
       } catch (e) {
         // `openPath` has put the reason on the status line already. Being
         // sent this row again is then another attempt (`failedId`).
@@ -10922,7 +10994,7 @@ if (listen) {
           // overtook its walk -- a second double-click on it is what brings
           // it back, as it did when the window let go of its row here.
           stalledId = shownId !== null && shownId !== id && shownGen !== wholeGen ? shownId : null;
-          if (shownId !== null && shownId !== id && emit) emit("editor-back", { id: shownId, failed: id });
+          if (shownId !== null && shownId !== id) tell("editor-back", { id: shownId, failed: id });
         }
         return;
       } finally {

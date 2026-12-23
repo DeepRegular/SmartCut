@@ -50,7 +50,7 @@ encoders are the side that was chosen.
 - The **patent licences** for H.264 and HEVC (MPEG LA, Access Advance) need separate
   consideration for commercial distribution.
 
-## Four screens, four windows
+## Four screens, and the windows beside them
 
 The screens are split along the order the work goes in. TMPGEnc MPEG Smart Renderer 6,
 the reference, has the same shape — including **the cut editor being a window of its

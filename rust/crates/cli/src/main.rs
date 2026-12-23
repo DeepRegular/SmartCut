@@ -283,18 +283,6 @@ fn list_disc(input: &str, disc: &smartcut_core::disc::Disc) {
     tell!("\nname one with --title N to open it");
 }
 
-/// [`check_output_placed`], for a file of sound alone joined with
-/// transitions: `after[n]` is what follows piece `n`. See
-/// `verify::check_crossed`.
-fn check_output_crossed(
-    out: &str,
-    pieces: &[smartcut_core::verify::Piece],
-    after: &[smartcut_core::transition::Transition],
-    compare: smartcut_core::verify::Compare,
-) -> Result<()> {
-    check_output_placed(out, pieces, after, None, compare)
-}
-
 /// Read the written cut back and say what came of it. A cut that does not
 /// match ends the run in an error, so a script can tell. `after[n]` is what
 /// follows piece `n`, and `places` where the output's sound tracks sit among
@@ -3012,7 +3000,10 @@ fn run() -> Result<()> {
     // And where the pictures begin well after the sound (a webcam turned on
     // minutes into a recorded call), of whichever track.
     if sound_only {
-        if let Some(line) = ranges.first().and_then(|&r| smartcut_core::sound_ahead_left_out(&src, r)) {
+        // Of the track that is written, which is known here where the first
+        // recording is the one the output is shaped like.
+        let place = (master == 0).then(|| written_place(&src, &drop_streams));
+        if let Some(line) = ranges.first().and_then(|&r| sound_ahead(&src, r, place)) {
             smartcut_core::say!("{line}");
         }
     } else if let Some(first) = src.points.first().map(|p| p.time).filter(|_| !past) {
@@ -3838,7 +3829,14 @@ fn run() -> Result<()> {
             }
         }
         if sound_only {
-            if let Some(line) = smartcut_core::sound_ahead_left_out(&also, (0.0, also.duration)) {
+            // The track in the place of the one the master gives, as
+            // `sound::track_for` pairs them -- where the master is open yet.
+            let place = match master {
+                0 => Some(written_place(&src, &drop_streams)),
+                n if n == joined_src.len() + 1 => Some(written_place(&also, &drop_streams)),
+                n => joined_src.get(n - 1).map(|m| written_place(m, &drop_streams)),
+            };
+            if let Some(line) = sound_ahead(&also, (0.0, also.duration), place) {
                 smartcut_core::say!("{line}");
             }
         }
@@ -3904,6 +3902,16 @@ fn run() -> Result<()> {
         if let Some(last) = pieces.last_mut() {
             last.after = Default::default();
         }
+        // Where the track written sits among the master's, for `--verify`,
+        // as the cut with pictures tells it (`sound_places`, below). Only
+        // where `--drop-stream` took the tracks ahead of it: a recording
+        // joined on with fewer tracks has none in that place, and held to its
+        // first one the sound was called OFF. And of one recording with more
+        // tracks than the one written, first or not: paired by length, sound
+        // missing at the head passed for another track's late start.
+        let place = written_place(shaped_like, &drop_streams);
+        let several = joined_src.is_empty() && src.audios.len() > 1;
+        let sound_place = (place > 0 || several).then_some([place]);
         let written = smartcut_core::sound::write(
             &pieces,
             master,
@@ -3934,7 +3942,8 @@ fn run() -> Result<()> {
             for (s, r) in joined_src.iter().zip(&whole) {
                 pieces.push(smartcut_core::verify::Piece { src: s, ranges: r, plans: &[] });
             }
-            check_output_crossed(&out, &pieces, &after, smartcut_core::verify::Compare::Nothing)?;
+            let places = sound_place.as_ref().map(|p| p.as_slice());
+            check_output_placed(&out, &pieces, &after, places, smartcut_core::verify::Compare::Nothing)?;
         }
         return Ok(());
     }
@@ -4118,10 +4127,22 @@ fn run() -> Result<()> {
     // On the pictures rather than the times asked for: see `shown_at`.
     let on_picture = |t: f64| shown_at(&src, t);
     // A recording of another shape than the master's is written afresh on
-    // the master's frames: see `kept_length`.
+    // the master's frames: see `kept_length`. Asked of each recording once:
+    // it is asked for every range and every chapter, and the records are read
+    // off the two files opened anew.
+    let answers = std::cell::RefCell::new(Vec::<(*const smartcut_core::Source, bool)>::new());
     let afresh = |s: &smartcut_core::Source| {
-        (reels.len() > 1 && smartcut_core::conform::fit(shaped_like, s).video)
-            .then(|| shaped_like.video.frame_duration())
+        if reels.len() < 2 {
+            return None;
+        }
+        let known = answers.borrow().iter().find(|(one, _)| std::ptr::eq(*one, s)).map(|(_, a)| *a);
+        let written = known.unwrap_or_else(|| {
+            let a = smartcut_core::conform::fit(shaped_like, s).video
+                || smartcut_core::record_unlike(shaped_like, s).is_some();
+            answers.borrow_mut().push((std::ptr::from_ref(s), a));
+            a
+        });
+        written.then(|| shaped_like.video.frame_duration())
     };
     let mut marks = Vec::new();
     let mut chapters = Vec::new();
@@ -4732,6 +4753,33 @@ fn past_the_pictures(src: &smartcut_core::Source, ranges: &[(f64, f64)], heard: 
     smartcut_core::ranges_past_the_pictures(&unheard, ranges)
 }
 
+/// Where the one track a file of sound alone is written from sits among the
+/// sound tracks of the recording it is shaped like: the first that
+/// `--drop-stream` leaves (`sound::track_of`).
+fn written_place(shaped_like: &smartcut_core::Source, drop_streams: &[usize]) -> usize {
+    shaped_like
+        .audios
+        .iter()
+        .position(|a| !drop_streams.contains(&a.stream_index))
+        .unwrap_or(shaped_like.audios.len())
+}
+
+/// [`smartcut_core::sound_ahead_left_out`] of the track in `place`, or of any
+/// of them where the place is not known yet. Asked of every track, it said
+/// "the sound before it is left out" of a second track the file never holds;
+/// and of a recording with no sound at all, joined on and passed over, that
+/// its sound was written.
+fn sound_ahead(src: &smartcut_core::Source, range: (f64, f64), place: Option<usize>) -> Option<String> {
+    let mut written = src.clone();
+    if let Some(place) = place {
+        written.audios = src.audios.get(place).cloned().into_iter().collect();
+    }
+    if written.audios.is_empty() {
+        return None;
+    }
+    smartcut_core::sound_ahead_left_out(&written, range)
+}
+
 /// A number that names no track that can be dropped would drop nothing,
 /// and the run would go ahead as though it had been obeyed. `shaped_like` is
 /// the recording the output is shaped like, whose numbers these are.
@@ -4740,6 +4788,9 @@ fn drop_streams_named(shaped_like: &smartcut_core::Source, drop_streams: &[usize
         shaped_like.audios.iter().any(|a| a.stream_index == n)
             || shaped_like.captions.iter().any(|c| c.stream_index == n)
             || shaped_like.graphics.iter().any(|g| g.stream_index == n)
+            // Left out already, being of a codec libav does not know. Naming
+            // it was the only way round until 0.9.18, which stopped at it.
+            || shaped_like.dropped.iter().any(|d| d.what == "sound stream" && d.stream_index == n)
     };
     // The reason in brackets only where the number is the pictures': said of
     // every number, `--drop-stream 9` on a file of three streams, or the
