@@ -1,6 +1,6 @@
 [package]
 name = "gui"
-version = "0.9.19"
+version = "0.9.20"
 description = "SmartCut"
 edition = "2021"
 
