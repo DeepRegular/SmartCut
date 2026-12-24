@@ -9968,7 +9968,8 @@ def engine_refusal_row_language(cfg, t):
             said = {}
             for lang in ("ja", "en", "ja"):
                 _set_lang(app, lang)
-                wait_for("row 2 refused", lambda: "twice.mpg" in line() and (
+                # Its own path is in the tooltip only (see `refusal_in_rows_0921`).
+                wait_for("row 2 refused", lambda: "twice.mpg" not in line() and (
                     "不連続" in line() or "starts again" in line()), 120, 0.5)
                 said.setdefault(lang, []).append(line())
             _set_lang(app, "auto")
@@ -37780,6 +37781,60 @@ def clock_sent_76(cfg, t):
 
 EXTRA.append(clock_sent_76)
 # -- end of p2gui 76 --
+
+
+def refusal_in_rows_0921(cfg, t):
+    """A refusal on a row says its reason where the row can show it, not the
+    path the engine's sentence begins with; the whole of it is the tooltip.
+      (j) a join onto a TrueHD master, in the 出力 list: both rows;
+      (o) a file with no pictures, in the clip list."""
+    d = os.path.join(cfg.work, "refusal_0921", "a folder of some length to be cut off")
+    os.makedirs(d, exist_ok=True)
+    v, hd, snd = (os.path.join(d, n) for n in ("n.mp4", "hd.mkv", "sound only.mkv"))
+    ff = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error"]
+    pic = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6", "-f", "lavfi", "-i", "sine=r=48000:d=6"]
+    subprocess.run(ff + pic + ["-c:v", "libx264", "-g", "30", "-c:a", "aac", "-ac", "2", v], check=True)
+    subprocess.run(ff + ["-i", v, "-c:v", "copy", "-c:a", "truehd", "-strict", "-2", hd], check=True)
+    subprocess.run(ff + ["-i", v, "-vn", "-c:a", "flac", snd], check=True)
+    was = cfg.lang
+    want = {"ja": ("音声の形式が基準クリップと違う", "映像が入っていません"),
+            "en": ("The sound is unlike the master", "no video stream")}
+    try:
+        for lang in ("ja_JP.UTF-8", "en_US.UTF-8"):
+            cfg.lang, tag = lang, lang[:2]
+            with App(cfg, f"refusal_in_rows_0921{tag}", [{"path": hd}, {"path": v}],
+                     {"joinAll": True, "master": 0}) as app:
+                app.to_list()
+                # By what is not there: `_walked` looks for the Japanese word.
+                wait_for("the rows' reads", lambda: app.s.js(
+                    "const r = [...document.querySelectorAll('#cliplist > li .sub')];"
+                    " return r.length === 2 && r.every((e) => !e.textContent.includes('/'));"), 60, 0.5)
+                time.sleep(2.0)
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(1.0)
+                app.s.click("#run-export")
+                got = wait_for("the refusal", lambda: app.s.js(
+                    "const n = [...document.querySelectorAll('#out-list > li.error .note')];"
+                    " return n.length === 2 ? n.map((x) => [x.textContent, x.title]) : null;"), 30, 0.3)
+                if os.environ.get("GUITEST_SHOT"):
+                    subprocess.run(["scrot", "-o", f"{os.environ['GUITEST_SHOT']}_{tag}j.png"], env=app.env, check=False)
+            t.check(f"0921j {tag}: a join refused says why first, and names files without their folders",
+                    all(x.startswith(want[tag][0]) and d not in x and "n.mp4" in x and d in full for x, full in got), f"{got}")
+            with App(cfg, f"refusal_in_rows_0921{tag}o", [{"path": v}, {"path": snd}]) as app:
+                app.to_list()
+                got = wait_for("the red row", lambda: app.s.js(
+                    "const e = document.querySelector('#cliplist > li.bad .sub');"
+                    " return e ? [e.textContent, e.title] : null;"), 30, 0.3)
+                time.sleep(1.0)
+                if os.environ.get("GUITEST_SHOT"):
+                    subprocess.run(["scrot", "-o", f"{os.environ['GUITEST_SHOT']}_{tag}o.png"], env=app.env, check=False)
+            t.check(f"0921o {tag}: a row that would not open says why first, without the file's folder",
+                    got[0].startswith(want[tag][1]) and "/" not in got[0] and d in got[1], f"{got}")
+    finally:
+        cfg.lang = was
+
+
+SCENARIOS.append(refusal_in_rows_0921)
 
 
 if __name__ == "__main__":

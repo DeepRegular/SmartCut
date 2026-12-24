@@ -1611,11 +1611,11 @@ const CATALOG = {
     "engine.soundUnlike": "{what}: 基準クリップ {master}、このクリップ {theirs}",
     "engine.soundRecord": "音声コーデックの設定",
     "engine.joinNoEncoder":
-      "{reel} は、このままでは基準クリップ {master} に結合できません。音声の形式が違いますが（{why}）、" +
+      "音声の形式が基準クリップと違うため、{reel} を {master} に結合できません（{why}）。" +
       "SmartCut は基準クリップの形式（{codec}）の音声を作れないので、再エンコードしてそろえることもできません。" +
       "出力設定の「音声」を「すべて再エンコード」にして「音声コーデック」を選ぶか、基準クリップの「トラック」でこの音声を外してください",
     "engine.joinCarried":
-      "{reel} は、このままでは基準クリップ {master} に結合できません。音声の形式が違いますが（{why}）、" +
+      "音声の形式が基準クリップと違うため、{reel} を {master} に結合できません（{why}）。" +
       "基準クリップの音声（{codec}）はそのままコピーするしかない形式なので、再エンコードしてそろえることもできません。" +
       "{swap}出力設定の「音声」を「すべて再エンコード」にして「音声コーデック」を選んでください",
     "engine.joinCarriedSwap": "基準クリップを {reel} に変えるか、",
@@ -3185,12 +3185,12 @@ const CATALOG = {
     "engine.soundUnlike": "{what}: {master} vs {theirs}",
     "engine.soundRecord": "audio codec settings",
     "engine.joinNoEncoder":
-      "{reel} cannot be joined onto the master clip {master} as it stands: its sound is not the shape of the master's " +
-      "({why}), and SmartCut cannot write {codec} sound, so it could not be re-encoded to fit. Set " +
+      "The sound is unlike the master clip's: {reel} cannot be joined onto {master} as it stands ({why}). " +
+      "SmartCut cannot write {codec} sound, so it could not be re-encoded to fit. Set " +
       "\"Audio\" to \"Re-encode everything\" on the output settings screen and choose an \"Audio codec\", or switch this sound off under \"Tracks\" on the master clip",
     "engine.joinCarried":
-      "{reel} cannot be joined onto the master clip {master} as it stands: its sound is not the shape of the master's " +
-      "({why}), and the master's {codec} sound can only be copied as it is, so nothing can be re-encoded to fit it. " +
+      "The sound is unlike the master clip's: {reel} cannot be joined onto {master} as it stands ({why}). " +
+      "The master's {codec} sound can only be copied as it is, so nothing can be re-encoded to fit it. " +
       "{swap} \"Audio\" to \"Re-encode everything\" on the output settings screen and choose an \"Audio codec\"",
     "engine.joinCarriedSwap": "Make {reel} the master clip instead, or set",
     "engine.joinCarriedOnly": "Set",

@@ -262,6 +262,20 @@ These only surfaced on real material:
   output is relative to the *video stream's* `start_time`. In broadcast recordings
   audio starts first, so the two differ by 0.346 s. A correction was added.
 
+### Two cuts that should be alike can differ in their H.264 seams
+
+**x264 lets memory it never wrote decide a few bits.** In core 164 the assembly of its macroblock
+tree works eight macroblocks at a time and takes in what lies past the end of a row, so a picture
+whose width is not a multiple of 128 (1440, 720 and 704 are not; 1920, 1280 and 640 are) is
+encoded slightly differently with whatever was in the heap. Run again, one build writes the same
+bytes; a build whose heap is laid out otherwise may not. With `asm` or `mbtree` off, x264 on its
+own writes one result every time. The quality does not depend on it: over eight fills of the heap,
+two seconds of 720x480 at 1 Mbit/s came out between 41.71 and 41.86 dB.
+
+So two builds are compared with the heap filled alike, by running both under
+`MALLOC_PERTURB_=165` (glibc). Without it, 19 seam packets of one cut differed between 0.9.19 and
+0.9.20; with it, that cut is byte-identical under every value tried. MPEG-2 seams do not vary.
+
 ## Known limitations
 
 - **A damaged recording loses the pictures inside the damage, and not the cut.** A

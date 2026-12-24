@@ -78,6 +78,32 @@ function copyNo(clip) {
 /// nothing". See `startRename`.
 const clipName = (clip) => clip.renamed || clip.name;
 
+/// What went wrong with a row, for the one short line the row has for it:
+/// the reason where it can be seen.
+///
+/// The engine names a file by its whole path and most of its sentences begin
+/// with it, so a line cut short at some twenty characters showed the path
+/// and nothing of the reason. The row's own recording is left out at the
+/// front -- the row is already called by it -- and every other file goes by
+/// its name. The sentence in full, paths and all, is for the tooltip.
+function rowSays(text, clip) {
+  let said = engineSays(text);
+  if (clip && said.startsWith(clip.path)) {
+    const rest = said.slice(clip.path.length).replace(/^(?:: | には、?| は、?| )/, "");
+    if (rest) said = rest;
+  }
+  const dirs = new Set([...clips.map((c) => dirOf(c.path)), withSep(outDir() || "")]);
+  // The deeper folder first: taken after the one it is in, its own name was
+  // left standing in front of the file's.
+  for (const dir of [...dirs].filter((d) => d.length > 1).sort((a, b) => b.length - a.length)) {
+    said = said.split(dir).join("");
+  }
+  return said;
+}
+
+/// A folder as the front of a path in it.
+const withSep = (dir) => (!dir || /[/\\]$/.test(dir) ? dir : dir + (dir.includes("\\") ? "\\" : "/"));
+
 /// What to call a row anywhere it is named to the user. Two duplicates share
 /// a filename, so the name alone stops identifying which one is meant the
 /// moment there are two of them.
@@ -3734,12 +3760,14 @@ function paintRow(clip) {
   const cut = cutLength(clip);
   const holed = holedLength(clip);
   const runs = cut === null ? (holed !== null ? holed : i ? i.duration : 0) : cut;
-  setLine(
-    li.querySelector(".sub"),
-    wrong
-      ? engineSays(clip.error)
-      : i
-        ? t(cut === null ? "row.sub" : "row.subCut", {
+  const sub = li.querySelector(".sub");
+  if (wrong) {
+    setText(sub, rowSays(clip.error, clip));
+    sub.title = engineSays(clip.error);
+  } else setLine(
+    sub,
+    i
+      ? t(cut === null ? "row.sub" : "row.subCut", {
             len: coarse(runs),
             frames: cut === null && holed === null ? i.frames : Math.round(runs * i.fps),
             full: coarse(i.duration),
@@ -10511,6 +10539,7 @@ function renderOutScreen() {
       name: clipLabel(c),
       len: fmt(keepsOf(c).reduce((n, k) => n + (k.b - k.a), 0)),
       out: c.out,
+      clip: c,
     })),
     ...discSteps.map((s) => ({ n: "", name: s.label, len: "", out: s })),
   ];
@@ -10521,7 +10550,7 @@ function renderOutScreen() {
         <span class="nm">${esc(s.name)}</span>
         <span class="len dim">${s.len}</span>
         <span class="pbar"><span></span></span>
-        <span class="note dim" title="${esc(engineSays(s.out.detail || s.out.note || ""))}">${esc(engineSays(s.out.note || ""))}</span>
+        <span class="note dim" title="${esc(engineSays(s.out.detail || s.out.note || ""))}">${esc(s.out.state === "error" ? rowSays(s.out.note || "", s.clip) : engineSays(s.out.note || ""))}</span>
       </li>`
     )
     .join("");
