@@ -2,7 +2,7 @@
 
 [← Documentation](../README.md) ・ [← SmartCut](../../README.md) ・ [日本語](known-issues.ja.md)
 
-What does not yet work as it should in SmartCut 0.9.20, and the way round it
+What does not yet work as it should in SmartCut 0.9.21, and the way round it
 where there is one. The release notes link here rather than listing these.
 
 - A *joined recording* below is one file made by putting recordings end to end
@@ -68,6 +68,9 @@ where there is one. The release notes link here rather than listing these.
   neighbouring picture, and a cut can lose one.
 - `.mkv` with B pictures made by ffmpeg's libxvid loses a picture at each seam.
   `--verify` shows it.
+- An `.mp4` with pictures missing, and some other files like it, are read as
+  variable frame rate. A cut that ends inside the gap leaves the last picture you
+  cut away on screen until the next one. End the cut on the picture after the gap.
 - MP3 sound has about 43 ms of silence at the head of the output and at each
   seam: the first frame after a cut keeps part of its data in the frame before.
 - A `.mkv` whose copy was cut short (an interrupted copy or download of a
