@@ -176,10 +176,14 @@ const OGG: &[&str] = &["vorbis", "opus", "flac", "speex", "theora", "vp8"];
 /// rate, which these do not fit -- frames of no one size, or a header
 /// libavformat writes with the wrong one. Each was cut into an `.avi` with
 /// FFmpeg 7.1 and came back at the wrong times: 6 s of E-AC-3 and DTS in
-/// 0.75 s, of FLAC in 1.2, of Vorbis in 0.05, of G.722 in 3, and two thirds
-/// of Flash ADPCM missing. `ffmpeg -c copy` writes the same files. The other
-/// ADPCMs go by their header: see [`avi_mistimes`].
-const AVI_MISTIMES: &[&str] = &["eac3", "dts", "flac", "vorbis", "adpcm_g722", "adpcm_swf"];
+/// 0.75 s, of Vorbis in 0.05, of G.722 in 3, and two thirds of Flash ADPCM
+/// missing. Speex is timed by a bit rate its packets, padded to whole bytes,
+/// run past: 20 s of it in one channel came back 0.26 s late at 8 kHz and
+/// 0.14 at 16, more in stereo, and at 32 kHz in twice its length. Some
+/// encodings of it come out even, and nothing in the header says which.
+/// `ffmpeg -c copy` writes the same files. FLAC and the other ADPCMs go wrong
+/// only from some recordings: see [`avi_mistimes`].
+const AVI_MISTIMES: &[&str] = &["eac3", "dts", "vorbis", "speex", "adpcm_g722", "adpcm_swf"];
 
 /// Which container a cut is going into, by the name on the end of it.
 ///
@@ -353,16 +357,35 @@ pub fn pictures_refused_at(path: &str, family: &str) -> Option<&'static str> {
 }
 
 /// Whether an AVI has a WAVE tag for this sound and would still time it
-/// wrongly: by its codec, or, for ADPCM, by the byte rate it states. An AVI
-/// times ADPCM by that rate, and a recording that states another than its
-/// blocks come to (libavformat's own `.avi` and `.mkv` do) lost two thirds
-/// of its sound; one that states the right rate is cut as it should be.
+/// wrongly: by its codec, or by what the recording is.
 ///
-/// `par` is the recording's own statement of the track, where its own frames
-/// are what goes in.
-pub fn avi_mistimes(codec: &str, par: Option<&ff::codec::Parameters>) -> bool {
+/// - **FLAC**, out of an AVI (`from_avi`: any recording of a join) or an ASF
+///   file: both state a block size, which the next AVI is timed by, and 34 s
+///   of sound came back over 318. Out of a `.mkv`, an `.mp4` or a `.nut`,
+///   which state none, a chunk is a frame, at its right time -- while the
+///   block libavformat then states, a sample of every channel, is no more
+///   than four bytes. Past that it is read back by its bytes: 34 s of 24-bit
+///   stereo in 6 to 29, and six channels in 13 of 17.
+/// - **ADPCM**, by the byte rate it states. An AVI times it by that rate, and
+///   a recording that states another than its blocks come to (libavformat's
+///   own `.avi` and `.mkv` do) lost two thirds of its sound; one that states
+///   the right rate is cut as it should be.
+///
+/// `channels` is what is written, and `par` the recording's own statement of
+/// the track, where its own frames are what goes in.
+pub fn avi_mistimes(codec: &str, channels: u16, from_avi: bool, par: Option<&ff::codec::Parameters>) -> bool {
     if AVI_MISTIMES.contains(&codec) {
         return true;
+    }
+    if codec == "flac" {
+        // SAFETY: a valid codec parameters struct, read.
+        let (block, bits) = par.map_or((0, 0), |p| unsafe {
+            ((*p.as_ptr()).block_align, (*p.as_ptr()).bits_per_coded_sample)
+        });
+        // 16 is what libavformat writes for a width nobody stated, as an
+        // encoder here does not.
+        let bits = if bits > 0 { bits } else { 16 };
+        return from_avi || block > 0 || i32::from(channels) * bits / 8 > 4;
     }
     let Some(par) = par.filter(|_| codec.starts_with("adpcm_")) else {
         return false;
@@ -379,6 +402,13 @@ pub fn avi_mistimes(codec: &str, par: Option<&ff::codec::Parameters>) -> bool {
     }
     let due = f64::from(block) * 8.0 * f64::from(rate) / f64::from(samples);
     (bits as f64 - due).abs() > due * 0.02
+}
+
+/// Whether a recording is an AVI by what is in it, whatever it is named: for
+/// [`avi_mistimes`]. Opens it. One that cannot be opened is not, and the cut
+/// will say what is wrong with it.
+pub fn comes_from_an_avi(src: &crate::Source) -> bool {
+    crate::input::demux(&src.input.url).is_ok_and(|ictx| crate::input::is_avi(&ictx))
 }
 
 /// Whether an AVI has a WAVE format tag for this sound codec.
@@ -499,12 +529,12 @@ mod tests {
         assert!(!holds("mkv", "pcm_f64be") && holds("mkv", "pcm_f64le") && holds("mov", "pcm_f64be"));
         assert!(holds("", "vp8"));
         // An AVI's sound by its WAVE tag.
-        for codec in ["aac", "ac3", "mp2", "mp3", "wmav2", "adpcm_ima_wav", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_f64le"] {
+        for codec in ["aac", "ac3", "mp2", "mp3", "wmav2", "flac", "adpcm_ima_wav", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_f64le"] {
             assert!(holds("avi", codec), "{codec}");
         }
         // The last five have a tag and come back at the wrong times.
         for codec in [
-            "alac", "opus", "pcm_s16be", "pcm_s24be", "pcm_f32be", "eac3", "dts", "flac", "vorbis", "adpcm_g722",
+            "alac", "opus", "pcm_s16be", "pcm_s24be", "pcm_f32be", "eac3", "dts", "vorbis", "speex", "adpcm_g722",
         ] {
             assert!(!holds("avi", codec), "{codec}");
         }
@@ -530,12 +560,32 @@ mod tests {
             p
         };
         // 1024 bytes hold 1012 samples of Microsoft's and 1017 of IMA's.
-        let wrong = |codec: &str, p: ff::codec::Parameters| avi_mistimes(codec, Some(&p));
+        let wrong = |codec: &str, p: ff::codec::Parameters| avi_mistimes(codec, 2, false, Some(&p));
         assert!(!wrong("adpcm_ms", par(I::AV_CODEC_ID_ADPCM_MS, 1024, 1024 * 8 * 48_000 / 1012)));
         assert!(!wrong("adpcm_ima_wav", par(I::AV_CODEC_ID_ADPCM_IMA_WAV, 1024, 1024 * 8 * 48_000 / 1017)));
         assert!(wrong("adpcm_ms", par(I::AV_CODEC_ID_ADPCM_MS, 1024, 128_000)));
         assert!(wrong("adpcm_ima_wav", par(I::AV_CODEC_ID_ADPCM_IMA_WAV, 1024, 0)));
-        assert!(avi_mistimes("dts", None) && !avi_mistimes("ac3", None) && !avi_mistimes("adpcm_ms", None));
+        let unstated = |codec: &str| avi_mistimes(codec, 2, false, None);
+        assert!(unstated("dts") && !unstated("ac3") && !unstated("adpcm_ms"));
+    }
+
+    #[test]
+    fn flac_goes_into_an_avi_by_the_recording() {
+        let flac = |channels: u16, from_avi: bool, block: i32, bits: i32| {
+            let mut p = ff::codec::Parameters::new();
+            // SAFETY: parameters of our own, filled in.
+            unsafe {
+                (*p.as_mut_ptr()).block_align = block;
+                (*p.as_mut_ptr()).bits_per_coded_sample = bits;
+            }
+            avi_mistimes("flac", channels, from_avi, Some(&p))
+        };
+        assert!(!flac(2, false, 0, 16) && !flac(1, false, 0, 24) && !flac(2, false, 0, 0));
+        // From another AVI; from an ASF file, which states a block; wide.
+        assert!(flac(2, true, 0, 16) && flac(2, false, 1, 16) && flac(2, false, 0, 24) && flac(6, false, 0, 16));
+        // Encoded again, where the encoder states no width.
+        assert!(!avi_mistimes("flac", 2, false, None) && avi_mistimes("flac", 6, false, None));
+        assert!(!avi_mistimes("ac3", 2, true, None));
     }
 
     #[test]

@@ -779,6 +779,14 @@ pub struct Source {
     /// codec, an index off a table, one held from before there was this --
     /// and the recording is read back for them as before.
     pub sets_restated: Option<Vec<(u64, Vec<u8>)>>,
+    /// Where an MP4's edit list passes from one piece of the recording to
+    /// another with pictures hidden between them, or to nothing with hidden
+    /// pictures left in the file: the last entry point before, and the first
+    /// after that a copy can start on. No copy goes from one to the other:
+    /// the hidden pictures are in the file there and a copy would show them.
+    /// See [`plan::plan_range_on`]. Empty for every file of one edit that
+    /// shows its last picture, which is nearly every file.
+    pub edits: Vec<(f64, Option<f64>)>,
 }
 
 impl Source {
@@ -1799,6 +1807,8 @@ fn assemble(
         dropped,
         duration,
         guessed,
+        holds,
+        edit_keys,
         stated_end,
         start_time,
         chapters,
@@ -1931,6 +1941,9 @@ fn assemble(
             }
         }
     }
+    // How many of the points stand from each edit of an edit list on, counted
+    // from the end: what is taken away below is taken from the front.
+    let edited = edit_keys.map(|keys| (keys.longest, keys.take_hidden(&mut points, video.frame_duration())));
     // Times are rebased by the container's start time, and the first picture
     // can land a fraction of a microsecond below zero when the two disagree
     // in the last bit. Nothing can be seeked to before the file begins, and
@@ -2081,10 +2094,35 @@ fn assemble(
     } else {
         gaps.iter().sum::<f64>() / gaps.len() as f64
     };
-    let seek_margin = (3.0 * mean_gop).clamp(1.0, 30.0);
+    let mut seek_margin = (3.0 * mean_gop).clamp(1.0, 30.0);
+    let mut edits = Vec::new();
+    if let Some((longest, after)) = edited {
+        // The table's times go back at an edit by as much as it hides, and a
+        // search through them can land that much late.
+        seek_margin += longest as f64 * fd;
+        let nexts: Vec<usize> =
+            after.iter().map(|n| points.len().saturating_sub(*n)).filter(|&next| next > 0).collect();
+        // Read now, whatever the ranges asked for later: a cut from end to
+        // end stops a copy at each. In one go, which opens the file once.
+        let mut near: Vec<usize> =
+            nexts.iter().flat_map(|&next| [next - 1, next]).filter(|&i| i < points.len()).collect();
+        near.sort_unstable();
+        near.dedup();
+        let mut read: Vec<AccessPoint> = near.iter().map(|&i| points[i].clone()).collect();
+        let at: Vec<(f64, f64)> = read.iter().map(|p| (p.time, p.time)).collect();
+        index::refine_leading(&input.url, &video, start_time, byte_seekable, &mut read, &at, &[])?;
+        for (i, p) in near.into_iter().zip(read) {
+            points[i] = p;
+        }
+        for next in nexts {
+            edits.push((points[next - 1].time, points.get(next).map(|p| p.time)));
+        }
+    }
 
     video.pulldown = idx.pulldown.unwrap_or(false);
-    video.variable_rate |= idx.variable.unwrap_or(false);
+    // Or the table saw pictures held where the walk's share of long gaps did
+    // not, or where nothing walked them. See [`Outline::holds`].
+    video.variable_rate |= idx.variable.unwrap_or(false) || holds;
     // The closer of the two, where both measured: the table is the
     // container's, the walk the pictures' own times.
     if let Some(walked) = idx.closest.filter(|g| g.is_finite() && *g > 0.0) {
@@ -2116,6 +2154,9 @@ fn assemble(
     // that figure to the bit, and taken as the walk's end it put the start
     // back on. Every other end an index holds is the pictures' own.
     let end = end.filter(|e| stated_end.is_none_or(|s| e.to_bits() != s.to_bits()));
+    // Nor the pictures an edit list hides at the end, which an index written
+    // before counts: the list says how long the recording is shown.
+    let end = end.filter(|_| edits.is_empty());
     let duration = match end {
         Some(end) if end > duration => end,
         _ => guessed.unwrap_or(duration),
@@ -2143,6 +2184,7 @@ fn assemble(
         index_name,
         read_whole: idx.whole,
         sets_restated: idx.sets,
+        edits,
     };
     // A recording on a disc has its languages written beside it and nowhere
     // in it. Done here, once, so that a cut carries them however the
@@ -2190,6 +2232,16 @@ pub struct Outline {
     /// opened as 104 s for 14.9, and what was joined to it began at 104. Used
     /// only where no walk gives one.
     pub(crate) guessed: Option<f64>,
+    /// Whether the container's table shows pictures with B pictures among
+    /// them held past the declared rate ([`held_in_table`]). Not said in
+    /// `video.variable_rate` here: that would have the index taken from the
+    /// table, where such a recording is walked for the times its pictures are
+    /// shown at ([`index::ContainerIndex`]). [`assemble`] adds it, whatever
+    /// index the points came from, a kept one included.
+    pub(crate) holds: bool,
+    /// The key pictures of a table whose edit list hides pictures between
+    /// shown ones or after them; `None` for every other. See [`EditKeys`].
+    pub(crate) edit_keys: Option<EditKeys>,
     /// Container start time. MPEG-TS does not begin at zero.
     pub start_time: f64,
     /// The chapter points the container itself carries, in seconds on the
@@ -2256,6 +2308,7 @@ impl Outline {
             // earlier" margin.
             seek_margin: 1.0,
             sets_restated: None,
+            edits: Vec::new(),
         }
     }
 }
@@ -3185,6 +3238,13 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     } else {
         (false, None)
     };
+    // Nor where the rate the cut goes by is the declared one already, as an
+    // MPEG-2 stream's is (`frame_rate`, above): a frame of it is what its
+    // pictures come apart at, held ones or none.
+    let holds = kept_table
+        && has_b_frames > 0
+        && base_rate > frame_rate * 1.0005
+        && held_in_table(&stream, base_rate);
     let video = VideoInfo {
         chosen_by_size: input::pictures_chosen_by_size(&ictx),
         among_sizes: input::pictures_chosen_by_size(&ictx) || input::pictures_among_sizes(&ictx),
@@ -3266,6 +3326,9 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         field_shape: bitstream::field_shape(&codec, &extradata, framing),
     };
 
+    // Fields are not frames held for two.
+    let holds = holds && !video.interlaced();
+    let edit_keys = EditKeys::of(&ictx, &stream, start_time);
     let outline = Outline {
         path: path.to_string(),
         // On the same clock as everything else here. [`input::joins`] answers
@@ -3305,6 +3368,8 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         subpictures,
         dropped,
         duration: if guessed.is_some() { 0.0 } else { duration },
+        holds,
+        edit_keys,
         guessed,
         stated_end: read_as_end.map(|_| stated),
         start_time,
@@ -3954,6 +4019,250 @@ fn crowded_in_table(stream: &ff::format::stream::Stream, frame_rate: f64, base_r
     ((crowded || held) && enough, (enough && closest.is_finite()).then_some(closest))
 }
 
+/// [`crowded_in_table`]'s second question, of a recording with B pictures:
+/// whether its table shows pictures held at a declared rate they otherwise
+/// keep to.
+///
+/// **Only that question.** The table's times are decode times, and how close
+/// two of those come says nothing about the pictures. But an encoder's decode
+/// times are its pictures' own times a few places late, so a hold is in them
+/// as it is in the pictures: of a 30p `.mp4` with two long holds, 26.1 on the
+/// average, the walk found 2 long gaps in 207, under the share it wants, and
+/// each cut in the editor ran a frame of the average past OUT and took the
+/// next picture too. And one that averages less than a hundredth under its
+/// declared rate is not walked at all.
+///
+/// A muxer that makes its decode times up spaces them evenly, and answers no.
+/// So the bar is higher than there: nearly every gap is the declared rate's
+/// frame, none is shorter than half of it, and the longest is past
+/// [`index`]'s own 1.75, so that no pulldown is a hold.
+fn held_in_table(stream: &ff::format::stream::Stream, base_rate: f64) -> bool {
+    let tick = f64::from(stream.time_base());
+    let mut gaps = Vec::new();
+    let mut last = None::<i64>;
+    unsafe {
+        let st = stream.as_ptr() as *mut ff::ffi::AVStream;
+        for i in 0..ff::ffi::avformat_index_get_entries_count(st) {
+            let e = ff::ffi::avformat_index_get_entry(st, i);
+            // Nor across a picture an edit list hides: in decode order those
+            // stand in among the shown ones, and passed over, a constant
+            // recording trimmed without re-encoding looked held there.
+            if e.is_null() || (*e).flags() & ff::ffi::AVINDEX_DISCARD_FRAME != 0 {
+                last = None;
+                continue;
+            }
+            let at = (*e).timestamp;
+            if let Some(before) = last {
+                gaps.push(at.saturating_sub(before) as f64 * tick);
+            }
+            last = Some(at);
+        }
+    }
+    holds_at(&gaps, base_rate)
+}
+
+/// [`held_in_table`]'s rule, on the gaps between decode times in seconds.
+fn holds_at(gaps: &[f64], base_rate: f64) -> bool {
+    const ENOUGH: usize = 32;
+    if gaps.len() < ENOUGH || !(base_rate.is_finite() && base_rate > 0.0 && base_rate < 1000.0) {
+        return false;
+    }
+    let of = |g: f64| g * base_rate;
+    let even = gaps.iter().filter(|&&g| (of(g) - 1.0).abs() < 0.05).count();
+    even * 4 >= gaps.len() * 3
+        && gaps.iter().all(|&g| of(g) > 0.5)
+        && gaps.iter().any(|&g| of(g) > 1.75)
+        && of(gaps.iter().sum::<f64>()) / gaps.len() as f64 > 1.001
+}
+
+/// Whether an MP4's edit list says this picture is decoded and not shown.
+pub(crate) fn hidden_by_edit(packet: &ff::Packet) -> bool {
+    use ff::packet::Ref;
+    unsafe { (*packet.as_ptr()).flags & ff::ffi::AV_PKT_FLAG_DISCARD != 0 }
+}
+
+/// The key pictures of an MP4 whose edit list hides pictures between shown
+/// ones or after them, in the order of its table.
+///
+/// **Two pieces of a recording put together without re-encoding** -- a clip
+/// trimmed in the middle by a program that leaves the pictures alone -- are
+/// one track and two edits. libavformat hands over the pictures of the first
+/// up to the key picture after its end, then those of the second from the key
+/// picture before its start, and flags the ones neither shows. Their times run
+/// over the shown ones': the first's hidden tail is stamped into the second,
+/// the second's hidden head into the first. Taken for the recording's own, a
+/// hidden key picture was an entry point where none is, and a copy across the
+/// edit wrote every hidden picture (218 written for 172 of a whole file, 81 of
+/// them out of place), or stopped at "passed without being met".
+///
+/// **And of one that hides its last pictures**, a clip trimmed at its end the
+/// same way: a copy to the end of the file wrote them all. One picture there
+/// is left as it always was: a muxer that gives the last picture no length
+/// hides it by accident.
+///
+/// Pictures hidden only at the head are not this: see the pre-roll in
+/// [`assemble`].
+pub(crate) struct EditKeys {
+    keys: Vec<EditKey>,
+    /// How many edits follow a hidden stretch.
+    count: usize,
+    /// Whether the file ends in hidden pictures.
+    ends_hidden: bool,
+    /// The most pictures hidden in a row between shown ones, over which the
+    /// table's times go back.
+    longest: usize,
+}
+
+struct EditKey {
+    /// Decode time, from the start of the recording.
+    at: f64,
+    pos: i64,
+    /// How many hidden stretches come before it.
+    part: usize,
+    /// In one.
+    hidden: bool,
+}
+
+impl EditKeys {
+    fn of(
+        ictx: &ff::format::context::Input,
+        stream: &ff::format::stream::Stream,
+        start_time: f64,
+    ) -> Option<EditKeys> {
+        if !ictx.format().name().split(',').any(|n| n.trim() == "mov") {
+            return None;
+        }
+        let tick = f64::from(stream.time_base());
+        let mut found = EditKeys { keys: Vec::new(), count: 0, ends_hidden: false, longest: 0 };
+        // Since the last shown picture: how many, and from which key on.
+        let (mut run, mut from) = (0, 0);
+        let mut last = i64::MIN;
+        let mut shown = false;
+        // Hidden since the last key picture, once one was shown, and shown
+        // since the last hidden one.
+        let (mut late, mut on) = (0, 0);
+        unsafe {
+            let st = stream.as_ptr() as *mut ff::ffi::AVStream;
+            for i in 0..ff::ffi::avformat_index_get_entries_count(st) {
+                let e = ff::ffi::avformat_index_get_entry(st, i);
+                if e.is_null() {
+                    continue;
+                }
+                if (*e).flags() & ff::ffi::AVINDEX_DISCARD_FRAME != 0 {
+                    if run == 0 {
+                        from = found.keys.len();
+                    }
+                    run += 1;
+                    late += usize::from(shown);
+                    on = 0;
+                } else {
+                    // More than any stream shows ahead of one decoded before
+                    // them: what was hidden was among the first pictures of
+                    // the edit, not its last. A clip that opens on an open
+                    // GOP's key picture hides its leading ones, and one no
+                    // longer than that GOP was taken to end hidden.
+                    on += 1;
+                    if on > 16 {
+                        late = 0;
+                    }
+                    // Among an edit's first pictures and its last ones a few
+                    // are hidden for the order they are decoded in, with no
+                    // key picture of theirs: no edit begins there, unless the
+                    // file ended in them, and the times go back.
+                    if shown && run > 0 && (found.keys.len() > from || (*e).timestamp <= last) {
+                        found.keys[from..].iter_mut().for_each(|k| k.hidden = true);
+                        found.count += 1;
+                        found.longest = found.longest.max(run);
+                    }
+                    run = 0;
+                    shown = true;
+                }
+                last = (*e).timestamp;
+                if (*e).flags() & ff::ffi::AVINDEX_KEYFRAME != 0 {
+                    late = usize::from(run > 0 && shown);
+                    found.keys.push(EditKey {
+                        at: (*e).timestamp as f64 * tick - start_time,
+                        pos: (*e).pos,
+                        part: found.count,
+                        hidden: false,
+                    });
+                }
+            }
+        }
+        if shown && run > 1 {
+            found.keys[from..].iter_mut().for_each(|k| k.hidden = true);
+        }
+        found.ends_hidden = shown && (run > 1 || late > 1);
+        (found.count > 0 || found.ends_hidden).then_some(found)
+    }
+
+    /// Takes away the points no copy can start on -- the hidden key pictures,
+    /// and those of an edit that come before the last of the hidden ones ahead
+    /// of it, which a copy reads past on its way there and takes for having
+    /// missed its own -- and answers, for each edit that is left, how many
+    /// points stand from it on.
+    fn take_hidden(&self, points: &mut Vec<AccessPoint>, fd: f64) -> Vec<usize> {
+        // By the byte, which is the same picture's however it is timed; one
+        // shown in one edit and hidden in the next has two points there, in
+        // the same order as the table's.
+        let mut of: std::collections::HashMap<i64, Vec<&EditKey>> = Default::default();
+        for k in &self.keys {
+            of.entry(k.pos).or_default().push(k);
+        }
+        of.values_mut().for_each(|v| v.sort_by(|a, b| a.at.total_cmp(&b.at)));
+        let mut held: std::collections::HashMap<i64, usize> = Default::default();
+        for p in points.iter() {
+            *held.entry(p.pos).or_default() += 1;
+        }
+        let mut met: std::collections::HashMap<i64, usize> = Default::default();
+        let nearest = |keys: &mut dyn Iterator<Item = &EditKey>, t: f64| {
+            keys.min_by(|a, b| (a.at - t).abs().total_cmp(&(b.at - t).abs()))
+                .map(|k| (k.part, k.hidden))
+        };
+        let placed: Vec<Option<(usize, bool)>> = points
+            .iter()
+            .map(|p| match of.get(&p.pos) {
+                Some(same) if same.len() == held[&p.pos] => {
+                    let n = met.entry(p.pos).or_default();
+                    *n += 1;
+                    same.get(*n - 1).map(|k| (k.part, k.hidden))
+                }
+                Some(same) => nearest(&mut same.iter().copied(), p.time),
+                None => nearest(&mut self.keys.iter(), p.time),
+            })
+            .collect();
+        // The latest a hidden key picture is stamped, up to each edit.
+        let mut latest = vec![f64::NEG_INFINITY; self.count + 2];
+        for (p, at) in points.iter().zip(&placed) {
+            if let Some((part, true)) = at {
+                latest[part + 1] = latest[part + 1].max(p.time);
+            }
+        }
+        for n in 1..latest.len() {
+            latest[n] = latest[n].max(latest[n - 1]);
+        }
+        let mut parts = Vec::new();
+        let mut at = placed.iter();
+        points.retain(|p| {
+            let Some(&(part, hidden)) = at.next().and_then(|a| a.as_ref()) else {
+                return true;
+            };
+            let keep = !hidden && p.time > latest[part] - fd / 2.0;
+            if keep {
+                parts.push(part);
+            }
+            keep
+        });
+        let mut after: Vec<usize> =
+            (1..=self.count).map(|n| parts.iter().filter(|&&p| p >= n).count()).collect();
+        if self.ends_hidden {
+            after.push(0);
+        }
+        after.dedup();
+        after
+    }
+}
+
 /// How fast the first pictures of a recording come, for one that states no
 /// rate at all: their count over the time they span, presentation order.
 ///
@@ -4254,5 +4563,67 @@ mod tests {
             assert!((on_one_turn(t - turn) - t).abs() < 1e-6);
             assert!((on_one_turn(t + turn) - t).abs() < 1e-6);
         }
+    }
+
+    /// Two edits of one track, the first's hidden tail and the second's hidden
+    /// head stamped over what is shown, and a tail hidden at the end: only
+    /// what a copy can start on is left, and how many stand from each edit on.
+    #[test]
+    fn hidden_key_pictures_are_no_entry_points() {
+        let key = |at: f64, part: usize, hidden: bool| EditKey { at, pos: -1, part, hidden };
+        let point = |time: f64, pos: i64| AccessPoint {
+            time,
+            lead_start: time,
+            lead_indices: Vec::new(),
+            droppable: true,
+            pos,
+            measured: false,
+        };
+        let mut keys = vec![
+            key(0.0, 0, false),
+            key(2.0, 0, false),
+            key(4.0, 0, true), // the tail of the first
+            key(3.0, 0, true), // the head of the second
+            key(3.9, 1, false), // before the last hidden one
+            key(5.0, 1, false),
+            key(7.0, 1, false),
+            key(9.0, 1, true),
+        ];
+        keys.iter_mut().enumerate().for_each(|(i, k)| k.pos = 1000 * i as i64);
+        let mut points: Vec<_> = keys.iter().map(|k| point(k.at + 0.07, k.pos)).collect();
+        points.sort_by(|a, b| a.time.total_cmp(&b.time));
+        // Without a byte they are told apart by the time.
+        let mut nameless: Vec<_> = points.iter().map(|p| point(p.time - 0.05, -1)).collect();
+        let edits = EditKeys { keys, count: 1, ends_hidden: true, longest: 60 };
+        for points in [&mut points, &mut nameless] {
+            assert_eq!(edits.take_hidden(points, 1.0 / 30.0), [2, 0]);
+            assert_eq!(points.iter().map(|p| p.time.floor()).collect::<Vec<_>>(), [0.0, 2.0, 5.0, 7.0]);
+        }
+    }
+
+    /// The gaps between decode times of made clips and real tables.
+    #[test]
+    fn a_hold_among_b_pictures_is_read_off_the_decode_times() {
+        let at = |rate: f64, n: usize, odd: &[f64]| {
+            let mut g = vec![1.0 / rate; n];
+            for (k, o) in odd.iter().enumerate() {
+                g[20 + 40 * k] = o / rate;
+            }
+            g
+        };
+        // Two long holds in 207 pictures; a phone's, one in 280.
+        assert!(holds_at(&at(30.0, 207, &[26.0, 8.0]), 30.0));
+        assert!(holds_at(&at(60.0, 2800, &[2.0; 10]), 60.0));
+        // Constant, on the declared rate or a hair slow of it.
+        assert!(!holds_at(&at(30_000.0 / 1001.0, 300, &[]), 30_000.0 / 1001.0));
+        assert!(!holds_at(&at(29.9, 300, &[]), 30.0));
+        // One missed picture in an hour moves no bound.
+        assert!(!holds_at(&at(30.0, 100_000, &[2.0]), 30.0));
+        // A pulldown, stated as frames or as fields; fields; made-up times.
+        let film: Vec<f64> = (0..300).map(|k| if k % 2 == 0 { 2.0 } else { 3.0 } / 59.94).collect();
+        assert!(!holds_at(&film, 29.97) && !holds_at(&film, 59.94));
+        assert!(!holds_at(&at(29.97, 300, &[2.0]), 59.94));
+        assert!(!holds_at(&at(30.0, 207, &[26.0, 0.01]), 30.0));
+        assert!(!holds_at(&at(30.0, 20, &[]), 30.0));
     }
 }

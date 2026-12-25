@@ -439,7 +439,17 @@ fn writable(dir: &Path) -> Result<(), String> {
 /// another folder needs its own write permission (its `..` changes), so one
 /// made read-only refused the swap at every way out, and the window offered
 /// the same update as ready at every start. Asked by making something in it.
+///
+/// Nor can one that is a mount point of its own be renamed, by anybody, nor
+/// an image that is one be replaced: offered and refused the same way.
 fn swappable(k: &Kind) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Kind::LinuxTar { root: at } | Kind::AppImage { image: at } = k {
+        const EBUSY: i32 = 16;
+        if mounted_on(at) {
+            return Err(unwritable(at, &std::io::Error::from_raw_os_error(EBUSY)));
+        }
+    }
     match k {
         Kind::LinuxTar { root } => {
             static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -447,6 +457,23 @@ fn swappable(k: &Kind) -> Result<(), String> {
             writable(&root.join(format!(".smartcut-probe-{}-{n}", std::process::id())))
         }
         _ => Ok(()),
+    }
+}
+
+/// Whether something is mounted on `at` itself: it is on another mount than
+/// the folder it is in. Not the device's number, which a folder bound from
+/// elsewhere on the same disk shares. `false` where that cannot be read.
+#[cfg(target_os = "linux")]
+fn mounted_on(at: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let mount = |p: &Path| {
+        let open = std::fs::File::open(p).ok()?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", open.as_raw_fd())).ok()?;
+        info.lines().find_map(|l| l.strip_prefix("mnt_id:")).map(|id| id.trim().to_string())
+    };
+    match (mount(at), at.parent().and_then(mount)) {
+        (Some(own), Some(above)) => own != above,
+        _ => false,
     }
 }
 
@@ -946,8 +973,8 @@ pub fn want_restart(app: &tauri::AppHandle) -> Result<(), String> {
     }
     if matches!(kind(), Kind::WindowsSetup | Kind::WindowsPortable { .. }) && others_running() {
         return Err(tr!(
-            "ほかの SmartCut のウィンドウが開いています。閉じてから更新してください",
-            "Another SmartCut window is open. Close it before updating"
+            "ほかの SmartCut のウィンドウかコマンドライン版が動いています。閉じてから更新してください",
+            "Another SmartCut window or the command-line tool is running. Close it before updating"
         )
         .into());
     }
@@ -960,25 +987,34 @@ pub fn no_restart() {
     with_state(|s| s.restart = false);
 }
 
-/// Whether a SmartCut of this user other than this one is running, as the
-/// installer would find it.
+/// Whether a SmartCut of this user other than this one is running, the
+/// command line's cutter included: the installer closes the windows it finds
+/// but not that, and cannot write over it or the libraries it has loaded.
 #[cfg(windows)]
 fn others_running() -> bool {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
     let user = std::env::var("USERNAME").unwrap_or_default();
     let out = std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq smartcut.exe", "/FI", &format!("USERNAME eq {user}"), "/FO", "CSV", "/NH"])
+        .args(["/FI", &format!("USERNAME eq {user}"), "/FO", "CSV", "/NH"])
         .creation_flags(NO_WINDOW)
         .output();
     match out {
-        Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            text.lines().filter(|l| l.to_ascii_lowercase().contains("smartcut.exe")).count() > 1
-        }
+        Ok(o) => another_in(&String::from_utf8_lossy(&o.stdout)),
         // Not known: say so the safe way.
         Err(_) => true,
     }
+}
+
+/// Whether `tasklist`'s CSV lines (`"smartcut.exe","1234",...`) hold a second
+/// SmartCut or a cutter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn another_in(list: &str) -> bool {
+    let count = |name: &str| {
+        let head = format!("\"{name}\",");
+        list.lines().filter(|l| l.trim_start().to_ascii_lowercase().starts_with(&head)).count()
+    };
+    count("smartcut.exe") > 1 || count("smartcut-cli.exe") > 0
 }
 
 #[cfg(not(windows))]
@@ -1040,6 +1076,13 @@ pub fn on_exit() {
                 return;
             }
             let mut run = crate::desktop_command(&image.to_string_lossy());
+            // Where this one was unpacked rather than mounted
+            // (`--appimage-extract-and-run`, on a machine without FUSE), the
+            // new one is told to do the same: the option was on the command
+            // line, and without it the image only says it cannot be mounted.
+            if unpacked_image(std::env::var_os("APPDIR").as_deref()) {
+                run.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+            }
             run.spawn().map(drop)
         }
         Kind::LinuxTar { root } => {
@@ -1088,6 +1131,14 @@ pub fn on_exit() {
     if let Err(e) = started {
         smartcut_core::log::line(&format!("update: could not start the new version: {e}"));
     }
+}
+
+/// Whether `appdir` is where the AppImage runtime unpacks an image it was
+/// asked not to mount.
+fn unpacked_image(appdir: Option<&std::ffi::OsStr>) -> bool {
+    appdir
+        .and_then(|d| Path::new(d).file_name())
+        .is_some_and(|n| n.to_string_lossy().starts_with("appimage_extracted_"))
 }
 
 /// Where what is replaced goes, to be removed at the next start.
@@ -1658,6 +1709,33 @@ mod tests {
         assert!(still_there(&Kind::LinuxTar { root: base.join("gone") }).is_err());
         assert!(still_there(&Kind::WindowsSetup).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn others_in_a_task_list() {
+        let own = "\"SmartCut.exe\",\"4312\",\"Console\",\"1\",\"150,012 K\"\r\n";
+        let other = "\"notsmartcut.exe\",\"5\",\"Console\",\"1\",\"1 K\"\r\n";
+        assert!(!another_in("") && !another_in(own) && !another_in(&format!("{other}{own}{other}")));
+        assert!(another_in(&format!("{own}{own}")));
+        assert!(another_in(&format!("{own}\"smartcut-cli.exe\",\"9\",\"Console\",\"1\",\"9 K\"\r\n")));
+    }
+
+    #[test]
+    fn an_unpacked_image_is_told_from_a_mounted_one() {
+        let of = |d: &str| unpacked_image(Some(std::ffi::OsStr::new(d)));
+        assert!(of("/tmp/appimage_extracted_9745cca4154346e9f27dfd30e4ed799f"));
+        assert!(of("/tmp/appimage_extracted_9745cca4154346e9f27dfd30e4ed799f/"));
+        assert!(!of("/tmp/.mount_SmartCAbCdEf") && !of("") && !unpacked_image(None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_point_is_seen() {
+        assert!(mounted_on(Path::new("/proc")));
+        let dir = std::env::temp_dir().join(format!("sc-upd-p-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!mounted_on(&dir) && !mounted_on(&dir.join("gone")));
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

@@ -255,6 +255,7 @@ pub fn walk(
     // picture of its own, and is left out here. Asked only of a stream whose
     // sequence allows fields at all (`field_shape`), which is a handful.
     let mut shown: Vec<f64> = Vec::new();
+    let mut hidden: Vec<(f64, u64)> = Vec::new();
     let mut half_open = false;
     // Whether any picture came as a field, which takes `shown` out of
     // [`closest`]'s hands; see there.
@@ -387,13 +388,28 @@ pub fn walk(
             pos: p.position() as i64,
             unreferenced: None,
         };
-        if !second_half {
+        // Nor one an edit list hides, which would stand among the shown ones
+        // of the edit beside it. Those ahead of the recording's start are
+        // counted as they always were, being where nothing else is.
+        if crate::hidden_by_edit(&p) && view.pts >= 0.0 {
+            hidden.push((view.pts, p.size() as u64));
+        } else if !second_half {
             shown.push(view.pts);
         }
         packets.push(view);
     }
     let whole = reading.inner().finished().is_ok();
     drop(reading);
+    // But one alone at the end, hidden by a muxer that gave the last picture
+    // no length, as it always was: see [`crate::EditKeys`]. What the others
+    // weigh is no part of what the shown ones do.
+    video_bytes -= hidden.iter().map(|h| h.1).sum::<u64>();
+    let last = shown.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    hidden.retain(|&(t, _)| t > last);
+    if let [(only, size)] = hidden[..] {
+        shown.push(only);
+        video_bytes += size;
+    }
     for (id, free) in judge.finish(whole) {
         if let Some(p) = packets.get_mut(id).filter(|p| p.key) {
             p.unreferenced = Some(free);

@@ -1542,6 +1542,8 @@ pub struct Packets<'a> {
     failures: u32,
     failed: Option<String>,
     read: u32,
+    /// Whether an AVI is being read. See [`avi_place`].
+    avi: bool,
 }
 
 thread_local! {
@@ -1657,6 +1659,9 @@ impl<'a> Iterator for Packets<'a> {
                     let ctx: &'a ff::format::context::Input =
                         unsafe { &*(self.ctx as *const ff::format::context::Input) };
                     let stream = unsafe { ff::format::stream::Stream::wrap(ctx, packet.stream()) };
+                    if self.avi {
+                        avi_place(&stream, &mut packet);
+                    }
                     return Some((stream, packet));
                 }
                 Err(ff::Error::Eof) => return None,
@@ -1703,6 +1708,80 @@ impl<'a> Iterator for Packets<'a> {
     }
 }
 
+/// **A picture of an AVI read after a seek, at the time the file's own index
+/// has it.**
+///
+/// An AVI states no times: a picture's is the number of chunks before it,
+/// the empty ones that stand for "the picture before, still up" counted too.
+/// libavformat's seek sets that count to the first picture's own and then
+/// starts reading a little before it, at the sound beside it, so the empty
+/// chunks on the way are counted a second time and every picture of that read
+/// comes as many ticks late. An `ffmpeg -c copy` of a Matroska file counts in
+/// milliseconds and fills them with empty chunks, up to a picture's worth:
+/// cut, it kept a picture the cut had taken away, was refused ("the entry
+/// point ... was passed without being met") or failed a right `--verify`.
+///
+/// **And whether it is a key picture is the entry's to say too.** libavformat
+/// asks its index by the time it has counted: a picture as many ticks late as
+/// there are to the next one was asked about as that one, and the key picture
+/// a copy was to start on was no key ("could not find the entry point"); at
+/// any other lateness no entry is found, and every picture was one.
+///
+/// The index counts the same chunks from the head of the file, so a picture
+/// read from there, or of a file with no empty chunk in it, is where the index
+/// has it already. **Unless the index leaves the empty chunks out**: then it
+/// is the index that is early, by every picture dropped before, and a read
+/// from the head that is right. Such a one has no gap in its times, and it is
+/// not gone by; nor has the index of a file with no empty chunk, which has
+/// nothing to say here. DV that holds its sound inside the pictures ("type
+/// 1") is left alone: libavformat counts its frames by its DV reader, not by
+/// chunks. That reader states no tag; DV with its sound beside it ("type 2")
+/// is an AVI like any other, and has the one its header gives.
+fn avi_place(stream: &ff::format::stream::Stream, packet: &mut ff::Packet) {
+    let (Some(dts), at) = (packet.dts(), packet.position() as i64 - 8) else { return };
+    if at < 0 {
+        return;
+    }
+    // SAFETY: the stream of an open context, whose index is only read here;
+    // each entry is looked at before the next call.
+    let (place, key) = unsafe {
+        let st = stream.as_ptr() as *mut ff::ffi::AVStream;
+        let codec = (*st).codecpar;
+        if (*codec).codec_type != ff::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
+            || ((*codec).codec_id == ff::ffi::AVCodecID::AV_CODEC_ID_DVVIDEO && (*codec).codec_tag == 0)
+        {
+            return;
+        }
+        let entry = |k: c_int| {
+            let e = ff::ffi::avformat_index_get_entry(st, k);
+            (!e.is_null()).then(|| ((*e).pos, ((*e).timestamp, (*e).flags() & ff::ffi::AVINDEX_KEYFRAME != 0)))
+        };
+        let (mut low, mut high) = (0, ff::ffi::avformat_index_get_entries_count(st));
+        match (entry(0), entry(high - 1)) {
+            (Some((_, (first, _))), Some((_, (last, _)))) if last - first >= i64::from(high) => {}
+            _ => return,
+        }
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match entry(mid) {
+                Some((pos, _)) if pos < at => low = mid + 1,
+                Some(_) => high = mid,
+                None => return,
+            }
+        }
+        let Some((_, found)) = entry(low).filter(|&(pos, _)| pos == at) else { return };
+        found
+    };
+    let late = dts - place;
+    if late > 0 {
+        packet.set_dts(Some(place));
+        packet.set_pts(packet.pts().map(|pts| pts - late));
+        let mut flags = packet.flags();
+        flags.set(ff::packet::Flags::KEY, key);
+        packet.set_flags(flags);
+    }
+}
+
 /// The reading every pass here does. See [`Packets`].
 pub trait ReadPackets {
     fn read_packets(&mut self) -> Packets<'_>;
@@ -1710,7 +1789,8 @@ pub trait ReadPackets {
 
 impl ReadPackets for ff::format::context::Input {
     fn read_packets(&mut self) -> Packets<'_> {
-        Packets { ctx: self, failures: 0, failed: None, read: 0 }
+        let avi = is_avi(self);
+        Packets { ctx: self, failures: 0, failed: None, read: 0, avi }
     }
 }
 

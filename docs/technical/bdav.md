@@ -112,8 +112,14 @@ milliseconds on average and as much as 147 apart. The recorder's own disc runs
 at 36 and never reaches 100; the authoring tool's at 80 and never reaches 81.
 
 Asked for every fiftieth of a second — which on a broadcast recording means
-"every frame" — the same material comes out at 33 and never reaches 79. It
+"every frame" — the same material came out at 33 on average and 79 at most. It
 costs the pair twice over per frame, which is 0.4% of a disc.
+
+That is not a guarantee of 100 milliseconds. The pair is written between
+pictures, never inside one, so a large picture still holds the next pair back
+for as long as the picture takes to send. On recordings of two other stations
+the longest gaps were 115 and 117 milliseconds, with roughly one gap in thirty
+over 100; a third station's longest was 80.
 
 The list of programmes is also written again rather than left alone, because
 it has an entry the muxer will not write: **programme nought**, which is not a

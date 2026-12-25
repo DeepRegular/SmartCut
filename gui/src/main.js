@@ -93,6 +93,10 @@ function onWalkClock(fn) {
   return out;
 }
 
+/// A recording that can turn out to be several joined end to end: a transport
+/// stream, and not a disc's clip.
+const mayBeJoined = () => /\.(ts|m2ts|mts)$/i.test(src.path) && !/[\\/]STREAM[\\/][^\\/]*$/i.test(src.path);
+
 /// Whether what this window would hand the list now can still be on a clock
 /// the walk has yet to settle. A transport stream's walk can find it to be
 /// recordings joined end to end that its outline read as one (`cat` of two
@@ -107,18 +111,20 @@ function onWalkClock(fn) {
 /// clock, and what files and detections put down is on the walk's
 /// (`onWalkClock`). Not a disc's clip (`…/STREAM/…`), whose walk is the
 /// disc's map and is read in a moment, and never another kind of file.
+///
+/// Except where a ✂ stands between two pictures until the walk can say which
+/// they are (`rawEdges`): any recording, until `edgesLanded` has them. Handed
+/// over before then, the cut took a picture too many.
 function owesWalk() {
   return (
     !!src &&
     editId !== null &&
     opening === editId &&
     shownId === editId &&
-    !walked() &&
     walkFailed === null &&
     editedWhileArriving &&
     walkWaived !== editId &&
-    /\.(ts|m2ts|mts)$/i.test(src.path) &&
-    !/[\\/]STREAM[\\/][^\\/]*$/i.test(src.path)
+    (rawEdges.length > 0 || (!walked() && mayBeJoined()))
   );
 }
 
@@ -154,7 +160,9 @@ function tellHold() {
   // the same breath, and a cross pressed in the 150 ms after the landing
   // closed the window before the report went -- the list kept the one on the
   // outline's clock, and the run took other pictures past each join.
-  if (walkOwedSaid && !owesWalk() && !leaving) {
+  // Not while the edges of a ✂ are still going onto their pictures
+  // (`edgesLanded`): the list would take the row without that.
+  if (walkOwedSaid && !owesWalk() && !leaving && (cutting === null || (src && src.variable))) {
     walkOwedSaid = false;
     clearTimeout(syncTimer);
     syncTimer = null;
@@ -173,6 +181,27 @@ function tellHold() {
   holdTimer = heldClose ? setTimeout(tellHold, 250) : null;
 }
 
+/// What the band says is waited for, and what 「このまま渡す」 costs: the
+/// read, and cuts moved past a join of recordings; or, once the read is in,
+/// the edges of a cut on their way onto their pictures (`edgesLanded`), and
+/// a picture at the end of it -- the cost during the read too, on a file
+/// that is not joined end to end.
+function saySoWait() {
+  if (!src) return;
+  const joined = !walked() && mayBeJoined();
+  const band = el("walk-wait");
+  const put = (node, key, title) => {
+    if (node.dataset[title ? "i18nTitle" : "i18n"] === key) return;
+    node.dataset[title ? "i18nTitle" : "i18n"] = key;
+    if (title) node.title = tr(key);
+    else node.textContent = tr(key);
+  };
+  const cost = "editor.walkWait.edgesWarn";
+  put(band.querySelector(".ww-text > span"), walked() ? "editor.walkWait.edges" : "editor.walkWait");
+  put(band.querySelector(".ww-warn"), joined ? "editor.walkWait.warn" : cost);
+  put(el("walk-wait-give"), joined ? "editor.walkWait.giveTitle" : cost, true);
+}
+
 /// Wait for the walk `owesWalk` is about, with the band saying so and a
 /// button (and Escape) to stop waiting. True once it has landed (or the open
 /// is over); false where the wait was stopped, the walk failed or the visit
@@ -184,6 +213,10 @@ function waitForWalk() {
   let give = () => {};
   const done = new Promise((resolve) => {
     let over = false;
+    // When the walk was first seen to have landed: the edges it puts onto
+    // their pictures (`edgesLanded`) are waited for as well, within the
+    // bound `cutsLanded` keeps.
+    let landed = null;
     const end = (go, why) => {
       if (over) return;
       over = true;
@@ -205,10 +238,15 @@ function waitForWalk() {
     const timer = setInterval(() => {
       if (leaving) end(false);
       else if (walkFailed !== null) end(false, "editor.walkWait.failed");
-      else if (!owesWalk()) end(true);
+      else if (!owesWalk()) {
+        landed = landed ?? Date.now();
+        if (!cutting || Date.now() - landed > 10000) end(true);
+      }
+      if (!over) saySoWait();
     }, 50);
   });
   walkWait = { done, stop: () => stop(), give: () => give() };
+  saySoWait();
   el("walk-wait").hidden = false;
   el("editor-ok").disabled = true;
   jlog("waiting for the walk before the edit is handed over");
@@ -1495,10 +1533,23 @@ function toggleKeyframe() {
   if (!src) return;
   const on = markOnPlayhead();
   if (on === undefined) {
-    addKeyframes([playhead], playhead);
+    const at = markSpot();
+    addKeyframes([at], at);
     return;
   }
   dropKeyframes([on]);
+}
+
+/// Where a mark put on the playhead goes: on the frame the counter names, as
+/// IN and OUT do (`onCounted`). Pressed straight after a press on the
+/// timeline, or under ▶▶, the playhead stands between two pictures, and so
+/// did the mark and the chapter made of it.
+function markSpot() {
+  const o = playOut();
+  const c = onCounted(o);
+  // On its picture already, which where the recording's last pictures are cut
+  // away can stand past `lastStop`: that is a frame of the average short.
+  return Math.abs(c - o) < 1e-9 ? playhead : outToSrc(Math.min(c, lastStop()));
 }
 
 /// The mark on the picture the playhead stands on, or undefined: one within
@@ -2232,7 +2283,15 @@ async function showFrame(t, keepStep = false) {
         shot = null;
       }
     }
-    for (let ask = playhead, i = shot === null ? 0 : 3; i < 3; i++) {
+    //
+    // Where a range ends in a stretch with no pictures (✂ from the first
+    // picture after a dropout), a frame back is still in it and the answer the
+    // same cut picture: asked further back each time, twice as far. Not where
+    // one opens in it: what the cutter puts there is the cut picture
+    // (`lookForHole`).
+    let gone = null;
+    let back = src.variable ? Math.min(frame(), PICTURE_ASK, src.least_gap > 0 ? src.least_gap / 2 : PICTURE_ASK) : frame();
+    for (let ask = playhead, i = shot === null ? 0 : 3, more = 0; i < 3; i++) {
       shot = await stagePicture(ask);
       if (token !== previewToken) return;
       if (srcToOut(shot.time) !== null) break;
@@ -2242,7 +2301,17 @@ async function showFrame(t, keepStep = false) {
       // kept one is the picture after it, not one further into the cut --
       // three frames back, the stage showed a picture the cut had taken.
       const into = walked() && shot.time < ask - 1e-9 && srcToOut(ask) !== null;
-      const next = into ? shot.time + frame() : ask - frame();
+      const same = shot.time === gone;
+      gone = shot.time;
+      let next = shot.time + frame();
+      if (!into) {
+        if (same && walked() && shot.time > ask && ask > headTime() && more < 12) {
+          back *= 2;
+          more++;
+          i--;
+        }
+        next = ask - (walked() ? back : frame());
+      }
       // Before the walk a glimpse answers with the entry picture at or
       // before the instant where one is near (`glance_now`), and asked for
       // the first frame after a cut that one is in the stretch the cut took:
@@ -4129,7 +4198,7 @@ async function refreshStrip(at) {
   if (!src || outDur <= 0) return;
   const view = stripView();
   const o = at === undefined ? playOut() : clamp(at, 0, outDur);
-  if (view.span === null) {
+  if (view.span === null && walked()) {
     await refreshFrameStrip(o);
     return;
   }
@@ -4138,6 +4207,10 @@ async function refreshStrip(at) {
   const pic = cellPx();
   const w = el("strip").clientWidth;
   if (w <= 0) return;
+  // Frames before the walk: cells a frame long, filled as every other reel is
+  // then. The engine still has the last recording open (`stagePicture`), and
+  // asked for frames it drew that one's pictures under this one's times.
+  if (view.span === null) view.span = (w / pic) * frame();
   // Pixels to a second. The window covers what the menu says, so this one
   // number draws the whole reel: a cell's width is the stretch it stands for
   // taken through it.
@@ -4792,26 +4865,50 @@ const scrubSettled = () =>
 let pictureStepping = false;
 const PICTURE_ASK = 0.01;
 function stepFrame(dir, from = playOut()) {
-  if (!src) return;
+  // One at a time where a step looks for its picture: a held key or a run of
+  // notches is the next step, asked for once this one has found it.
+  if (!src || pictureStepping) return;
   if (!src.variable || !walked()) {
     // A picture of a recording that keeps to a rate (`rateStep`): where ✂
     // ends cuts at the gap the pictures come at and the average is longer
     // (a spliced remux at 24.967 of 25 a second), a frame of the average
     // back from the second picture after a join stopped short of the first
     // and ← showed the picture before the cut instead.
+    // Only from a picture that is up: → and ← pressed before the stage had
+    // answered for the → came back to the picture up all along, which was
+    // read as a hole, and ← went on to the second picture before it.
+    const pic = Math.abs(shownTime - playhead) < 1e-6 ? shownTime : null;
     scrubTo(from + dir * (src.variable ? frame() : rateStep()));
+    if (pic !== null && walked() && !src.pulldown && !stillsOnGrid()) stepOverHole(dir, pic);
     return;
   }
-  // One at a time: a held key or a run of notches is the next step, asked
-  // for once this one has found its picture.
-  if (pictureStepping) return;
   pictureStepping = true;
   stepPicture(dir).finally(() => {
     pictureStepping = false;
   });
 }
 
-async function stepPicture(dir) {
+/// A step on a constant rate that came back with the picture it began on
+/// (`pic`): there is a hole there, a broadcast's dropout or a picture held.
+/// The stage answers an instant with the nearer picture, so in a hole of two
+/// frames or more → stayed on the picture before it for good, and ← on the
+/// one after. Looked for from there as on a variable rate, unless a hand has
+/// moved the playhead since.
+async function stepOverHole(dir, pic) {
+  const was = src;
+  const moves = playheadMoves;
+  await scrubSettled();
+  if (src !== was || playing || pictureStepping || playheadMoves !== moves) return;
+  if (Math.abs(shownTime - pic) > 1e-6) return;
+  pictureStepping = true;
+  try {
+    await stepPicture(dir, 2 * rateStep());
+  } finally {
+    pictureStepping = false;
+  }
+}
+
+async function stepPicture(dir, least = 0) {
   const was = src;
   await scrubSettled();
   if (src !== was || playing) return;
@@ -4819,7 +4916,13 @@ async function stepPicture(dir) {
   const pic = shownTime;
   // Under half the closest two pictures can come, where that is finer still
   // (a 240-a-second capture): see `least_gap`.
-  const first = Math.min(frame(), PICTURE_ASK, src.least_gap > 0 ? src.least_gap / 2 : PICTURE_ASK);
+  const first = least || Math.min(frame(), PICTURE_ASK, src.least_gap > 0 ? src.least_gap / 2 : PICTURE_ASK);
+  // Not past a join in one ask: the picture after it is the next one, however
+  // far the hole before it had taken the step. Nor back past one, where the
+  // range after it opens in a hole: the picture just before it.
+  const join = dir > 0 ? seams.find((o) => o > from + 1e-6) ?? Infinity : Infinity;
+  const before = dir < 0 ? seams.reduce((m, o) => (o < from - 1e-6 && o > m ? o : m), -Infinity) : -Infinity;
+  const short = before - (src.variable ? first : 0.75 * rateStep());
   const me = {};
   stepOwner = me;
   // A move by hand like any other, once: its asks below are not counted
@@ -4827,7 +4930,7 @@ async function stepPicture(dir) {
   // undone when the cut landed -- on the one kind of recording that waits.
   playheadMoves++;
   for (let s = first, i = 0; i < 16; s *= 2, i++) {
-    const want = clamp(from + dir * s, 0, lastStop());
+    const want = Math.max(Math.min(clamp(from + dir * s, 0, lastStop()), join), short);
     stepAsking = true;
     try {
       scrubTo(want);
@@ -4839,7 +4942,7 @@ async function stepPicture(dir) {
     // meanwhile (its picture is the one up now, or it is the same one: End on
     // the picture the step began on): this step is over.
     if (src !== was || playing || stepOwner !== me || Math.abs(shownTime - pic) > 1e-6) return;
-    if (want <= 0 || want >= lastStop()) return;
+    if (want <= 0 || want >= lastStop() || want === join || want === short) return;
   }
 }
 
@@ -5483,13 +5586,16 @@ async function toScene(dir, from = playhead) {
   const gen = openGen;
   try {
     // A scene inside a cut no longer exists; step past it to the next one.
+    const moves = playheadMoves;
     for (let i = 0; i < 6; i++) {
       const asked = playhead;
       const t = await invoke("scene_search", { from, dir });
       if (t === null || t === undefined || gen !== openGen) return;
       // Moved somewhere else while the search ran: that is where the
-      // playhead is wanted now, not where the search was asked from.
-      if (playhead !== asked) return;
+      // playhead is wanted now, not where the search was asked from. Not
+      // moved by a running 早送り, which every move by hand puts down
+      // (`showFrame`): under it this did nothing at all.
+      if (seekRate ? playheadMoves !== moves : playhead !== asked) return;
       if (srcToOut(t) !== null) {
         showFrame(t);
         return;
@@ -5940,6 +6046,24 @@ function endHalf() {
   return floor > 0 ? Math.min(frame(), floor) / 2 : frame() / 2;
 }
 
+/// How far IN and OUT put down on one picture can stand apart: one on the
+/// place counted for it and the other on its own stamp, a tick or half a
+/// repeated field from that, where a key came before the stage's answer to
+/// one of them. Taken for ends that had crossed, I and O on one picture
+/// selected everything up to it, and Del took that.
+///
+/// `put` is where the key was pressed, `o` the place counted for it, `other`
+/// the end already there. Both have to be near: past a repeated field the
+/// count for the next picture stands half a frame off this one too, and O, →
+/// and I at once selected OUT's picture instead of all from the next. And an
+/// instant half-way between two pictures, where J puts the playhead there, is
+/// the later one's on the stage: not this end's, where that is the earlier
+/// (`moving`: pressed before the stage had answered).
+function sameEnd(put, o, other, moving) {
+  const near = !src.variable ? frame() * 0.6 : pictureFloor() > 0 ? pictureFloor() / 2 : 0.002;
+  return Math.abs(o - other) < near && other - put < near && put - other < near * (moving ? 0.75 : 1);
+}
+
 // Marking one end leaves the other where it was: IN..OUT is a range you build
 // up by putting down one end and then the other, and moving one of them is no
 // reason to lose the other. Only when the two cross does the end just set
@@ -5956,15 +6080,19 @@ function endHalf() {
 /// only way back to the mark you had was to remember the frame number.
 function setIn(o, mark = true) {
   const moving = mark && onRawPlayhead(o);
+  const put = o;
   o = onCounted(o);
-  const a = atFirstPicture(o) ? 0 : clamp(o, 0, outDur);
+  let a = atFirstPicture(o) ? 0 : clamp(o, 0, outDur);
+  // The one the stage has answered for is the picture's own place.
+  const same = mark && !selGone && a > selB && sameEnd(put, a, selB, moving);
+  if (same && moving) a = selB;
   const raw = moving && a > 0;
   // Both ends on one frame is a selection of that frame, not a crossing:
   // counted as one, I then O on the same frame selected from the start, and
   // the next Del took everything up to it.
   // With nothing selected -- the last ✂ took it -- the other end is the
   // edge of the timeline, not the join the old one collapsed onto.
-  const b = selGone || selB < a ? outDur : selB;
+  const b = same ? a : selGone || selB < a ? outDur : selB;
   if (a === selA && b === selB && !selGone) return;
   if (mark) remember();
   selGone = false;
@@ -5973,6 +6101,7 @@ function setIn(o, mark = true) {
   updateReadouts();
   draw();
   scheduleStrip();
+  if (same && !moving) lookForHole();
   if (raw) ontoPicture("a", a, playhead);
   else if (mark && Math.abs(shownTime - playhead) < 1e-6 && Math.abs(a - playOut()) < 1e-9) endFound("a", shownTime);
 }
@@ -6064,6 +6193,162 @@ function endsArrived() {
     if (!off(o)) continue;
     ontoPicture(which, o, outToSrc(o));
   }
+  // An OUT put down during the walk, saved, or brought back has not been
+  // asked about.
+  lookForHole();
+}
+
+/// The edges ✂ cut at an end the row came back with that stands between two
+/// pictures, during the walk or before the stage has answered `endsArrived`
+/// for it, each `{ at, t, beyond, end }` in the recording's seconds: the edge,
+/// the end it was cut at, `beyond` where the edge is the end of the picture
+/// there and not its start, and `end` where it ends a cut and not begins one.
+/// Until the walk lands nothing says for certain which picture that is -- the
+/// outline's grid is half a frame off the pictures after a repeated field, and
+/// anything off them in recordings joined end to end -- so the cut lands as it
+/// stands, and its edges go onto their pictures once it can be asked
+/// (`edgesLanded`).
+///
+/// And the edges of every cut after it until then: a frame counted on a
+/// timeline that such an edge has made 0.4 of a frame longer stands that far
+/// off its picture in the recording, and the second cut took one picture too
+/// many as the first would have. `after` is the edges before it on the
+/// timeline it was made on, and `by` how far each turned out to move what
+/// follows it.
+let rawEdges = [];
+/// The edges `edgesLanded` is asking about, on which recording, and the last
+/// run of it, which the next one goes behind.
+let edgesOut = { src: null, edges: [], run: null };
+function noteRawEdges(...ends) {
+  if (!src || src.variable || src.pulldown || stillsOnGrid()) return;
+  const slack = Math.max(2 * coarseTick(), frame() * 1e-3);
+  const asking = edgesOut.src === src ? edgesOut.edges : [];
+  const known = asking.concat(rawEdges);
+  const off = (k, o) => {
+    // The end it came back with, until `endsArrived` has asked about it: the
+    // stage's first picture after the walk is waited for before that.
+    if ((!walked() || opening !== null) && !!selArrived && !selArrived.selGone && selArrived[k] === o &&
+        Math.abs(onCounted(o) - o) > slack) return true;
+    if (walked()) {
+      const due = endDue[k === "selA" ? "a" : "b"];
+      return ((!!due && due.src === src && due.o === o) || asking.length > 0) && Math.abs(onCounted(o) - o) > slack;
+    }
+    if (!known.length) return false;
+    const n = (outToSrc(o) - headTime()) / frame();
+    return Math.abs(n - Math.round(n)) * frame() > slack;
+  };
+  for (const [k, o, beyond, end] of ends) {
+    if (o <= 1e-9 || o >= outDur - 1e-9 || !off(k, o)) continue;
+    const t = outToSrc(o);
+    const after = known.filter(
+      (e) => e.at <= t + 1e-9 && cuts.some((c) => Math.abs((e.end ? c.b : c.a) - e.at) < 1e-6),
+    );
+    rawEdges.push({ at: t + (beyond ? onePicture(o) : 0), t, beyond, end, after, by: 0 });
+  }
+}
+
+/// The edges noted by `noteRawEdges`, onto their pictures, in the cuts and
+/// in the history. An edge the walk has moved (recordings joined end to end)
+/// or a later cut has taken is no longer one of theirs, and is left.
+function edgesLanded() {
+  const was = src;
+  if (edgesOut.src !== was) edgesOut = { src: was, edges: [], run: null };
+  const mine = edgesOut;
+  const p = Promise.resolve(mine.run).then(async () => {
+    if (src !== was) return;
+    mine.edges = rawEdges;
+    rawEdges = [];
+    try {
+      await edgesOnto(mine.edges);
+    } finally {
+      mine.edges = [];
+    }
+  });
+  mine.run = p.catch(() => {});
+  return p;
+}
+
+async function edgesOnto(edges) {
+  if (!edges.length || !src || !walked() || stillsOnGrid()) return;
+  const was = src;
+  const ends = { a: selA, b: selB };
+  const to = [];
+  for (const edge of edges) {
+    const { at, beyond, end } = edge;
+    // A later cut was counted on the timeline the edges before it made, and
+    // goes where the frame it names is on the one they make now.
+    const t = edge.t + edge.after.reduce((n, e) => n + e.by, 0);
+    const found = (x) => {
+      to.push([at, x]);
+      edge.by = end ? x - at : at - x;
+    };
+    // A woven timeline's frames are counted, as in `onCounted`.
+    if (src.pulldown) {
+      const f = headTime() + Math.floor((t - headTime()) / frame() + 0.49) * frame();
+      found(beyond ? f + frame() : f);
+      continue;
+    }
+    let pic;
+    let next = null;
+    try {
+      pic = (await invoke("preview", { time: t, width: 64 })).time;
+      if (src === was && src.variable && beyond) next = await pictureAfter(pic);
+    } catch (err) {
+      jlog(`edgesLanded: ${err}`);
+      continue;
+    }
+    if (src !== was || (engineOn !== null && engineOn !== was.path)) return;
+    if (!src.variable && Math.abs(pic - t) > frame()) continue;
+    found(!beyond ? pic : src.variable ? (next ?? src.duration) : pic + rateStep());
+  }
+  const onto = (t) => {
+    const hit = t === null ? undefined : to.find(([at]) => Math.abs(at - t) < 1e-6);
+    return hit ? hit[1] : t;
+  };
+  const ontoCuts = (list) => normalise(list.map((c) => ({ a: onto(c.a), b: onto(c.b) })));
+  // A mark put down by hand past such an edge was counted on the timeline the
+  // edge made, as a later cut was, and goes with it: only one that stands off
+  // the frames as it is and on one once moved, which no other mark does.
+  const offFrame = (t) => {
+    const n = (t - headTime()) / frame();
+    return Math.abs(n - Math.round(n)) * frame() > Math.max(2 * coarseTick(), frame() * 1e-3);
+  };
+  const markOnto = (list) => (t) => {
+    const to = onto(t);
+    if (t === null || to !== t || src.pulldown || src.variable || !offFrame(t)) return to;
+    const by = edges
+      .filter((e) => e.at <= t + 1e-9 && list.some((c) => Math.abs((e.end ? c.b : c.a) - e.at) < 1e-6))
+      .reduce((n, e) => n + e.by, 0);
+    return by !== 0 && !offFrame(t + by) ? t + by : t;
+  };
+  for (const step of past.concat(undone)) {
+    const mark = markOnto(step.cuts);
+    step.cuts = ontoCuts(step.cuts);
+    step.keyframes = step.keyframes.map(mark);
+    step.activeKey = mark(step.activeKey);
+  }
+  const next = ontoCuts(cuts);
+  if (JSON.stringify(next) === JSON.stringify(normalise(cuts))) return;
+  // The timeline closes up or opens by the part of a frame the edges move.
+  // The playhead stays on its picture, and so does an end put down since
+  // this began to ask; one from before it was counted on the outline, and is
+  // that frame of the timeline as it is now.
+  const stay = playhead;
+  const kept = (o, before) => (o === before ? null : o >= outDur - 1e-9 ? Infinity : outToSrc(o));
+  const a = selGone ? null : kept(selA, ends.a);
+  const b = selGone ? null : selB >= outDur - 1e-9 ? Infinity : kept(selB, ends.b);
+  const mark = markOnto(cuts);
+  cuts = next;
+  keyframes = keyframes.map(mark);
+  activeKey = mark(activeKey);
+  afterCutsChanged();
+  playhead = outToSrc(clamp(srcToOutSeam(stay), 0, lastStop()));
+  if (a !== null) selA = Math.min(srcToOutSeam(a), outDur);
+  if (b !== null) selB = b === Infinity ? outDur : srcToOutSeam(b);
+  selB = Math.max(selA, selB);
+  updateReadouts();
+  draw();
+  if (!playing) showFrame(playhead, true);
 }
 
 /// Put the end `which` ("a" or "b"), set at `o` on the playhead standing at
@@ -6106,14 +6391,34 @@ async function ontoPictureNow(which, o, at) {
     return o;
   }
   if (src !== was || selGone || endAsking === src) return o;
+  // Not off another recording's pictures: the next row's walk can be back
+  // while this one is still on screen (`engineOn`, as in `selEndExact`).
+  if (engineOn !== null && engineOn !== was.path) return o;
   // A constant rate with a hole there: no picture of its own to go to.
-  if (!was.variable && Math.abs(pic - at) > frame()) return o;
+  if (!was.variable && Math.abs(pic - at) > frame()) {
+    if (which === "b") lookForHole();
+    return o;
+  }
   const p = srcToOut(pic);
   if (p === null) return o;
+  // O and then I on one instant: IN, asked about second, is still in the way.
+  const second = which === "b" && p < selA ? endDue.a : null;
+  if (second && second.src === was) {
+    await second.p;
+    if (src !== was || selGone || endAsking === src) return o;
+  }
   if (p === o) {
     // On its picture already.
   } else if (which === "a" && selA === o && p <= selB) selA = p;
-  else if (which === "b" && selB === o && p >= selA) selB = p;
+  else if (which === "b" && selB === o && p >= selA) {
+    // And I and then O: IN could not go past OUT. (A varying rate's ✂ has IN
+    // as it answered, and begins on this picture from there: `endsLanded`.)
+    if (!was.variable && selA === o && !endDue.a) {
+      selA = p;
+      endFound("a", pic);
+    }
+    selB = p;
+  }
   else return o;
   endFound(which, pic);
   updateReadouts();
@@ -6121,6 +6426,7 @@ async function ontoPictureNow(which, o, at) {
   if (which === "b") {
     const end = exactOut();
     if (end !== null) pictureAfter(end).catch(() => {});
+    lookForHole();
   }
   return p;
 }
@@ -6382,10 +6688,13 @@ function pointNext(o, at, floor) {
 
 function setOut(o, mark = true) {
   const moving = mark && onRawPlayhead(o);
+  const put = o;
   o = onCounted(o);
-  const b = atLastPicture(o) ? outDur : clamp(o, 0, outDur);
+  let b = atLastPicture(o) ? outDur : clamp(o, 0, outDur);
+  const same = mark && !selGone && b < selA && sameEnd(put, b, selA, moving);
+  if (same && moving) b = selA;
   const raw = moving && b < outDur;
-  const a = selGone || b < selA ? 0 : selA;
+  const a = same ? b : selGone || b < selA ? 0 : selA;
   if (a === selA && b === selB && !selGone) return;
   if (mark) remember();
   selGone = false;
@@ -6402,6 +6711,55 @@ function setOut(o, mark = true) {
   // Not for each step of a drag: only where it is put down.
   const at = mark ? exactOut() : null;
   if (at !== null) pictureAfter(at).catch(() => {});
+  if (mark) lookForHole();
+}
+
+/// Where OUT's picture is the last before a stretch with no pictures on a
+/// recording that keeps to a rate (a broadcast's dropout), and the picture
+/// after it: `{ src, at, next }`, in the recording's seconds.
+///
+/// ✂ ended a frame past OUT there, inside the stretch, and the cutter puts
+/// what is on screen where a range opens: OUT's picture, just cut away, stood
+/// for as long as the stretch lasts. Such a cut ends on the next picture, as
+/// on a variable rate (`selEndExact`). Asked as OUT is put down, and never
+/// waited for: a ✂ quicker than the answer ends a frame past OUT. An OUT
+/// dragged into the stretch and left there (`ontoPictureNow`) is the same,
+/// unless IN is in it too: then no picture is cut away.
+let holeAfter = null;
+async function lookForHole() {
+  if (!askable() || src.variable || selGone || selB >= outDur - 1e-9) return;
+  if (engineOn !== null && engineOn !== src.path) return;
+  const was = src;
+  const at = outToSrc(selB);
+  const from = outToSrc(selA);
+  const step = rateStep();
+  // Not off another recording's pictures, an answer of its own included: the
+  // next row's walk can be back in the wait (`engineOn`).
+  const here = () => src === was && (engineOn === null || engineOn === was.path);
+  const shown = async (time) => (await invoke("preview", { time, width: 64 })).time;
+  try {
+    let next = await shown(at + step);
+    if (!here()) return;
+    if (next <= at + step / 2) next = await pictureAfter(next);
+    // A picture with a repeated field is up for a frame and a half. One
+    // missing picture is a stretch too: the instant asked about is then as
+    // near the one after it, and either may answer.
+    if (next === null || !here() || next - at <= 1.6 * step) return;
+    let up = Infinity;
+    for (let s = 0; up > at + step / 2 && at - s > headTime(); s = s ? s * 2 : step) up = await shown(at - s);
+    if (here() && up >= from - step / 2 && Math.abs(outToSrc(selB) - at) < 1e-6) holeAfter = { src: was, at, next };
+  } catch (e) {
+    jlog(`lookForHole: ${e}`);
+  }
+}
+
+/// `selEnd`, past the stretch `lookForHole` found after OUT.
+function selEndOver() {
+  const end = selEnd();
+  const at = outToSrc(selB);
+  if (!holeAfter || holeAfter.src !== src || Math.abs(holeAfter.at - at) > 1e-6) return end;
+  const k = keeps.find((r) => at >= r.a - 1e-9 && at < r.b);
+  return k ? Math.max(end, k.at + Math.min(holeAfter.next, k.b) - k.a) : end;
 }
 
 /// Pick up the marks saved beside a recording, if any are.
@@ -7795,6 +8153,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
   paintPlanReading();
   // Its last line is the plan of the recording being left.
   showPlanHelp(false);
+  let exact = null;
   try {
     // The container's own answer first, which costs one open. It has
     // everything this window draws with except where the access points are --
@@ -7809,7 +8168,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     // that does not depend on the answer.
     // With the play items where their cuts are owed: they come back put
     // on the pictures the walk finds (`unplayed`; see `applyPlays`).
-    const exact = invoke("open_source", { path: picked, plays: playsDue ? plays : [] });
+    exact = invoke("open_source", { path: picked, plays: playsDue ? plays : [] });
     // A failure has to be somebody's, or the promise is unhandled and the
     // window gets a console error instead of a message. Answered again below.
     exact.then(
@@ -8000,6 +8359,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     selB = !first ? Math.min(saved.selB, outDur) : outDur;
     selGone = first || !!saved.selGone || (selA <= 0 && selB >= outDur - 1e-9);
     selArrived = { selA, selB, selGone };
+    rawEdges = [];
     rawKept = { cuts: normalise(cuts), keys: keyframes.slice(), at: null, poster };
     rejoined = false;
     const measured = !first && Number.isFinite(saved.selOutline) ? saved.selOutline : null;
@@ -8157,7 +8517,11 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     settleMark();
     // The playlist's cuts came with the row; 取消 takes them back.
     if (playsCut.length) undoablePlays();
-    endsArrived();
+    // OK and the rest wait for it, as for a ✂ still asking the stage. IN and
+    // OUT after it: they were counted on the timeline it is about to correct.
+    if (rawEdges.length) {
+      whileCutting(edgesLanded().then(() => (overtaken() ? undefined : endsArrived())), true);
+    } else endsArrived();
     // The waveform once the pictures pass is over, not beside it: that pass
     // reads every packet and outlines the sound on the way past, so what is
     // asked for then is nearly always already kept. Asked beside it, the
@@ -8213,6 +8577,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     if (!replaced) {
       ({ sideBase, discChapters, chaptersDue, marksDue, filesDue, playsDue, unplayedCuts, walkFailed, recountHead } =
         left);
+      if (exact) engineBack(exact, gen);
     }
     outlineLeft = null;
     if (src && src.path === picked && !walked()) {
@@ -8227,6 +8592,27 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
       schedulePlan();
     }
     throw e;
+  }
+}
+
+/// The engine back on the recording up in the window, where the open `gen`
+/// failed before its own was up but its walk (`exact`) came back all the
+/// same: a share that dropped for a moment. Left on the other recording, the
+/// stage went on showing that one's pictures under this row's name.
+async function engineBack(exact, gen) {
+  const up = src;
+  try {
+    await exact;
+    if (gen !== openGen || src !== up || !walked() || engineOn === up.path) return;
+    await invoke("open_source", { path: up.path, plays: [] });
+    if (gen !== openGen || src !== up) return;
+    engineOn = up.path;
+    // Shown and held since, they are the other recording's.
+    previewToken++;
+    forgetGlances();
+    prepare();
+  } catch (e) {
+    jlog(`engineBack: ${e}`);
   }
 }
 
@@ -8733,7 +9119,10 @@ el("set-in").addEventListener("click", () => setIn(playOut()));
 el("set-out").addEventListener("click", () => setOut(playOut()));
 el("prev-scene").addEventListener("click", () => toScene(-1));
 el("next-scene").addEventListener("click", () => toScene(1));
-el("add-key").addEventListener("click", () => addKeyframes([playhead], playhead));
+el("add-key").addEventListener("click", () => {
+  const at = markSpot();
+  addKeyframes([at], at);
+});
 el("strip-step").addEventListener("change", (ev) => {
   // Hand the keyboard back, or the arrow keys would go on changing the
   // spacing instead of stepping through frames.
@@ -8836,7 +9225,11 @@ async function cutSelection(inner, hand = byHand()) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
-  if (src.variable && !(await endsLanded(inner))) return;
+  // Asked again here, not only by `endsLanded`: two presses waiting on one
+  // answer go on together, and the first has cut by the time the second is
+  // here -- a second Ctrl+Del took the picture after the join as well.
+  const had = cuts;
+  if (src.variable && (!(await endsLanded(inner)) || selGone || cuts !== had)) return;
   const a = inner ? selA + onePicture(selA) : atFirstPicture(selA) ? 0 : selA;
   const b = inner
     ? Math.min(selB, Math.max(0, Math.min(outDur - frame(), lastOut())))
@@ -8844,7 +9237,7 @@ async function cutSelection(inner, hand = byHand()) {
       ? outDur
       : src.variable
         ? await exactEnd()
-        : selEnd();
+        : selEndOver();
   if (b === undefined) return;
   // A selection with nothing inside it -- two frames, or one. Taking the
   // inside out of that is taking nothing out.
@@ -8856,6 +9249,7 @@ async function cutSelection(inner, hand = byHand()) {
     return;
   }
   const put = movedTo(moves, from);
+  noteRawEdges(["selA", selA, inner, false], ["selB", selB, !inner, true]);
   applyCuts(cuts.concat(outRangeToSrc(a, b)), hand);
   // The material that was selected is gone and the timeline has closed over
   // it. Collapse the selection onto the join.
@@ -8866,6 +9260,7 @@ async function cutSelection(inner, hand = byHand()) {
   selB = clamp(at + frame(), 0, outDur);
   selGone = true;
   seekOut(keptAt(put, at));
+  if (walked() && rawEdges.length) whileCutting(edgesLanded(), true);
 }
 
 /// Where a hand put the playhead while a ✂ waited on the stage
@@ -8892,8 +9287,11 @@ function keptAt(put, fallback) {
 /// Every one still running, not only the last: a second Del pressed while
 /// the first is asking is dropped at once (`exactEnd`), and taking its place
 /// here let OK go on without waiting for the first.
+///
+/// `asks`: whether it waits on the stage at a constant rate too, which only
+/// the edges of a cut already made do (`edgesLanded`).
 let cutting = null;
-function whileCutting(p) {
+function whileCutting(p, asks = false) {
   const all = cutting ? Promise.allSettled([cutting, p]) : p;
   cutting = all;
   const done = () => {
@@ -8907,7 +9305,7 @@ function whileCutting(p) {
   // The window's cross waits for it too (`tellHold`); only a variable-rate
   // recording's ✂ waits at all (`exactEnd`), and the others' land before
   // anything could be pressed.
-  if (src && src.variable) {
+  if (src && (src.variable || asks)) {
     tellHold();
     // And the list, whose run, batch and saved project would otherwise take
     // the row without the cut (`editor-cutting`, `cutLandedNow` in app.js).
@@ -9056,7 +9454,9 @@ async function cutOutside(hand = byHand()) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
-  if (src.variable && !(await endsLanded(false))) return;
+  // As in `cutSelection`: a ✂ waiting on the same answer goes first.
+  const had = cuts;
+  if (src.variable && (!(await endsLanded(false)) || selGone || cuts !== had)) return;
   const end = src.variable ? await exactEnd() : selEnd();
   if (end === undefined) return;
   const put = movedTo(moves, from);
@@ -9066,6 +9466,7 @@ async function cutOutside(hand = byHand()) {
   // that was a step 取消 took back to the same timeline, and it emptied the
   // redo list -- as 全削除 with nothing to clear did.
   if (JSON.stringify(normalise(next)) === JSON.stringify(normalise(cuts))) return;
+  noteRawEdges(["selA", selA, false, true], ["selB", selB, true, false]);
   applyCuts(next, hand);
   // What is left is what was selected, and a selection of all of it is one
   // Del short of nothing; see `cutSelection`.
@@ -9073,6 +9474,7 @@ async function cutOutside(hand = byHand()) {
   selB = outDur;
   selGone = true;
   seekOut(keptAt(put, 0));
+  if (walked() && rawEdges.length) whileCutting(edgesLanded(), true);
   jlog(`cut outside, kept ${JSON.stringify(keep)}`);
 }
 /// 取消 (`back`) or やり直し, pressed while a ✂ waits on the stage
@@ -9511,7 +9913,10 @@ window.addEventListener("keydown", (ev) => {
     // Beside a mark already on this picture, that mark rather than another.
     const on = markOnPlayhead();
     if (on !== undefined && Math.abs(on - playhead) >= endHalf()) addKeyframes([], on);
-    else addKeyframes([playhead], playhead);
+    else {
+      const at = markSpot();
+      addKeyframes([at], at);
+    }
   }
   // Shift+P saves the frame as a picture file; P alone makes it the cover.
   if (key === "p" && src) {
@@ -11095,6 +11500,13 @@ if (listen) {
         okClosing = null;
       }
       walkedOut = true;
+      // The edges the walk puts onto their pictures given up on too, after
+      // the same 10 s: let go of as a ✂ is above, or the row coming up
+      // waited for them once more.
+      if (cutting) {
+        cutting = null;
+        cutSaid();
+      }
     }
     if (arriving) {
       // The row being left is owed what it was last told it would get: a

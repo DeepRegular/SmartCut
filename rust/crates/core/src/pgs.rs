@@ -185,12 +185,102 @@ fn cleared(body: &[u8]) -> Vec<u8> {
 /// Whether this display set changes a subtitle that is up -- moves it, fades
 /// it by its palette -- rather than bringing its own or taking it down: it
 /// draws nothing for a player that was not sent what it changes.
+///
+/// An acquisition point is one of these. It carries all it shows, but it is
+/// for a player that begins there: one playing on from the set before it
+/// passes it over, having the line already. A range that opened a picture
+/// before one wrote it straight after the clear of the range before, with
+/// nothing that opens an epoch in between, and the line it repeats was not
+/// put up at all by a player that keeps to that.
 pub fn builds_on_another(set: &[Held]) -> bool {
     set.iter()
         .flat_map(|h| segments(&h.data))
         .find(|(kind, _)| *kind == PCS)
         .and_then(|(_, body)| composition(body))
-        .is_some_and(|c| !c.self_contained() && c.objects > 0)
+        .is_some_and(|c| c.state != EPOCH_START && c.objects > 0)
+}
+
+/// A line and the changes made to it since, as one set that puts it up the
+/// way it last stood: the first set's pictures, under the last one's
+/// composition and window and the colours as they ended up.
+///
+/// A line that fades in is one of these for as long as it stands. Sent again
+/// step by step it faded in again where every range inside it opened, over a
+/// tenth to a third of a second.
+///
+/// `None` where there is nothing to fold, or where the changes brought
+/// pictures of their own or show one the first set did not bring: those are
+/// sent again as they came.
+fn folded(sets: &[Vec<Held>]) -> Option<Vec<Held>> {
+    let (first, changes) = sets.split_first().filter(|(_, changes)| !changes.is_empty())?;
+    let of = |set: &'_ [Held], kind: u8| -> Vec<Vec<u8>> {
+        set.iter()
+            .flat_map(|h| segments(&h.data))
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, body)| body.to_vec())
+            .collect()
+    };
+    if changes.iter().any(|set| !of(set, write::ODS).is_empty()) {
+        return None;
+    }
+    let mut opening = of(changes.last()?, PCS).pop()?;
+    let brought: Vec<Vec<u8>> =
+        of(first, write::ODS).iter().filter_map(|b| Some(b.get(..2)?.to_vec())).collect();
+    // Each object's place in the composition: its id, its window, whether it
+    // is cropped, and where it goes; eight bytes, and eight more of a crop.
+    let mut at = 11;
+    for _ in 0..*opening.get(10)? {
+        let place = opening.get(at..at + 8)?;
+        if !brought.iter().any(|id| id[..] == place[..2]) {
+            return None;
+        }
+        at += if place[3] & 0x80 != 0 { 16 } else { 8 };
+    }
+    opening[8] = 0x00; // the colours come with it, and not on their own
+    // A palette segment gives some of a palette's 256 colours, five bytes
+    // each behind its id and version, and leaves the others as they were.
+    type Colours = std::collections::BTreeMap<u8, Vec<u8>>;
+    let mut palettes: Vec<(Vec<u8>, Colours)> = Vec::new();
+    for body in sets.iter().flat_map(|set| of(set, write::PDS)) {
+        let head = body.get(..2)?;
+        let k = match palettes.iter().position(|(h, _)| h[0] == head[0]) {
+            Some(k) => k,
+            None => {
+                palettes.push((head.to_vec(), Colours::new()));
+                palettes.len() - 1
+            }
+        };
+        palettes[k].0 = head.to_vec();
+        for colour in body[2..].chunks_exact(5) {
+            palettes[k].1.insert(colour[0], colour.to_vec());
+        }
+    }
+    let window = sets.iter().rev().find_map(|set| of(set, WDS).pop());
+    let mut palettes = Some(palettes);
+    let mut out = Vec::new();
+    for held in first {
+        let mut data = Vec::with_capacity(held.data.len());
+        for (kind, body) in segments(&held.data) {
+            match kind {
+                PCS => data.extend(packed(PCS, &opening)),
+                WDS => data.extend(packed(WDS, window.as_deref().unwrap_or(body))),
+                // All of them where the first one was.
+                write::PDS => {
+                    for (head, colours) in palettes.take().into_iter().flatten() {
+                        let all: Vec<u8> = head.into_iter().chain(colours.into_values().flatten()).collect();
+                        data.extend(packed(write::PDS, &all));
+                    }
+                }
+                _ => data.extend(packed(kind, body)),
+            }
+        }
+        // A packet of the first set's second palette has nothing left in it.
+        if !data.is_empty() {
+            out.push(Held { pts: held.pts, dts: held.dts, data });
+        }
+    }
+    // Colours with nowhere to go are colours lost.
+    palettes.is_none().then_some(out)
 }
 
 /// One segment wrapped back up as a packet's worth of bytes.
@@ -239,8 +329,9 @@ pub struct Plane {
 /// The most a display set being put together is allowed to hold.
 const MAX_SET_BYTES: usize = 64 << 20;
 /// The most sets kept to put one subtitle up again: its own and the changes
-/// made to it since. A fade is a few dozen palette updates; past this, the
-/// later ones are not sent again.
+/// made to it since. A fade is a few dozen palette updates; past this they
+/// are made one set ([`folded`]), and where they cannot be the later ones are
+/// not sent again.
 const MAX_CHAIN: usize = 64;
 /// And the most packets: a set of the largest objects is a few thousand.
 const MAX_SET_PACKETS: usize = 1 << 16;
@@ -309,14 +400,19 @@ impl Plane {
         if c.self_contained() {
             self.standing = vec![set.clone()];
             self.standing_bytes = bytes;
-        } else if !self.standing.is_empty()
-            && self.standing.len() < MAX_CHAIN
-            && self.standing_bytes + bytes <= MAX_SET_BYTES
-        {
+        } else if !self.standing.is_empty() {
+            if self.standing.len() >= MAX_CHAIN {
+                if let Some(whole) = folded(&self.standing) {
+                    self.standing_bytes = whole.iter().map(|h| h.data.len()).sum();
+                    self.standing = vec![whole];
+                }
+            }
             // Only a chain that has its beginning: a normal case on its own
             // changes pieces this read never saw.
-            self.standing.push(set.clone());
-            self.standing_bytes += bytes;
+            if self.standing.len() < MAX_CHAIN && self.standing_bytes + bytes <= MAX_SET_BYTES {
+                self.standing.push(set.clone());
+                self.standing_bytes += bytes;
+            }
         }
         self.last = Some((opening, framing));
         Some(set)
@@ -351,16 +447,20 @@ impl Plane {
     /// The composition is marked as opening an epoch whatever it was before.
     /// It is: nothing of this stream reached the output before it.
     ///
-    /// The sets that changed it since follow, each moved the same way to
-    /// begin just after the one before it has been shown, so the subtitle
-    /// is put up as it last stood within a few hundredths of a second.
+    /// The sets that changed it since are folded into it, where they changed
+    /// only its colours and its place (see [`folded`]). Where they did more
+    /// they follow it, each moved the same way to begin just after the one
+    /// before it has been shown, so the subtitle is put up as it last stood
+    /// within a few hundredths of a second.
     pub fn replay(&self, at: f64) -> Vec<Held> {
         if !self.occupied || self.standing.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut at = at;
-        for (k, set) in self.standing.iter().enumerate() {
+        let whole = folded(&self.standing).map(|set| [set]);
+        let sets = whole.as_ref().map_or(&self.standing[..], |one| &one[..]);
+        for (k, set) in sets.iter().enumerate() {
             let first = set
                 .iter()
                 .map(|h| h.dts.min(h.pts))
@@ -1375,15 +1475,15 @@ mod tests {
         assert_eq!(spaced.len(), at_once.len());
     }
 
-    /// A fade's step needs the picture it fades; a line of its own, one sent
-    /// again and a clear do not.
+    /// A fade's step needs the picture it fades, and a line sent again the
+    /// one it repeats; a line of its own and a clear do not.
     #[test]
     fn a_change_to_a_line_is_told_from_a_line() {
         let set = |state, objects| [held(1.0, pcs(1, state, objects)), held(1.0, one(END, 0))];
         assert!(builds_on_another(&set(0x00, 1)));
         assert!(!builds_on_another(&set(0x00, 0)));
         assert!(!builds_on_another(&set(EPOCH_START, 1)));
-        assert!(!builds_on_another(&set(ACQUISITION, 1)));
+        assert!(builds_on_another(&set(ACQUISITION, 1)));
         assert!(!builds_on_another(&[held(1.0, one(END, 0))]));
     }
 
@@ -1400,6 +1500,56 @@ mod tests {
         let again = plane.replay(50.0);
         let (_, body) = segments(&again[0].data).next().unwrap();
         assert_eq!(composition(body).unwrap().number, 1);
+    }
+
+    /// A line that has faded in is put up again as it stands, in one set and
+    /// not step by step; one whose change brought a picture as it came.
+    #[test]
+    fn a_line_that_faded_in_is_put_up_as_it_stands() {
+        let pcs = |number: u16, state, object: u16, y: u8| {
+            let mut data = super::tests::pcs(number, state, 1);
+            data[2] += 8;
+            data.extend([object.to_be_bytes()[0], object.to_be_bytes()[1], 0, 0, 0, 100, 0, y]);
+            data
+        };
+        let pds = |entries: &[[u8; 5]]| {
+            packed(write::PDS, &[&[0, 1], &entries.concat()[..]].concat())
+        };
+        let ods = |id: u8| packed(write::ODS, &[0, id, 0, 0xC0, 0, 0, 5, 0, 1, 0, 1, 9]);
+        let mut plane = Plane::default();
+        let set = [pcs(1, EPOCH_START, 0, 10), one(WDS, 10), pds(&[[1, 9, 9, 9, 0], [2, 8, 8, 8, 0]]), ods(0), one(END, 0)];
+        for data in set {
+            plane.feed(held(1.0, data));
+        }
+        for (k, alpha) in [100, 255].into_iter().enumerate() {
+            let k = k as u16;
+            for data in [pcs(2 + k, 0, 0, 20), pds(&[[1, 9, 9, 9, alpha]]), one(END, 0)] {
+                plane.feed(held(1.1 + f64::from(k) / 10.0, data));
+            }
+        }
+        let again = plane.replay(50.0);
+        let bodies: Vec<(u8, &[u8])> = again.iter().flat_map(|h| segments(&h.data)).collect();
+        let kinds: Vec<u8> = bodies.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, [PCS, WDS, write::PDS, write::ODS, END]);
+        let up = composition(bodies[0].1).unwrap();
+        assert_eq!((up.number, up.state, up.objects), (3, EPOCH_START, 1));
+        assert_eq!(bodies[0].1[18], 20, "where it was moved to");
+        assert_eq!(bodies[2].1, [0, 1, 1, 9, 9, 9, 255, 2, 8, 8, 8, 0]);
+        // And however many steps the change took.
+        for alpha in (0..200).chain([77]) {
+            for data in [pcs(3, 0, 0, 20), pds(&[[1, 9, 9, 9, alpha]]), one(END, 0)] {
+                plane.feed(held(2.0, data));
+            }
+        }
+        let again = plane.replay(50.0);
+        let colours = again.iter().flat_map(|h| segments(&h.data)).find(|(k, _)| *k == write::PDS).unwrap();
+        assert_eq!((again.len(), colours.1), (5, &[0, 1, 1, 9, 9, 9, 77, 2, 8, 8, 8, 0][..]));
+        // A change that brings a picture of its own.
+        let steps = plane.standing.len();
+        for data in [pcs(4, 0, 1, 20), ods(1), one(END, 0)] {
+            plane.feed(held(3.0, data));
+        }
+        assert_eq!(plane.replay(50.0).len(), 5 + 3 * steps);
     }
 
     /// The clear is the standing composition with its objects taken out, and

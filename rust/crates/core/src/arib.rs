@@ -941,9 +941,19 @@ pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
             at += 1;
             continue;
         }
+        // Nor is anything written for a character that draws nothing: which
+        // shape of the kanji or the symbol before it is meant, or a joint
+        // between two. A name in UTF-8 carries them, and each went onto a
+        // disc as a geta mark.
+        if unseen(c) {
+            at += c.len_utf8();
+            continue;
+        }
         let (against, body, took): (Option<Writing>, [u8; 2], usize) = match c {
-            '\n' => (None, [0x0D, 0], 1),
-            ' ' => (None, [0x20, 0], 1),
+            '\n' | '\r' => (None, [0x0D, 0], 1),
+            // A tab, a space that does not break: the code has the one space,
+            // and the wide one in the kanji set.
+            _ if c.is_whitespace() && c != '\u{3000}' => (None, [0x20, 0], c.len_utf8()),
             _ => match marker_cell(rest) {
                 Some((pair, len)) => (Some(Writing::Symbols), pair, len),
                 None => {
@@ -1027,6 +1037,16 @@ pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether a character draws nothing of its own: the variation selectors
+/// (`☀` and U+FE0F, `辻` and U+E0100), the zero-width spaces and joiners, and
+/// the byte order mark a text file can open with.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
 }
 
 /// The kana with a voicing mark as a character of its own put back into one:
@@ -1204,6 +1224,15 @@ mod tests {
             encode_within("カ\u{3099}カ\u{3099}", 4),
             encode_within("ガガ", 4)
         );
+    }
+
+    /// Characters that draw nothing, and the spaces a text file has.
+    #[test]
+    fn writes_nothing_for_what_draws_nothing() {
+        assert_eq!(encode("辻\u{E0100}さん☀\u{FE0F}晴れ"), encode("辻さん☀晴れ"));
+        assert_eq!(encode("\u{FEFF}一\u{200B}行目"), encode("一行目"));
+        assert_eq!(encode("一\t二\u{A0}三\r四"), encode("一 二 三\n四"));
+        assert_eq!(decode(&encode("一\u{3000}二")), "一\u{3000}二");
     }
 
     #[test]

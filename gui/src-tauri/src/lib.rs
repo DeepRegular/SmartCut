@@ -936,8 +936,10 @@ fn files_at(input: &str) -> Result<(Vec<Found>, Option<String>), String> {
             // worth stopping for when it was one file among a hundred, but
             // it is the whole answer when it is what was dropped.
             Ok(_) | Err(_) if meta.is_dir() => files_in(&path),
+            // With its causes: "cannot open x.iso" alone says less than the
+            // name of the file already did.
             Err(e) => Err(format!(
-                "{}: {} ({e})",
+                "{}: {} ({e:#})",
                 tr!("ディスクを読めません", "Cannot read the disc"),
                 path.display()
             )),
@@ -4382,35 +4384,16 @@ fn plan_now(ranges: &[(f64, f64)], app: &tauri::AppHandle) -> Result<PlanInfo, S
             }
         }
     }
-    // The plan, and -- where the cut would read the recording again to open
-    // a range's copy (see [`opened_as_cut`]) -- a copy of it to read with the
-    // recording let go, as above.
-    //
-    // A recording with seams is planned on a copy as well, with the lock let
-    // go: the planner reads up to 8 MB at each seam the first time it meets
-    // one (`stretch_last_picture`), and the editor stood still on a disc
-    // title while it did. A copy of one is its points and seams.
-    let (planned, held) = {
-        let guard = locked(&state.0);
-        let src = guard.as_ref().ok_or("no file open")?;
-        if src.joins.is_empty() {
-            let plans = build_plan(src, ranges);
-            let again = (src.video.codec == "h264" && plans.len() > 1).then(|| src.clone());
-            (Some(plans), again)
-        } else {
-            (None, Some(src.clone()))
-        }
-    };
-    let (mut plans, again) = match (planned, held) {
-        (Some(plans), again) => (plans, again),
-        (None, Some(src)) => {
-            let plans = build_plan(&src, ranges);
-            let again = (src.video.codec == "h264" && plans.len() > 1).then_some(src);
-            (plans, again)
-        }
-        (None, None) => unreachable!("a copy is taken wherever no plan is"),
-    };
-    if let Some(src) = again {
+    // On a copy, with the lock let go: the planner reads the recording too. Up
+    // to 8 MB at each seam the first time it meets one
+    // (`stretch_last_picture`), the pictures beside a range's end where the
+    // rate cannot say whether one begins there (`plan_range_on`), and an H.264
+    // copy following another opens it again ([`opened_as_cut`]). The editor
+    // stood still while it did, on a disc title or a slow share. A copy of one
+    // is its points and seams.
+    let src = locked(&state.0).as_ref().ok_or("no file open")?.clone();
+    let mut plans = build_plan(&src, ranges);
+    if src.video.codec == "h264" && plans.len() > 1 {
         opened_as_cut(&src, &mut plans);
     }
     Ok(plan_info(&plans))
@@ -10083,7 +10066,7 @@ fn open_batch_tool(app: tauri::AppHandle) -> Result<bool, String> {
     if batch_live(app.clone()) {
         return Ok(false);
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = own_exe(std::env::current_exe().map_err(|e| e.to_string())?);
     let mut run = std::process::Command::new(exe);
     im_as_before(&mut run);
     let child = run
@@ -10099,6 +10082,23 @@ fn open_batch_tool(app: tauri::AppHandle) -> Result<bool, String> {
     }
     reap(child);
     Ok(true)
+}
+
+/// This program, to start another window of it with.
+///
+/// Linux names a program whose file has been replaced since it started --
+/// a package upgraded under an open window -- by its old path with a word
+/// after it, and neither the batch tool nor a queued project's window opened
+/// until SmartCut was closed: "No such file or directory". The one standing
+/// there now is what the menu would start.
+fn own_exe(named: std::path::PathBuf) -> std::path::PathBuf {
+    if cfg!(target_os = "linux") && !named.exists() {
+        let now = named.to_str().and_then(|n| n.strip_suffix(" (deleted)")).map(std::path::PathBuf::from);
+        if let Some(now) = now.filter(|n| n.is_file()) {
+            return now;
+        }
+    }
+    named
 }
 
 /// Wait for a program this one started, on a thread of its own, so that it
@@ -10254,7 +10254,7 @@ fn center_window(app: tauri::AppHandle, role: State<Role>) {
 /// line and a file manager already do with a `.scproj`.
 #[tauri::command]
 fn open_project_window(path: String, queued: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = own_exe(std::env::current_exe().map_err(|e| e.to_string())?);
     let mut run = std::process::Command::new(exe);
     im_as_before(&mut run);
     run.arg(path);
@@ -11594,6 +11594,23 @@ mod tests {
         std::fs::remove_file(root.join("batch.json")).unwrap();
         let got = free_in(&root, "q", "scproj", &queued_paths(&root).unwrap()).unwrap();
         assert!(got.ends_with("q.scproj"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A window whose program was replaced under it starts the new one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_replaced_while_it_runs_is_started_by_its_path() {
+        let mut root = std::env::temp_dir();
+        root.push(format!("smartcut-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (now, gone) = (root.join("smartcut"), root.join("smartcut (deleted)"));
+        assert_eq!(own_exe(gone.clone()), gone);
+        std::fs::write(&now, b"").unwrap();
+        assert_eq!(own_exe(gone.clone()), now);
+        assert_eq!(own_exe(now.clone()), now);
+        std::fs::write(&gone, b"").unwrap();
+        assert_eq!(own_exe(gone.clone()), gone);
         let _ = std::fs::remove_dir_all(&root);
     }
 

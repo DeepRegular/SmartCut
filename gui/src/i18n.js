@@ -82,7 +82,7 @@ const CATALOG = {
     "project.quitOverBody":
       "カット編集か継ぎ目の設定のウィンドウが開いています。そこで OK を押していない変更は、終了すると失われます。終了しますか？",
     "project.quitRunBody":
-      "ファイルを書き出している途中です。終了すると、いまのファイルは書きかけで止まり、残りも書き出されません。",
+      "ファイルを書き出している途中か、その準備や確認の途中です。終了すると、書きかけのファイルはそのまま残り、まだ書き出していないものは書き出されません。",
     "project.quitAsk": "終了しますか？",
     "project.quitOk": "終了する",
     "project.quitCancel": "キャンセル",
@@ -760,7 +760,7 @@ const CATALOG = {
     "outset.masterSound":
       "映像はどれも同じ形式です。{of} 本中 {n} 本は音声の形式や設定が基準クリップと違うので、結合後のファイルではその音声を最初から最後まで再エンコードします",
     "outset.masterDiffer":
-      "{of} 本中 {n} 本が基準クリップと形式が違うので、全編再エンコードになります",
+      "{of} 本中 {n} 本は基準クリップと形式が違うので、その映像をすべて再エンコードします",
     "outset.masterWhy": "{n}: {clip} — {why}",
     // 差が音声だけのときに、映像側の理由として出す言葉。音声の違いは
     // 下の「音声」の行が別に説明します。
@@ -946,6 +946,11 @@ const CATALOG = {
       "編集画面で「{name}」をまだ読み込んでいます。読み込みが終わってから出力を始めてください。編集画面の OK を押すと、読み込みが終わってから一覧に反映されます（待たずに渡すときは「このまま渡す」を押してください）",
     "out.cutOwed":
       "編集画面での「{name}」のカットがまだ終わっていないので、終わるのを待っています。出力をやめるときは「出力中止」を押してください",
+    "out.readOwed":
+      "編集画面で「{name}」をまだ読み込んでいるので、終わるのを待っています。出力をやめるときは「出力中止」を押してください",
+    "out.weighing": "録画のファイルが変わっていないか確認しています…",
+    "out.rowNotReadAgain":
+      "書き出していません。録画が変わっていたので読み直していましたが、途中で止まりました",
     "out.notReadAgain":
       "「{name}」の録画が変わっていたので読み直していましたが、途中で止まりました。まだ何も書いていません。もう一度「出力開始」を押してください",
     "out.needDiscFolder":
@@ -1358,6 +1363,8 @@ const CATALOG = {
     "editor.walkWait.stop": "待つのをやめる",
     "editor.walkWait.give": "このまま渡す",
     "editor.walkWait.warn": "つないだ録画では、このまま渡すとカットがずれることがあります",
+    "editor.walkWait.edges": "カットの端をフレームに合わせるのを待っています…",
+    "editor.walkWait.edgesWarn": "このまま渡すと、カットの端が 1 フレームずれることがあります",
     "editor.walkWait.giveTitle":
       "読み込みを待たずに、いまの編集内容を一覧に渡します。録画を後ろにつなぎ合わせたファイルでは、つなぎ目より後のカットが別の場所になることがあります",
     "editor.walkWait.stopped": "待つのをやめました。編集した内容はこのウィンドウに残っています。",
@@ -1604,6 +1611,57 @@ const CATALOG = {
       "{ext} には、サンプリング周波数が 16000 Hz に満たない MP3 の音声（この録画は {hz} Hz）を入れられません。" +
       "出力設定の「コンテナタイプ」を .mkv か .mov にするか、「音声」を「すべて再エンコード」にして「音声コーデック」で AAC を選んでください",
     "engine.noLength": "{path}: 長さを読み取れなかったので、結合できません",
+    // What a file, a disc or a run stops on. The system's own words, which
+    // come in the brackets of other lines, are the first five.
+    "engine.sys.noSpace": "ディスクの空き容量がありません",
+    "engine.sys.noFile": "ファイルが見つかりません",
+    "engine.sys.denied": "アクセスする権限がありません",
+    "engine.sys.io": "読み書き中にエラーが起きました",
+    "engine.sys.invalid": "壊れているか、対応していない形式です",
+    "engine.cannotOpen": "{path}: 開けません（{e}）",
+    "engine.noEncoder": "映像のエンコーダーを使えないので、再エンコードできません（{e}）",
+    "engine.noAudioEncoder": "音声のエンコーダーを使えないので、再エンコードできません（{e}）",
+    "engine.noAudioOut": "音声を再生するデバイスを開けません（{e}）",
+    "engine.noEncoderFor": "再エンコードに必要な {codec} のエンコーダーが、この SmartCut に入っていません",
+    "engine.writeFailed": "ファイルへの書き込みに失敗しました（{e}）",
+    "engine.readFailed": "録画を最後まで読み取れませんでした（{e}）",
+    "engine.isTheRecording": "{path} は、いま読み込んでいる録画そのもの（{file}）なので、上書きできません。別の名前かフォルダーを選んでください",
+    "engine.isTheImage": "{path} はトランジションに重ねる画像なので、上書きできません。別の名前かフォルダーを選んでください",
+    "engine.nothingKept": "書き出す映像がありません。すべてカットされているか、残した範囲が 1 フレームより短いか、録画に映像のない部分です",
+    "engine.entryPassed":
+      "{at} 秒のキーフレームが見つからず、次にコピーを始められるのは {found} 秒でした。録画の管理情報が、映像と合っていないようです",
+    "engine.entryMissing": "{at} 秒のキーフレームが見つかりません",
+    "engine.noPictures": "{path}: {a} 秒〜{b} 秒に、デコードできるピクチャがありません",
+    "engine.noPicturesDamaged":
+      "{path}: {a} 秒〜{b} 秒を結合後の形式に再エンコードできませんでした。壊れたパケットが {n} 個あります",
+    "engine.edges": "{because}、範囲の両端を再エンコードできません。範囲の始まりと終わりをキーフレームに合わせれば書き出せます",
+    "engine.edges.vc1": "VC-1 のアドバンストプロファイルのヘッダーがこの録画に見つからないので",
+    "engine.edges.rate": "壊れたパケットのせいで、この録画のフレームレートを {bad} fps と読み違えており（正しくは {good} fps）",
+    "engine.edges.late": "映像が音声よりずっと遅れて始まる録画で、映像の形式を読み取れないので",
+    "engine.edges.qtrle": "この映像（256 色かグレースケールの QuickTime アニメーション）は、読み込めても書き出せないので",
+    "engine.edges.ffv1": "この録画の FFV1 の設定を、SmartCut のエンコーダーでは再現できないので",
+    "engine.noSound": "{path} には、書き出せる音声がありません",
+    "engine.noSoundRange": "残した範囲がないので、書き出す音声がありません",
+    "engine.cannotCarry":
+      "{ext} には、{codec} の{what}を入れられません。出力設定の「コンテナタイプ」を変えてください",
+    "engine.cannotCarrySound":
+      "{ext} には、{codec} の{what}を入れられません。出力設定の「コンテナタイプ」を変えるか、「音声」を「すべて再エンコード」にして「音声コーデック」を選んでください",
+    "engine.soundHold":
+      "{path} には、{codec} の音声をそのまま入れられません。出力設定の「音声」を「すべて再エンコード」にして「音声コーデック」を選んでください",
+    "engine.blendFormat":
+      "この映像のピクセル形式（{format}）では、トランジションを作れません。トランジションなしなら結合できます",
+    "engine.blendImage": "トランジションに重ねる画像 {path} を開けません（{e}）",
+    "engine.blendNoPicture": "トランジションに重ねる画像として {path} が指定されていますが、画像が入っていません",
+    "engine.blendUndecoded": "トランジションに重ねる画像 {path} をデコードできません",
+    "engine.paletteMaster":
+      "基準クリップがパレット形式（PAL8）なので、ほかの映像をその形式に再エンコードできません。別のクリップを基準にしてください",
+    "engine.discRead": "ディスクを読めません: {path}（{e}）",
+    "engine.disc.notUdf": "UDF 形式のディスクイメージではないか、壊れています",
+    "engine.disc.noVideo": "Blu-ray や DVD の映像が入っていません",
+    "engine.disc.noPlaylist": "再生できるプレイリストがありません",
+    "engine.disc.noTitle": "再生できるタイトルがありません",
+    "engine.disc.notOnePiece":
+      "どのタイトルも、マルチアングルや分岐のある作りか、壊れているため、1 本の映像として読めません",
     "engine.hapNoWrite":
       "この映像は、読み込めても書き出せない種類の HAP なので、再エンコードできません。同じ形式の録画だけを、トランジションなしで結合してください",
     // A join refused for its sound: the engine names command-line options,
@@ -1736,7 +1794,7 @@ const CATALOG = {
     "project.quitOverBody":
       "The cut editor or the seam window is still open. Changes there that have not been confirmed with OK will be lost. Quit anyway?",
     "project.quitRunBody":
-      "Files are still being written. If you quit now, the current one is left unfinished and the rest are not written.",
+      "An export is still running. If you quit now, a file being written is left unfinished, and what has not been written yet is not written.",
     "project.quitAsk": "Quit anyway?",
     "project.quitOk": "Quit",
     "project.quitCancel": "Cancel",
@@ -2271,11 +2329,11 @@ const CATALOG = {
     "queue.blank": "Detecting blank stretches: {clip}",
     "queue.quiet": "Detecting silent stretches: {clip}",
     "row.sub":
-      "{len} ({frames} frames)   00:00:00.00-{end}   {w}x{h}   {fps} fps   {codec}{audio}",
+      "{len} ({frames} frame{frames?s})   00:00:00.00-{end}   {w}x{h}   {fps} fps   {codec}{audio}",
     // The same line on a row that has been cut: the length is what the cuts
     // leave, and what was recorded follows it.
     "row.subCut":
-      "{len} ({frames} frames)   before cutting {full}   {w}x{h}   {fps} fps   {codec}{audio}",
+      "{len} ({frames} frame{frames?s})   before cutting {full}   {w}x{h}   {fps} fps   {codec}{audio}",
     "row.noAudio": "   no audio",
     "row.cmRunning": "Detecting commercials {pct}% — {phase}",
     "row.cmQueued": "Commercial detection queued",
@@ -2381,11 +2439,11 @@ const CATALOG = {
     "outset.joinAll": "Write the list as one file",
     "outset.master": "Master clip:",
     "outset.masterLooking": "Working it out…",
-    "outset.masterFits": "The other {n} clip{n?s} are this shape, so they are copied",
+    "outset.masterFits": "Every other clip ({n}) has this shape, so it is copied",
     "outset.masterSound":
       "The pictures are all this shape. {n} of {of} clips have sound in another format or setting, so that sound is re-encoded through the whole joined file",
     "outset.masterDiffer":
-      "{n} of {of} clips are not this shape, so every picture of them is written afresh",
+      "Clips of another shape: {n} of {of}. Every picture of theirs is written afresh",
     "outset.masterWhy": "{n}: {clip} — {why}",
     // What stands in for the video reason where only the sound differs. The
     // audio note below says what about the sound.
@@ -2561,6 +2619,11 @@ const CATALOG = {
       "\"{name}\" is still being read in the editor. Start the output once it has been read to the end; OK in the editor hands your edits over once it has (or press \"Hand over now\" there not to wait)",
     "out.cutOwed":
       "Waiting for a cut made in the editor on \"{name}\" to finish. To give up the run instead, press \"Stop export\"",
+    "out.readOwed":
+      "Waiting for \"{name}\" to be read to the end in the editor. To give up the run instead, press \"Stop export\"",
+    "out.weighing": "Checking whether the recordings have changed…",
+    "out.rowNotReadAgain":
+      "Not written: the recording had changed and was being read again when that was stopped",
     "out.notReadAgain":
       "\"{name}\" had changed and was being read again when that was stopped. Nothing has been written: press \"Start export\" again",
     "out.needDiscFolder": "A BDAV disc needs somewhere to be built: choose an output folder",
@@ -2944,6 +3007,8 @@ const CATALOG = {
     "editor.walkWait.stop": "Stop waiting",
     "editor.walkWait.give": "Hand over now",
     "editor.walkWait.warn": "Handed over now, cuts after a join of recordings may move",
+    "editor.walkWait.edges": "Waiting for the ends of the cut to settle on their frames…",
+    "editor.walkWait.edgesWarn": "Handed over now, an end of the cut may be one frame off",
     "editor.walkWait.giveTitle":
       "Hand your edits to the list without waiting for the read. On a file of recordings joined end to end, cuts after a join may land elsewhere",
     "editor.walkWait.stopped": "Stopped waiting. Your edits are still in this window.",
@@ -3178,6 +3243,70 @@ const CATALOG = {
       "{ext} cannot carry MP3 sound at {hz} Hz: it holds none under 16000 Hz. Set the container to .mkv or .mov on the " +
       "output settings screen, or \"Audio\" to \"Re-encode everything\" with AAC as the \"Audio codec\"",
     "engine.noLength": "{path}: its length could not be read, so it cannot be joined",
+    // What a file, a disc or a run stops on: see the other catalogue.
+    "engine.sys.noSpace": "No space left on device",
+    "engine.sys.noFile": "No such file or directory",
+    "engine.sys.denied": "Permission denied",
+    "engine.sys.io": "Input/output error",
+    "engine.sys.invalid": "Invalid data found when processing input",
+    "engine.cannotOpen": "cannot open {path}: {e}",
+    "engine.noEncoder": "cannot open encoder: {e}",
+    "engine.noAudioEncoder": "cannot open the audio encoder: {e}",
+    "engine.noAudioOut": "cannot open an audio device to play through: {e}",
+    "engine.noEncoderFor": "no encoder for {codec}",
+    "engine.writeFailed": "the file could not be written: {e}",
+    "engine.readFailed": "the recording could not be read to the end ({e})",
+    "engine.isTheRecording":
+      "{path} is the recording being read ({file}); writing there would destroy it. Choose another name or folder",
+    "engine.isTheImage":
+      "{path} is the image laid over a crossing; writing there would destroy it. Choose another name or folder",
+    "engine.nothingKept":
+      "nothing is kept: the ranges left hold no picture to write -- everything was cut away, or what is left is " +
+      "shorter than a picture or lies where the recording has none",
+    "engine.entryPassed":
+      "the entry point at {at}s was not found, and the first picture a copy could start on is at {found}s. The " +
+      "recording's index does not seem to describe its pictures",
+    "engine.entryMissing": "could not find the entry point at {at}s",
+    "engine.noPictures": "{path}: no pictures decoded between {a} and {b}",
+    "engine.noPicturesDamaged":
+      "{path}: {a}-{b} has no pictures that can be written into the file's own shape -- {n} packet(s) there are damaged",
+    "engine.edges":
+      "{because}, so the pictures at the ends of a range cannot be re-encoded. Ranges whose ends fall on the recording's " +
+      "own key pictures can still be cut",
+    "engine.edges.vc1": "this recording never states a VC-1 advanced-profile sequence header",
+    "engine.edges.rate":
+      "the recording's picture rate was misread: a damaged packet says {bad} fps, where the recording's own header " +
+      "says {good} fps",
+    "engine.edges.late": "the pictures' format could not be read: they start long after the sound",
+    "engine.edges.qtrle":
+      "these pictures are QuickTime Animation in 256 colours or greys, which can be read but not written",
+    "engine.edges.ffv1": "this recording's FFV1 settings are ones the encoder here does not reproduce",
+    "engine.noSound": "{path} has no sound to write",
+    "engine.noSoundRange": "nothing is kept, so there is no sound to write",
+    "engine.cannotCarry":
+      "{ext} cannot carry {codec} {what}. Choose another \"Container\" on the output settings screen",
+    "engine.cannotCarrySound":
+      "{ext} cannot carry {codec} {what}. Choose another \"Container\" on the output settings screen, or set " +
+      "\"Audio\" to \"Re-encode everything\" and choose an \"Audio codec\"",
+    "engine.soundHold":
+      "{path} cannot hold {codec} sound as it is. Set \"Audio\" to \"Re-encode everything\" on the output settings " +
+      "screen and choose an \"Audio codec\"",
+    "engine.blendFormat":
+      "a transition cannot be made in {format} pictures. Such a recording can still be joined, with no transition " +
+      "between the clips",
+    "engine.blendImage": "the image over the transition, {path}: {e}",
+    "engine.blendNoPicture": "{path} has no picture in it to lay over the transition",
+    "engine.blendUndecoded": "{path} could not be decoded into a picture",
+    "engine.paletteMaster":
+      "pictures cannot be written afresh into a palette (PAL8) master such as this one: make another clip the master",
+    "engine.discRead": "Cannot read the disc: {path} ({e})",
+    "engine.disc.notUdf": "not a UDF disc image, or a damaged one",
+    "engine.disc.noVideo": "there is no Blu-ray or DVD video on it",
+    "engine.disc.noPlaylist": "no playable playlist on this disc",
+    "engine.disc.noTitle": "no playable title on this disc",
+    "engine.disc.notOnePiece":
+      "none of this disc's titles is laid out in one piece (an angle block, a seamless branch, a title in several " +
+      "chains, or a damaged chain), which this does not read",
     "engine.hapNoWrite":
       "these pictures are a kind of HAP that can be read but not written, so none can be written afresh: join " +
       "recordings of one shape, with no transition",
@@ -3354,11 +3483,13 @@ function fill(text, vars) {
 export function t(key, vars) {
   const text = CATALOG[lang]?.[key] ?? CATALOG.ja[key] ?? key;
   // An error handed in to be said is said in the language in force where it
-  // is one of the engine's refusals: see `engineSays`.
-  if (vars && "e" in vars && vars.e != null) {
-    const e = String(vars.e);
+  // is one of the engine's refusals: see `engineSays`. As `{e}`, or as the
+  // `{why}` of a line that could not be saved.
+  for (const name of ["e", "why"]) {
+    if (vars?.[name] == null) continue;
+    const e = String(vars[name]);
     const said = engineSays(e);
-    if (said !== e) vars = { ...vars, e: said };
+    if (said !== e) vars = { ...vars, [name]: said };
   }
   return fill(text, vars);
 }
@@ -3682,7 +3813,149 @@ const ENGINE = [
       first: m[2],
     }),
   ],
+  // What the system or libav answers with, bare or inside another line's {e}.
+  [/^No space left on device(?: \(os error \d+\))?$/, "engine.sys.noSpace", () => ({})],
+  [/^No such file or directory(?: \(os error \d+\))?$/, "engine.sys.noFile", () => ({})],
+  [/^Permission denied(?: \(os error \d+\))?$/, "engine.sys.denied", () => ({})],
+  [/^Input\/output error(?: \(os error \d+\))?$/, "engine.sys.io", () => ({})],
+  [/^Invalid data found when processing input$/, "engine.sys.invalid", () => ({})],
+  // The encoders and the sound device first: the last would take them for a
+  // file's name.
+  [/^(?:[\s\S]*: )?cannot open encoder: ([\s\S]*)$/, "engine.noEncoder", (m) => ({ e: m[1] })],
+  [/^(?:[\s\S]*: )?no encoder for (\w+)$/, "engine.noEncoderFor", (m) => ({ codec: codecSaid(m[1]) })],
+  [/^(?:[\s\S]*: )?cannot open audio encoder: ([\s\S]*)$/, "engine.noAudioEncoder", (m) => ({ e: m[1] })],
+  [/^cannot open audio output for [^:]*: ([\s\S]*)$/, "engine.noAudioOut", (m) => ({ e: m[1] })],
+  [/^cannot open ([\s\S]*): ([^:]*)$/, "engine.cannotOpen", (m) => ({ path: m[1], e: m[2] })],
+  // Handed over with its causes (`{e:#}`): what was being written, then why.
+  [
+    /^(?:[\s\S]*: )?writing (?:picture \d|a repeated picture|sound |the last of the sound|what was held back)[\s\S]*: ([^:]*)$/,
+    "engine.writeFailed",
+    (m) => ({ e: m[1] }),
+  ],
+  [
+    /^(?:[\s\S]*: )?the recording could not be read to the end \(([\s\S]*)\)$/,
+    "engine.readFailed",
+    (m) => ({ e: m[1] }),
+  ],
+  [
+    /^([\s\S]*) is the recording being read \(([\s\S]*)\); writing there would destroy it\. Choose another name or folder$/,
+    "engine.isTheRecording",
+    (m) => ({ path: m[1], file: m[2] }),
+  ],
+  [
+    /^([\s\S]*) is the image laid over a crossing; writing there would destroy it$/,
+    "engine.isTheImage",
+    (m) => ({ path: m[1] }),
+  ],
+  [/^nothing is kept: the ranges left hold no picture to write -- [\s\S]*$/, "engine.nothingKept", () => ({})],
+  [
+    /^the entry point at (-?[\d.]+)s was passed without being met, [\s\S]* further on, at (-?[\d.]+)s\. [\s\S]*$/,
+    "engine.entryPassed",
+    (m) => ({ at: m[1], found: m[2] }),
+  ],
+  [/^could not find the entry point at (-?[\d.]+)s$/, "engine.entryMissing", (m) => ({ at: m[1] })],
+  [
+    /^([\s\S]*): no pictures decoded between (-?[\d.]+) and (-?[\d.]+)$/,
+    "engine.noPictures",
+    (m) => ({ path: m[1], a: m[2], b: m[3] }),
+  ],
+  [
+    /^([\s\S]*): (-?[\d.]+)-(-?[\d.]+) has no pictures that can be written into the file's own shape -- (\d+) packet\(s\) there are damaged$/,
+    "engine.noPicturesDamaged",
+    (m) => ({ path: m[1], a: m[2], b: m[3], n: m[4] }),
+  ],
+  // Why the pictures at the ends of a range cannot be written afresh, each
+  // with the one way out: ends on key pictures.
+  [
+    /^this recording never states an advanced-profile sequence header, [\s\S]*$/,
+    "engine.edges",
+    () => ({ because: t("engine.edges.vc1") }),
+  ],
+  [
+    /^the recording's picture rate was misread: [\s\S]* saying ([\d.]+) fps, where the recording's own header says ([\d.]+) fps, [\s\S]*$/,
+    "engine.edges",
+    (m) => ({ because: t("engine.edges.rate", { bad: m[1], good: m[2] }) }),
+  ],
+  [
+    /^the pictures' format could not be read: they start long after the sound, [\s\S]*$/,
+    "engine.edges",
+    () => ({ because: t("engine.edges.late") }),
+  ],
+  [
+    /^these pictures are QuickTime Animation in 256 colours or greys, [\s\S]*$/,
+    "engine.edges",
+    () => ({ because: t("engine.edges.qtrle") }),
+  ],
+  [
+    /^this FFV1 recording's pictures are written against a configuration [\s\S]*$/,
+    "engine.edges",
+    () => ({ because: t("engine.edges.ffv1") }),
+  ],
+  [/^([\s\S]*) has no sound to write$/, "engine.noSound", (m) => ({ path: m[1] })],
+  [/^nothing is kept, so there is no sound to write$/, "engine.noSoundRange", () => ({})],
+  // The engine's way out of these three is a command-line option or a name
+  // typed for the file; the window's is a control.
+  [
+    /^a (\.?\w+) cannot carry (\w+) (pictures|sound): it [\s\S]* greys out the ones that cannot hold a given recording$/,
+    (m) => (m[3] === "sound" ? "engine.cannotCarrySound" : "engine.cannotCarry"),
+    (m) => ({ ext: m[1], codec: m[2], what: t(`engine.why.${m[3]}`) }),
+  ],
+  [
+    /^a (\.?\w+) cannot carry these (\w+) (pictures): [\s\S]* holds them as they are$/,
+    "engine.cannotCarry",
+    (m) => ({ ext: m[1], codec: m[2], what: t(`engine.why.${m[3]}`) }),
+  ],
+  [
+    /^([\s\S]*) cannot hold (?:linear PCM \((\w+)\)|(\w+) sound)\. Name the file [\s\S]*$/,
+    "engine.soundHold",
+    (m) => ({ path: m[1], codec: codecSaid(m[2] || m[3]) }),
+  ],
+  [
+    /^a transition cannot be made in (\w+) pictures: [\s\S]*$/,
+    "engine.blendFormat",
+    (m) => ({ format: m[1] }),
+  ],
+  [
+    /^the image over the transition, ([\s\S]*): ([^:]*)$/,
+    "engine.blendImage",
+    (m) => ({ path: m[1], e: m[2] }),
+  ],
+  [
+    /^([\s\S]*) has no picture in it to lay over the transition$/,
+    "engine.blendNoPicture",
+    (m) => ({ path: m[1] }),
+  ],
+  [/^([\s\S]*) could not be decoded into a picture$/, "engine.blendUndecoded", (m) => ({ path: m[1] })],
+  [
+    /^pictures cannot be written afresh into a palette \(PAL8\) master such as this one: [\s\S]*$/,
+    "engine.paletteMaster",
+    () => ({}),
+  ],
+  // A disc that would not open: the backend's line, with the engine's reason
+  // in its brackets.
+  [
+    /^(?:ディスクを読めません|Cannot read the disc): ([\s\S]*?) \(((?:cannot open )?\1(?:: | is )[\s\S]*|(?:none of )?this (?:disc|image)[\s\S]*|[^()]*)\)$/,
+    "engine.discRead",
+    (m) => ({ path: m[1], e: discWhy(m[1], m[2]) }),
+  ],
+  [/^[\s\S]* is not a UDF image(?:: [\s\S]*)?$/, "engine.disc.notUdf", () => ({})],
+  [/^[\s\S]*: no (?:BDMV or BDAV|VIDEO_TS) directory (?:here|on this image)$/, "engine.disc.noVideo", () => ({})],
+  [/^[\s\S]*: no playable playlist on this disc$/, "engine.disc.noPlaylist", () => ({})],
+  [/^[\s\S]*: no playable title on this disc$/, "engine.disc.noTitle", () => ({})],
+  [/^none of this disc's titles is laid out in one piece [\s\S]*$/, "engine.disc.notOnePiece", () => ({})],
 ];
+
+/// Why the disc at `path` would not open, for the brackets after its name:
+/// less that name where the reason begins with it again. A read that failed
+/// is said as that, and not as an image of another kind.
+function discWhy(path, why) {
+  const open = `cannot open ${path}: `;
+  if (why.startsWith(open)) return why.slice(open.length);
+  const read = `${path} is not a UDF image: `;
+  if (why.startsWith(read) && /\(os error \d+\)$/.test(why)) return why.slice(read.length);
+  const said = engineSays(why);
+  return said === why && why.startsWith(`${path}: `) ? why.slice(path.length + 2) : said;
+}
 
 /// `text` in the language in force where it is one of `ENGINE`, and as it
 /// came otherwise.
@@ -3690,7 +3963,7 @@ export function engineSays(text) {
   const s = String(text ?? "");
   for (const [re, key, vars] of ENGINE) {
     const m = re.exec(s);
-    if (m) return t(key, vars(m));
+    if (m) return t(typeof key === "function" ? key(m) : key, vars(m));
   }
   return s;
 }

@@ -61,16 +61,15 @@ where there is one. The release notes link here rather than listing these.
   inside a range: part of the sound does not play once written to `.mp4`,
   `.mkv`, `.mov`, `.m4a` or `.mka`.
 - In a `.ts` with B pictures whose picture clock jumps ahead at a pause, a range
-  that opens after the pause can be refused with "the entry point ... was
-  passed without being met".
+  that opens after the pause can be refused: "the entry point at ... was
+  not found" in the window, "... was passed without being met" on the command
+  line.
 - H.264 `.mxf` with B pictures made by ffmpeg: `--still` can give the
   neighbouring picture, and a cut can lose one.
 - `.mkv` with B pictures made by ffmpeg's libxvid loses a picture at each seam.
   `--verify` shows it.
 - MP3 sound has about 43 ms of silence at the head of the output and at each
   seam: the first frame after a cut keeps part of its data in the frame before.
-- In a join, "the clip after, fading in" (`--join-fade-in`) does not apply at
-  the head of a clip whose sound is AC-3, E-AC-3, MP3 or Opus.
 - A `.mkv` whose copy was cut short (an interrupted copy or download of a
   finished file) still states its full length. Joined, it leaves a gap of up to
   a few seconds after its last picture. Cutting the file alone is right.

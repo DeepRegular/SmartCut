@@ -225,6 +225,15 @@ export const MENU_LEAST = 120;
 export const inDropMenu = (ev) =>
   ev.target instanceof Element && !!ev.target.closest(".drop-menu");
 
+/// How `wireDrops` takes a control over, for one that did not exist when it
+/// ran -- a control drawn into a panel whose text is written afresh.
+let adopt = null;
+
+/// Take over a `.drop > select` built after `wireDrops` ran.
+export function adoptDrop(select) {
+  if (adopt) adopt(select);
+}
+
 /// Draw this window's `<select>` popups instead of letting the platform do it.
 ///
 /// A native popup is the platform's to place, and both windows have lists it
@@ -240,15 +249,6 @@ export const inDropMenu = (ev) =>
 /// what that draws has to answer a keyboard too, because the control it
 /// stands in for did.
 ///
-/// How `wireDrops` takes a control over, for one that did not exist when it
-/// ran -- a control drawn into a panel whose text is written afresh.
-let adopt = null;
-
-/// Take over a `.drop > select` built after `wireDrops` ran.
-export function adoptDrop(select) {
-  if (adopt) adopt(select);
-}
-
 /// Called once per window, after the markup is up. Every `.drop > select` in
 /// the page is taken over; one built later is handed to `adoptDrop`.
 export function wireDrops() {
@@ -321,8 +321,14 @@ export function wireDrops() {
       paint();
     };
 
-    /// Whether the cursor may not stand on this row.
-    const off = (i) => !items[i] || items[i].classList.contains("off");
+    /// Whether the cursor may not stand on this row. Asked of the control as
+    /// well as of the list drawn from it: an answer can be greyed while the
+    /// list is up, when the engine's own comes back (`lockUnwritable`).
+    const off = (i) =>
+      !items[i] ||
+      items[i].classList.contains("off") ||
+      select.disabled ||
+      !!select.options[i]?.disabled;
 
     /// The next row `dir` away that it may, if there is one.
     const step = (dir) => {

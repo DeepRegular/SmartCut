@@ -312,9 +312,17 @@ fn run(
     // What the track becomes. Settled by the picture writer's own planner, so
     // that an audio-only run and an ordinary one cannot disagree about it.
     let holds = |id: ff::codec::Id| file_holds(output, id);
+    let rated = crate::cut::rated_for(
+        &info,
+        pieces
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| *n != master)
+            .filter_map(|(n, _)| track_for(pieces, master, n, opts).ok()),
+    );
     let mut setup = crate::cut::plan_audio(
         &shape.src.input.url,
-        &info,
+        &rated,
         opts,
         false,
         shape.src.on_a_ts,
@@ -590,6 +598,12 @@ fn run(
     } else {
         None
     };
+    LAST_PAGE.with(|page| {
+        let pages = setup.target == ff::codec::Id::VORBIS
+            && recoder.is_none()
+            && matches!(octx.format().name(), "ogg" | "ogv" | "oga");
+        *page.borrow_mut() = pages.then(|| VorbisEnd::new(Some(params.clone())));
+    });
     // The element a track that names its channels in a program config
     // element gives them in, for the file's first frame. See `opening_pce`
     // in [`crate::cut`].
@@ -1030,9 +1044,24 @@ fn run(
             let short = if opened { laid - written } else { 0.0 };
             // Not where the file closes its holes up: nothing would stand in
             // for the sound missing, and what follows it would be early.
-            let broke = broke_off && opened && recoder.is_none() && !gap.closes();
-            let drift = drift_from(written, &mut laid, broke);
-            let owed = if drift == 0.0 && (short > 0.5 || (broke && short > 0.0)) { short } else { 0.0 };
+            //
+            // Nor where the crossing before has shown this clip's first
+            // seconds: what they sound like was not cut away, and the drift
+            // reaches back for it. The same in [`crate::cut`].
+            let shown = match piece.ranges.first() {
+                Some(own) if k == 0 && n > 0 && crossed[n - 1].is_some() => (range.0 - own.0).max(0.0),
+                _ => 0.0,
+            };
+            let back = reaches_back(short, shown);
+            let broke = broke_off && opened && recoder.is_none() && !gap.closes() && short > back;
+            // The silence is as much shorter as the drift reaches back.
+            let (drift, owed) = if broke {
+                laid = written + back;
+                (-back, short - back)
+            } else {
+                let drift = drift_from(written, &mut laid);
+                (drift, if drift == 0.0 && short > 0.5 { short } else { 0.0 })
+            };
             let ramp = fades_for(
                 fades.get(at).copied().unwrap_or((0.0, 0.0)),
                 track.sample_rate,
@@ -1270,6 +1299,9 @@ fn run(
             written = write_encoded(&mut octx, packet, pts, clock)?.max(written);
         }
     }
+    if let Some(last) = LAST_PAGE.with(|page| page.borrow_mut().as_mut().and_then(VorbisEnd::last)) {
+        last.write_interleaved(&mut octx)?;
+    }
     // AIFF counts its chunk sizes in 32 bits as RIFF does, and has no RF64 to
     // fall back on: past four gigabytes libavformat writes the sizes wrapped
     // and says nothing, and what is left is a file every reader takes to be a
@@ -1481,7 +1513,19 @@ fn shown_to(src: &Source, a: f64, b: f64) -> f64 {
         if src.video.variable_rate || end <= first || (end - b).abs() < 1e-6 { b } else { end }
     };
     if b >= src.duration {
-        return on_fields();
+        // **Pictures past the stated length**: an `ffmpeg -c copy -t` file
+        // ends on a P picture whose B pictures were left behind, and its
+        // length counts pictures, not where the last one is shown. The cut
+        // writes that picture and lays what follows after it; laid from the
+        // length, a recording joined on was 69 ms early against the cut.
+        let mut last = None;
+        if !src.video.variable_rate && !crate::cut::comes_as_stills(&src.video) {
+            let slack = crate::cut::on_a_picture_slack(&src.video);
+            while let Some(p) = crate::plan::picture_after(src, last.unwrap_or(b), slack) {
+                last = Some(p);
+            }
+        }
+        return last.map_or_else(on_fields, |p| p + fd);
     }
     // Not on a recording whose pictures vary: there the cut holds the last
     // picture to the range's end, not for an average frame past its start
@@ -1770,21 +1814,38 @@ fn cut_opens(src: &Source, range: (f64, f64)) -> Option<f64> {
 /// rather than a drift, and the count starts over from where the sound is.
 /// The rule `pick_from` has in [`crate::cut`].
 ///
-/// **Or where the sound of the range before broke off** (`broke`, see
-/// [`breaks_off`]), however little is missing.
-fn drift_from(written: f64, laid: &mut f64, broke: bool) -> f64 {
+/// Where the sound of the range before broke off (see [`breaks_off`]) it is
+/// not asked, however little is missing: see [`reaches_back`].
+fn drift_from(written: f64, laid: &mut f64) -> f64 {
     let drift = written - *laid;
-    if drift < if broke { 0.0 } else { -0.5 } {
+    if drift < -0.5 {
         *laid = written;
         return 0.0;
     }
     drift
 }
 
+/// How much of the sound missing in front of a range (`lack`), where the
+/// range before broke off (see [`breaks_off`]), the range may open early to
+/// fill: what a dissolve or a wipe has shown of it already (`shown`, nought
+/// anywhere else), whose sound nobody cut away. The rest is silence.
+///
+/// All of the lack or none of it, a crossing of 0.2 s after sound that ends
+/// 0.3 s early had no sound for the whole 0.3. Past half a second the track
+/// ran out, as everywhere, and nothing is filled.
+pub(crate) fn reaches_back(lack: f64, shown: f64) -> f64 {
+    if lack > 0.5 { 0.0 } else { shown.min(lack).max(0.0) }
+}
+
 /// Whether a range's sound broke off before the range's end: its last frame
 /// ended at `reached` (the range's start where it has none), more than a
-/// frame (`dur`) in front of `end`. Asked only once a frame of the track has
-/// come past the end: a track that has run out has nothing more to be early.
+/// frame (`dur`) in front of `end`.
+///
+/// **Whether or not the track goes on.** Asked only where a frame of it came
+/// past the end, it missed a dropout of more than five seconds (the read is
+/// over before the sound is back) and a clip whose sound stops before its
+/// pictures: the next range, or the recording joined on, opened up to 0.47 s
+/// early on sound the cut had taken away.
 ///
 /// **A dropout is not a drift.** Ordinary frames run on to the range's end
 /// and over it, and what the ranges come to in whole frames is taken back by
@@ -2442,8 +2503,9 @@ fn take_range(
         // Where a frame was left out as broken, until a frame of the range
         // after it says so. See `whole_adts` below.
         let mut left_out: Vec<f64> = Vec::new();
-        // See [`breaks_off`].
-        let mut broke = false;
+        // How long the last frame the range laid is, or the one that ended
+        // a range with none. See [`breaks_off`].
+        let mut last_dur = 0.0f64;
         let mut first: Option<Opening> = None;
         // Where the last of the track's frames passed over before the range
         // opens ended. See `head_owed`.
@@ -2503,7 +2565,7 @@ fn take_range(
         // waits in `due`; what it still holds when the read ends is taken last.
         let mut late = crate::input::LateFrames::new(&ictx, 1);
         // Where the pictures say the range is over. See [`TrackStop`].
-        let mut ends = TrackStop::default();
+        let mut ends = TrackStop { waits: true, ..Default::default() };
         let mut due = std::collections::VecDeque::new();
         let mut read_over = false;
         let mut packets = ictx.read_packets();
@@ -2651,7 +2713,9 @@ fn take_range(
                 let reach = if recoder.is_some() { fed_to } else { reached.or(before) }.unwrap_or(range.0);
                 let gapped = t - reach > dur / 2.0 + 1e-3;
                 if !gapped || !next_starts_before(&mut packets, &mut late, &mut due, &mut read_over, &mut ends, track, src, range.1, t + dur / 2.0) {
-                    broke = breaks_off(reached.unwrap_or(range.0), range.1, dur);
+                    if reached.is_none() {
+                        last_dur = dur;
+                    }
                     break;
                 }
                 // Not handed to the encoder, which places by the stamp, and
@@ -2681,8 +2745,10 @@ fn take_range(
             // inside the dropout (`--keep 8.7-9.2` of one from 8.49 to 9.45)
             // still reached past its end by the part of the frame before the
             // range, and the next range opened that much late (0.23 s).
-            // Whether the range takes the frame at all is still asked of its
-            // stated length (`whole`), as the cut with pictures asks it.
+            // Whether the range takes the frame at all is asked of its own
+            // length (`sounds`): asked of the stated one, a range opening in
+            // the first half of a dropout began on the frame in front of it,
+            // sound the cut took away, up to seconds from before the range.
             //
             // And up to where the dropout ends, where that is inside the
             // range: a range opening inside one (`--keep 8.7-12` of one from
@@ -2693,12 +2759,25 @@ fn take_range(
             // range opening that much late (kept sound lost) from a later
             // one. `at` is where the frame is counted from.
             let whole = dur;
-            let (dur, at, long) = match lengths.again(&packet) {
-                Some(own) if own > 0.0 && dur > 4.0 * own * held => {
+            let own = lengths.again(&packet).filter(|&own| own > 0.0);
+            let (dur, at, long, sounds) = match own {
+                Some(own) if dur > 4.0 * own * held => {
                     let at = t.max(range.0);
-                    (((t + dur).min(range.1) - at).max(own), at, true)
+                    (((t + dur).min(range.1) - at).max(own), at, true, own * held)
                 }
-                _ => (dur, t, false),
+                _ => (dur, t, false, dur),
+            };
+            // **What a file with no clock plays for it**, where the container
+            // states it a little off: a recorder's sound clock drifting
+            // against its pictures is an MP4's in each frame's stated length,
+            // and counted so the drift was never taken back (200 ppm over ten
+            // minutes and forty ranges: 35 ms early by the eleventh and
+            // growing). Not a length half or twice the frame's, which is
+            // libavcodec's guess at an HE-AAC track's; one longer by more than
+            // half the frame is a hole (`longer`).
+            let plays = match own.map(|own| own * held) {
+                Some(own) if gap.bare() && dur - own > -own / 4.0 && dur - own <= own / 2.0 && (dur - own).abs() > 1e-7 => own,
+                _ => dur,
             };
             if let Some(re) = recoder.as_deref_mut() {
                 // The re-encoder is handed every frame the range touches and
@@ -2730,7 +2809,7 @@ fn take_range(
             // errors do not add up. The picture writer's own rule; see
             // `take_audio` there, which records why being cleverer is not
             // available.
-            if t + whole / 2.0 <= pick_from {
+            if t + sounds / 2.0 <= pick_from {
                 if whole > 0.0 {
                     before = Some(t + whole);
                     dropped = long;
@@ -3153,6 +3232,7 @@ fn take_range(
                 Some(r) => r.max(at + dur),
                 None => head_stray.unwrap_or(at) + dur,
             });
+            last_dur = dur;
             if !stray && head_stray.is_none() {
                 latest = Some(latest.map_or(t, |l| l.max(t)));
             }
@@ -3195,14 +3275,14 @@ fn take_range(
                     let tag = (written, dur, packet.duration());
                     let ready = m.take(&src.input.url, track.stream_index, data, t, dur, tag);
                     write_mended(octx, ready, clock)?;
-                    written += dur;
+                    written += plays;
                     continue;
                 }
                 let ready = m.through(data, t, dur);
                 write_mended(octx, ready, clock)?;
             }
             write_copied(octx, packet, written, dur, clock)?;
-            written += dur;
+            written += plays;
         }
         // Nothing of the track at all after the seek: past all of it.
         if again && !met {
@@ -3236,6 +3316,10 @@ fn take_range(
         } else {
             trail.get(trail.len() / 2).copied().unwrap_or(0.0).clamp(0.0, closed_holes)
         };
+        // However the read ended: on a frame past the range, on the pictures
+        // passing it with none (the track gone for more than five seconds),
+        // or with the recording.
+        let broke = breaks_off(reached.unwrap_or(range.0), range.1, last_dur);
         return Ok((written, first, holes, kept_owed, lost + closed_head, broke));
     }
 }
@@ -3426,8 +3510,15 @@ pub(crate) fn put_back(packet: &mut ff::Packet, by: f64, tb: f64) {
 /// ahead by reception, ten seconds before the end of a range, ended the read
 /// there, and the sound-only file was 19.1 s of the cut's 30.
 ///
-/// Neither moves where an ordinary read ends: it ends on the first frame of
-/// the track past the range, long before the pictures are past it.
+/// **And for longer while a track met in this read is short of the end**, up
+/// to [`GONE`] of pictures with none of it, as the cut with pictures reads on
+/// (`STILL_ARRIVING` in [`crate::cut`]): a transport stream's reader hands a
+/// packet of sound over when the next one begins, so the frames in the last
+/// one before a dropout of more than five seconds had not been handed over
+/// yet, and up to 0.17 s of kept sound in front of the dropout was left out.
+///
+/// None of these moves where an ordinary read ends: it ends on the first frame
+/// of the track past the range, long before the pictures are past it.
 #[derive(Default)]
 pub(crate) struct TrackStop {
     past: crate::index::PastStop,
@@ -3435,7 +3526,16 @@ pub(crate) struct TrackStop {
     pictures: Option<f64>,
     /// How far the pictures have been read ahead of the track's frames.
     lead: f64,
+    /// The track's last frame, and the pictures' time when it was read.
+    heard: Option<(f64, f64)>,
+    /// Whether the read waits for a track gone quiet. The preview's do not:
+    /// its meter asks many times a second.
+    waits: bool,
 }
+
+/// How long a track met in a read is waited for past the range's end, in the
+/// pictures' time since its last frame. See [`TrackStop`].
+const GONE: f64 = 30.0;
 
 impl TrackStop {
     /// A picture read at `t`: whether the read for a range ending at `end`
@@ -3444,7 +3544,7 @@ impl TrackStop {
         let Some(t) = t else { return false };
         let stop = end + 5.0 + self.lead;
         if self.past.ends(t, stop, t >= stop) {
-            return true;
+            return !self.waits || !self.heard.is_some_and(|(at, when)| at < end && t - when <= GONE);
         }
         if t < stop {
             self.pictures = Some(self.pictures.map_or(t, |p| p.max(t)));
@@ -3456,6 +3556,7 @@ impl TrackStop {
     pub(crate) fn sound(&mut self, t: Option<f64>) {
         if let (Some(p), Some(t)) = (self.pictures, t) {
             self.lead = self.lead.max((p - t).min(crate::index::OUT_OF_PLACE));
+            self.heard = Some((t, p));
         }
     }
 }
@@ -4341,6 +4442,8 @@ thread_local! {
     /// The program config element the first frame written to the file is
     /// to carry, until it has been written: see [`opening`].
     static OPENING_PCE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    /// Copied Vorbis into an Ogg file, `None` for any other track or file.
+    static LAST_PAGE: std::cell::RefCell<Option<VorbisEnd>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A frame (`written`) has been written to the file: once one that opens on
@@ -4454,6 +4557,74 @@ fn bare_adts(data: &[u8]) -> bool {
     crate::adts::AdtsFormat::parse(data).is_some_and(|h| h.channel_config == 0)
 }
 
+/// Seconds of sound a page of Vorbis may hold: the Ogg muxer ends one at a
+/// second, after the block that reaches it.
+const VORBIS_PAGE: f64 = 1.2;
+
+/// A Vorbis track's last page in an Ogg file, which may not end before its
+/// last block begins. Kept by [`crate::cut`]'s writer for each track, and by
+/// [`write_copied`] for its one ([`LAST_PAGE`]).
+///
+/// **Ogg states no block's time, only where each page ends**, and a reader
+/// takes the last block for what is left of the last page once the blocks
+/// before it are counted off by their lengths. Where a range opened a few
+/// milliseconds before the sound had reached, the blocks come to that much
+/// more than the stamps, and a file ending in blocks shorter than that (3 ms)
+/// had less than nothing left: libavformat read 2^32 samples, a last block
+/// 89478 s long. A block that falls so short is kept back: written as it is
+/// once another follows, and as far as the blocks reach where it is the last.
+///
+/// The lengths are the reader's: each block overlapped with the one in front
+/// of it in the output, which at a cut is not the recording's.
+pub(crate) struct VorbisEnd {
+    lengths: Lengths,
+    /// The blocks the last page may hold, each as where it is said to end and
+    /// how long it is.
+    page: std::collections::VecDeque<(i64, i64)>,
+    /// The block kept back.
+    kept: Option<ff::Packet>,
+}
+
+impl VorbisEnd {
+    /// For a track stated as `par` in the output.
+    pub(crate) fn new(par: Option<ff::codec::Parameters>) -> Self {
+        VorbisEnd { lengths: Lengths::new(par), page: Default::default(), kept: None }
+    }
+
+    /// The furthest a reader can count to, whichever of the blocks the last
+    /// page began after.
+    fn reach(&self) -> i64 {
+        self.page.iter().fold(i64::MIN / 2, |reach, &(ends, length)| ends.max(reach + length))
+    }
+
+    /// What is to be written now that `packet` has come, stamped for a stream
+    /// of `tb` seconds a tick: the block kept back, then `packet`, unless it
+    /// is kept in its turn.
+    pub(crate) fn take(&mut self, packet: ff::Packet, tb: f64) -> (Option<ff::Packet>, Option<ff::Packet>) {
+        let before = self.kept.take();
+        let ends = packet.pts().unwrap_or(0) + packet.duration();
+        let short = !self.page.is_empty() && ends <= self.reach();
+        let length = self.lengths.own(&packet).map_or(packet.duration(), |own| (own / tb).round() as i64);
+        self.page.push_back((ends, length));
+        while self.page.front().is_some_and(|&(first, _)| ((ends - first) as f64) * tb > VORBIS_PAGE) {
+            self.page.pop_front();
+        }
+        if short {
+            self.kept = Some(packet);
+            return (before, None);
+        }
+        (before, Some(packet))
+    }
+
+    /// The block still kept back when the file ends.
+    pub(crate) fn last(&mut self) -> Option<ff::Packet> {
+        let mut last = self.kept.take()?;
+        let reach = self.reach();
+        last.set_duration(reach - last.pts().unwrap_or(reach));
+        Some(last)
+    }
+}
+
 /// Write one of the recording's own frames where the sound has reached.
 fn write_copied(
     octx: &mut ff::format::context::Output,
@@ -4469,6 +4640,14 @@ fn write_copied(
     packet.set_duration((dur / clock.tb).round() as i64);
     packet.set_position(-1);
     let packet = opening(packet);
+    let (kept, packet) = LAST_PAGE.with(|page| match page.borrow_mut().as_mut() {
+        Some(page) => page.take(packet, clock.tb),
+        None => (None, Some(packet)),
+    });
+    if let Some(kept) = kept {
+        kept.write_interleaved(octx)?;
+    }
+    let Some(packet) = packet else { return Ok(()) };
     // What it was, for [`opened`]; copied only while the element is owed,
     // the muxer taking the packet's own bytes.
     let data = OPENING_PCE.with(|p| p.borrow().is_some()).then(|| packet.data().unwrap_or(&[]).to_vec());
@@ -4699,6 +4878,31 @@ mod tests {
     }
 
     #[test]
+    fn a_track_gone_quiet_is_waited_for() {
+        // Sound up to 9.6 s, gone past the end of a range at 10.
+        let ended = |waits: bool, last: f64| {
+            let mut stop = super::TrackStop { waits, ..Default::default() };
+            stop.sound(Some(0.0));
+            for n in 0..2000 {
+                let t = f64::from(n) / 25.0;
+                if stop.picture(Some(t), 10.0) {
+                    return t;
+                }
+                if t <= last {
+                    stop.sound(Some(t));
+                }
+            }
+            f64::INFINITY
+        };
+        assert!((15.0..15.1).contains(&ended(false, 9.6)));
+        assert!((39.6..39.7).contains(&ended(true, 9.6)));
+        // Not where its sound has come past the end, nor for a track that is
+        // nowhere near.
+        assert!((15.0..15.1).contains(&ended(true, 10.0)));
+        assert!((15.0..15.1).contains(&ended(true, -1.0)));
+    }
+
+    #[test]
     fn frames_stamped_ahead_together() {
         use super::{knocked_together, Knocked};
         let d = 1024.0 / 48e3;
@@ -4801,20 +5005,26 @@ mod tests {
     #[test]
     fn the_drift_is_carried_and_a_hole_starts_over() {
         let mut laid = 0.0;
-        assert_eq!(drift_from(0.0, &mut laid, false), 0.0);
+        assert_eq!(drift_from(0.0, &mut laid), 0.0);
         laid = 1.0;
-        assert!((drift_from(1.0107, &mut laid, false) - 0.0107).abs() < 1e-9);
-        assert!((drift_from(0.7, &mut laid, false) + 0.3).abs() < 1e-9);
+        assert!((drift_from(1.0107, &mut laid) - 0.0107).abs() < 1e-9);
+        assert!((drift_from(0.7, &mut laid) + 0.3).abs() < 1e-9);
         assert_eq!(laid, 1.0);
-        assert_eq!(drift_from(0.4, &mut laid, false), 0.0);
+        assert_eq!(drift_from(0.4, &mut laid), 0.0);
         assert_eq!(laid, 0.4);
-        // The range before broke off: started over however little is missing,
-        // and sound running ahead is a drift all the same.
-        laid = 1.0;
-        assert!((drift_from(1.0107, &mut laid, true) - 0.0107).abs() < 1e-9);
-        assert_eq!(laid, 1.0);
-        assert_eq!(drift_from(0.7, &mut laid, true), 0.0);
-        assert_eq!(laid, 0.7);
+    }
+
+    #[test]
+    fn a_lack_is_filled_from_what_a_crossing_has_shown() {
+        use super::reaches_back;
+        // No crossing in front: silence, all of it.
+        assert_eq!(reaches_back(0.3, 0.0), 0.0);
+        // All of it where the crossing is as long, its length where not.
+        assert_eq!(reaches_back(0.1, 1.0), 0.1);
+        assert_eq!(reaches_back(0.3, 0.2), 0.2);
+        // The track ran out; and sound running ahead lacks nothing.
+        assert_eq!(reaches_back(0.7, 1.0), 0.0);
+        assert_eq!(reaches_back(-0.01, 1.0), 0.0);
     }
 
     #[test]

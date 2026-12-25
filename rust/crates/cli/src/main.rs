@@ -52,6 +52,18 @@ fn fmt_mark(t: f64) -> String {
     fmt_hms((t * 1000.0 + 1e-3).floor() / 1000.0)
 }
 
+/// [`fmt_mark`] of where a stretch stops, in a recording `whole` seconds long.
+///
+/// The recording's own end has no picture after it to keep out, and printed
+/// short of itself it left a last range of under a millisecond when typed
+/// into `--cut`: `--audio-fade` faded that one out, and not the programme.
+fn fmt_stop(t: f64, whole: f64) -> String {
+    if whole > 0.0 && t >= whole - 1e-6 {
+        return fmt_hms((t * 1000.0 - 1e-3).ceil() / 1000.0);
+    }
+    fmt_mark(t)
+}
+
 /// A time on the recording's clock, in seconds or as 1:23:45.6.
 ///
 /// Every field a number of seconds, minutes or hours at or past nought.
@@ -2728,7 +2740,7 @@ fn run() -> Result<()> {
             tell!(
                 "   {}  →  {}   ({:6.1}s, 継ぎ目 {} 箇所, score {:.2})",
                 fmt_mark(b.start),
-                fmt_mark(b.end),
+                fmt_stop(b.end, src.duration),
                 b.duration(),
                 b.junctions,
                 b.score
@@ -3452,6 +3464,18 @@ fn run() -> Result<()> {
                     bail!("{out}: there is no folder {}", dir.display());
                 }
             }
+            // And what the container has no room for, or would play at the
+            // wrong times: `--analyze -o x.avi` of FLAC sound ended well.
+            if !sound_only && bdav.is_none() && master == 0 {
+                let written = Written {
+                    codec: audio_codec,
+                    mode: audio_mode,
+                    bits: audio_bits,
+                    channels: audio_channels,
+                    sample_rate: audio_sample_rate,
+                };
+                refused_by_container(out, &src, &drop_streams, &written)?;
+            }
         }
         return Ok(());
     }
@@ -3578,11 +3602,19 @@ fn run() -> Result<()> {
     let flac_afresh = sound_only
         && target == "flac"
         && matches!(smartcut_core::carry::extension(&out).as_str(), "flac" | "ogg" | "oga");
+    // And WavPack or TTA in frames too long to cut between, which the cut
+    // writes afresh into a .mkv (`long_frames` in `cut.rs`).
+    let long_afresh = !sound_only
+        && audio_mode == smartcut_core::AudioMode::Smart
+        && smartcut_core::carry::family(&out) == "mkv"
+        && matches!(target.as_str(), "wavpack" | "tta")
+        && main_track.is_some_and(|a| in_long_frames(&src, a));
     let reencoded = asked.is_some()
         || resampled.is_some()
         || requantised.is_some()
         || recoded
         || flac_afresh
+        || long_afresh
         || (audio_mode == smartcut_core::AudioMode::Reencode && !carried);
     // Whose encoder writes the partial GOPs. Worth saying for the one codec
     // libavcodec cannot encode, because the answer is "this program's own"
@@ -4156,7 +4188,14 @@ fn run() -> Result<()> {
             answers.borrow_mut().push((std::ptr::from_ref(s), a));
             a
         });
-        written.then(|| shaped_like.video.frame_duration())
+        // Into a master whose pictures come finer than their average, a
+        // recording's go at their own instants (`cut_conform::own_instants`)
+        // and take the time they took: counted in the master's average
+        // frames, a chapter was up to half of one off its picture.
+        written.then(|| match shaped_like.video.off_the_average() {
+            true => 1e-6,
+            false => shaped_like.video.frame_duration(),
+        })
     };
     let mut marks = Vec::new();
     let mut chapters = Vec::new();
@@ -4680,6 +4719,26 @@ fn written_as(source: &str, to_ts: bool, bits: u8, want: smartcut_core::AudioCod
     .to_string()
 }
 
+/// Whether a track comes in frames of more than a tenth of a second
+/// (`LONG_FRAME` in `cut.rs`): by the length its packets state, or how far
+/// apart they are where they state none.
+fn in_long_frames(src: &smartcut_core::Source, track: &smartcut_core::AudioInfo) -> bool {
+    use smartcut_core::input::ReadPackets as _;
+    let Ok(mut probe) = smartcut_core::input::demux(&src.input.url) else { return false };
+    let (mut longest, mut last) = (0i64, None);
+    for (_, packet) in probe
+        .read_packets()
+        .take(8192)
+        .filter(|(stream, _)| stream.index() == track.stream_index)
+        .take(8)
+    {
+        let apart = packet.pts().zip(last).map_or(0, |(now, was): (i64, i64)| now.saturating_sub(was));
+        longest = longest.max(packet.duration()).max(apart);
+        last = packet.pts();
+    }
+    longest as f64 * track.time_base > 0.1
+}
+
 /// Whether a codec (libav's name) carries samples rather than a description
 /// of them: `smartcut_core::audio::uncompressed`, by name.
 fn uncompressed(codec: &str) -> bool {
@@ -4753,6 +4812,75 @@ fn container_takes(out: &str, codec: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// How the run was asked to write its sound, for [`refused_by_container`].
+struct Written {
+    codec: smartcut_core::AudioCodec,
+    mode: smartcut_core::AudioMode,
+    bits: Option<u8>,
+    channels: Option<u16>,
+    sample_rate: Option<u32>,
+}
+
+/// The pictures or a kept track of sound the container `out` names cannot
+/// carry, by the table the cut asks before it writes anything
+/// (`carry::holds`), for `--analyze`, which never gets that far. Of a track
+/// written in its own codec or in the one asked for; what only the cut can
+/// tell -- an uncompressed layout, a recording joined on -- is left to it.
+fn refused_by_container(
+    out: &str,
+    src: &smartcut_core::Source,
+    drop_streams: &[usize],
+    want: &Written,
+) -> Result<()> {
+    use smartcut_core::carry;
+    let family = carry::family(out);
+    // What an .avi has a tag for and would time wrongly, asked as the cut
+    // asks it: of the recording, and of what it states about the track where
+    // its own frames go in.
+    let from_avi = family == "avi" && carry::comes_from_an_avi(src);
+    let opened = (family == "avi").then(|| smartcut_core::input::demux(&src.input.url).ok()).flatten();
+    let mistimed = |a: &smartcut_core::AudioInfo, codec: &str| {
+        let channels = want.channels.unwrap_or(a.channels);
+        let afresh = want.mode == smartcut_core::AudioMode::Reencode
+            || codec != a.codec
+            || channels != a.channels
+            || want.sample_rate.is_some_and(|r| r != a.sample_rate);
+        let own = opened
+            .as_ref()
+            .filter(|_| !afresh)
+            .and_then(|i| i.stream(a.stream_index))
+            .map(|s| s.parameters());
+        family == "avi" && carry::avi_mistimes(codec, channels, from_avi, own.as_ref())
+    };
+    let refuse = |codec: &str, what: &str| {
+        anyhow::anyhow!(
+            "a .{} cannot carry {codec} {what}, and the cut would stop there. A .mkv holds \
+             nearly everything this program writes",
+            carry::extension(out)
+        )
+    };
+    if !carry::holds(family, &src.video.codec) {
+        return Err(refuse(&src.video.codec, "pictures"));
+    }
+    let kept: Vec<_> = src.audios.iter().filter(|a| !drop_streams.contains(&a.stream_index)).collect();
+    let refused: Vec<String> = kept
+        .iter()
+        // At the width asked for: 8-bit sound asked for as 24 goes where its
+        // own codec does not.
+        .map(|a| (a, written_as(&a.codec, family == "ts", want.bits.unwrap_or(a.bits), want.codec)))
+        // LATM goes out as plain AAC where a whole track is encoded again.
+        .filter(|(a, codec)| codec != "aac_latm" && (!carry::holds(family, codec) || mistimed(a, codec)))
+        .map(|(_, codec)| codec)
+        .collect();
+    // Of a transport stream the cut leaves out a track with no sound in the
+    // ranges kept, which is not known here; never all of them.
+    let may_be_left_out = src.on_a_ts && refused.len() < kept.len();
+    match refused.first() {
+        Some(codec) if !may_be_left_out => Err(refuse(codec, "sound")),
+        _ => Ok(()),
+    }
 }
 
 /// [`smartcut_core::ranges_past_the_pictures`] of `src` as the run writes
@@ -4950,6 +5078,11 @@ mod tests {
         for ms in [0, 1, 33, 1001, 90_090, 588_453, 7_199_999] {
             assert_eq!(fmt_mark(ms as f64 / 1000.0), fmt_hms(ms as f64 / 1000.0));
         }
+        // The recording's end is printed at or after it, and nothing else is.
+        assert_eq!(fmt_stop(24.0453, 24.0453), "00:00:24.046");
+        assert_eq!(fmt_stop(24.045, 24.045), "00:00:24.045");
+        assert_eq!(fmt_stop(24.0123, 24.0453), "00:00:24.012");
+        assert_eq!(fmt_stop(24.0123, 0.0), "00:00:24.012");
     }
 
     #[test]
@@ -5104,7 +5237,9 @@ fn off_the_rounding(src: &smartcut_core::Source, t: f64) -> f64 {
     if src.video.variable_rate {
         return t;
     }
-    let rounded = (src.video.frame_duration() / 12.0).min(1e-3);
+    // The two halves of a millisecond whatever the rate: a twelfth of a frame
+    // is 0.35 ms at 240 fps, and a chapter rounded by more stayed late.
+    let rounded = (src.video.frame_duration() / 4.0).min(1e-3);
     let picture = shown_at(src, t - rounded);
     if (picture - t).abs() <= rounded { picture } else { t }
 }
@@ -5151,8 +5286,11 @@ fn kept_length(
         let until = if src.duration > 0.0 { plan.t_out.min(src.duration) } else { plan.t_out };
         // Where `plan::reencode_range` opens the segment, and so the anchor.
         let a = plan.t_in.max(src.points.first().map_or(plan.t_in, |p| p.time));
-        // `cut_conform::on_screen_slack`, or the thousandth of a frame.
-        let tb = src.video.time_base;
+        // `cut_conform::far_slack`, on the clock it asks: a Matroska remuxed
+        // to an .mp4 keeps the Matroska's milliseconds, and held to the
+        // .mp4's own finer tick a range was counted a frame long, and every
+        // chapter after it was on the second picture of what it opens.
+        let tb = smartcut_core::plan::picture_tick(src);
         let fine = step * 1e-3;
         let slack = if tb.is_finite() && tb > fine { (3.5 * tb).min(step / 3.0).max(fine) } else { fine };
         return (((until - slack - a) / step).ceil() * step).max(0.0);

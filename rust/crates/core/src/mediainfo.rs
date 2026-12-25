@@ -505,8 +505,11 @@ fn bytes(n: u64) -> String {
 fn bits(per_second: f64) -> String {
     if per_second >= 1e6 {
         format!("{:.2} Mbps", per_second / 1e6)
-    } else {
+    } else if per_second >= 1e3 {
         format!("{:.0} kbps", per_second / 1e3)
+    } else {
+        // An MP4's chapter track, some bytes in minutes: "0 kbps" otherwise.
+        format!("{per_second:.0} bps")
     }
 }
 
@@ -570,5 +573,6 @@ mod tests {
         assert_eq!(clock(3723.5), "1:02:03.500");
         assert_eq!(bits(15_300_000.0), "15.30 Mbps");
         assert_eq!(bits(192_000.0), "192 kbps");
+        assert_eq!(bits(23.0), "23 bps");
     }
 }

@@ -795,8 +795,7 @@ pub fn check_placed(
     // is: see [`Sound::step`].
     let mut begins: Vec<Option<f64>> = vec![None; sounds.len()];
     // And whether its packets' times rise packet by packet, and the last
-    // one's. An `.avi`'s AC-3 comes back with every packet at 0, and its
-    // ends say nothing about where it is laid.
+    // one's. Where they do not, its ends say nothing about where it is laid.
     let mut rising: Vec<(bool, Option<i64>)> = vec![(true, None); sounds.len()];
     // And the longest packet of it. **Where the track's frame is not stated**
     // -- FLAC in Matroska states none, and its frames run 96 ms -- a packet
@@ -860,9 +859,20 @@ pub fn check_placed(
         .map(|(s, &frame)| {
             frame <= 0.0
                 || ictx.stream(s.0).is_some_and(|st| {
-                    matches!(st.parameters().id(), ff::codec::Id::TRUEHD | ff::codec::Id::MLP)
+                    matches!(
+                        st.parameters().id(),
+                        ff::codec::Id::TRUEHD | ff::codec::Id::MLP | ff::codec::Id::OPUS
+                    )
                 })
         })
+        .collect();
+    // An Opus packet runs 2.5 to 120 ms and only the packet says which: the
+    // track states 20 ms or nothing. Its frame is the longest one met, and it
+    // is given a frame and a half as any track is: a right `.ogv` cut of 60 ms
+    // packets was "0.062s behind the pictures" OFF.
+    let opus: Vec<bool> = sounds
+        .iter()
+        .map(|s| ictx.stream(s.0).is_some_and(|st| st.parameters().id() == ff::codec::Id::OPUS))
         .collect();
     // **TTA re-encoded with pictures ends in a whole frame**, 256/245 s, with
     // silence after its last sample (see
@@ -875,6 +885,16 @@ pub fn check_placed(
             if tta && video.is_some() { 256.0 / 245.0 } else { 0.0 }
         })
         .collect();
+    // **And ALAC, whose last frame a smart cut writes whole**, silence after
+    // the range's last sample: up to half a frame later than its place, as
+    // every frame of a range is laid, and a whole one long. A right cut of an
+    // ALAC `.mkv` in two ranges was "0.101s behind the pictures" OFF with its
+    // last sample 0.043 s past them. Of the tail alone.
+    let rounded: Vec<bool> = sounds
+        .iter()
+        .map(|s| ictx.stream(s.0).is_some_and(|st| st.parameters().id() == ff::codec::Id::ALAC))
+        .collect();
+    let avi_out = crate::input::is_avi(&ictx);
     let v_tb = video.and_then(|i| ictx.stream(i)).map(|s| f64::from(s.time_base())).unwrap_or(0.0);
     // A frame of the output, by its own rate.
     let a_frame = 1.0 / frame_rate(&ictx, video, fps);
@@ -890,7 +910,7 @@ pub fn check_placed(
     let gap_frame = gap_step(
         a_frame,
         video.and_then(|i| ictx.stream(i)).map(|s| f64::from(s.rate())),
-        crate::input::is_avi(&ictx),
+        avi_out,
     );
     // A picture of the output whose packet carries no time is where its
     // order puts it, as the source side has it (see `held_in`): a cut of an
@@ -1951,7 +1971,7 @@ pub fn check_placed(
                         .fold(0.0, f64::max);
                     let slack = STEP_SLACK
                         .max(1.5 * frames.get(k).copied().unwrap_or(0.0))
-                        .max(longest.get(k).copied().unwrap_or(0.0))
+                        .max(longest.get(k).copied().unwrap_or(0.0) * if opus.get(k) == Some(&true) { 1.5 } else { 1.0 })
                         .max(grain);
                     let short = (pictures - sound - late).max(0.0);
                     let timed = rising.get(k).is_some_and(|r| r.0);
@@ -1989,8 +2009,9 @@ pub fn check_placed(
                         // file, whose last two pictures lie 0.133 s apart, was
                         // called "0.096s behind the pictures" with every
                         // packet of both tracks in the recording's own place.
+                        let half = longest.get(k).filter(|_| rounded.get(k) == Some(&true)).map_or(0.0, |l| l / 2.0);
                         let up = e + h.last_held;
-                        if lag > up + slack {
+                        if lag > up + slack + half {
                             Some(lag - up)
                         } else if lag < e - short - h.rest - slack {
                             Some(lag - e + short + h.rest)
@@ -1998,7 +2019,17 @@ pub fn check_placed(
                             None
                         }
                     };
-                    let step = head.or_else(tail);
+                    // **Sound an `.avi` times shorter than it is**: its AC-3
+                    // and AAC were once written at a byte rate they do not
+                    // have, 12.4 s of it stamped over the first 2.5 s, five
+                    // packets to a time, and called OK.
+                    let squeezed = || {
+                        if !avi_out || timed {
+                            return None;
+                        }
+                        Some(s.4? - begins[k]? - s.3).filter(|&d| d < -SOUND_SLACK)
+                    };
+                    let step = head.or_else(tail).or_else(squeezed);
                     return Sound {
                         index: s.0,
                         seconds: s.3,
@@ -2658,7 +2689,9 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // range, the read began on that key and never met the still the
         // range opens on.
         let entry = src.points.iter().rev().find(|q| q.time <= a - 0.5).map_or(0.0, |q| q.time);
-        let from = entry.min(a) - 1.0;
+        // Further back where an edit list's table goes back in time: a search
+        // through it can land that much late (see [`crate::Source::edits`]).
+        let from = entry.min(a) - if src.edits.is_empty() { 1.0 } else { src.seek_margin.max(1.0) };
         let mut fresh;
         let ictx = if from <= 0.0 {
             fresh = crate::input::demux(&src.input.url).ok()?;
@@ -2792,6 +2825,14 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 return None;
             }
             let tb = f64::from(stream.time_base());
+            // Not a picture an edit list hides, which the cut does not write
+            // ([`crate::Source::edits`]), and whose time, on past the end of
+            // the edit it stands in, says nothing of how far the read has
+            // come: a clip trimmed at its end by its list was held to the
+            // length of what the list hides.
+            if stream.index() == video && !src.edits.is_empty() && crate::hidden_by_edit(&packet) {
+                continue;
+            }
             if stream.index() == video {
                 // By where the file stands, as in [`listen`].
                 //

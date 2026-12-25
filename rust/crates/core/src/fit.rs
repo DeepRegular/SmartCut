@@ -214,12 +214,8 @@ pub fn rates(src: &Source) -> Rates {
 /// still priced high: none of 35 broadcast services states one; a recording
 /// that opens quiet does.)
 pub fn audio_rate(a: &crate::AudioInfo) -> f64 {
-    let derived = ff::decoder::find_by_name(&a.codec)
-        .map(|c| crate::cut::derived_bit_rate(c.id(), a.channels))
-        .unwrap_or(0);
-    let probed = a.codec == "aac_latm"
-        || (a.codec.starts_with("aac") && (a.time_base * 90_000.0 - 1.0).abs() < 1e-6);
-    let unlikely = if probed { derived / 2 } else { 0 };
+    let derived = worth(a);
+    let unlikely = if probed(a) { derived / 2 } else { 0 };
     if let Some(stated) = a.bit_rate.filter(|r| *r > 0 && *r >= unlikely) {
         return stated as f64;
     }
@@ -227,6 +223,30 @@ pub fn audio_rate(a: &crate::AudioInfo) -> f64 {
         return derived as f64;
     }
     f64::from(a.sample_rate) * f64::from(a.channels) * f64::from(a.bits.max(16))
+}
+
+/// What a track's codec is ordinarily carried at, at its channels.
+pub(crate) fn worth(a: &crate::AudioInfo) -> usize {
+    ff::decoder::find_by_name(&a.codec).map_or(0, |c| crate::cut::derived_bit_rate(c.id(), a.channels))
+}
+
+/// Whether a track's rate is one libav read off its first few frames, which
+/// is what it states for AAC on a 90 kHz clock. See [`audio_rate`].
+fn probed(a: &crate::AudioInfo) -> bool {
+    a.codec == "aac_latm" || (a.codec.starts_with("aac") && (a.time_base * 90_000.0 - 1.0).abs() < 1e-6)
+}
+
+/// The rate a track states, for what is written of it afresh.
+///
+/// Not one read off a silent opening: a recording asked to have its whole
+/// track encoded again had it written at those first frames' rate, 20 kbit/s
+/// for its 190. Told by a sixth of what the codec is worth -- 32 kbit/s in
+/// stereo -- where [`audio_rate`] asks for half: a price too high costs a
+/// little of a disc, while a stream honestly carried at 64 kbit/s, or HE-AAC
+/// at 48, is to have its seams written as it is.
+pub(crate) fn stated_rate(a: &crate::AudioInfo) -> Option<usize> {
+    let unlikely = if probed(a) { worth(a) / 6 } else { 0 };
+    a.bit_rate.filter(|&r| r > 0 && r >= unlikely)
 }
 
 /// What the sound will be written as, where a command line asked for it to
@@ -820,6 +840,25 @@ mod tests {
         assert_eq!(audio_rate(&mkv), 48_000.0);
         // LATM is only ever in a transport stream.
         assert_eq!(audio_rate(&track("aac_latm", 2, Some(30_000))), 192_000.0);
+    }
+
+    /// What is written afresh follows a low rate and not a silent opening's.
+    #[test]
+    fn a_silent_openings_rate_is_not_written_at() {
+        for (codec, channels, rate, believed) in [
+            ("aac", 2, 4_964, false),
+            ("aac", 2, 29_021, false),
+            ("aac", 2, 48_000, true),
+            ("aac", 2, 64_000, true),
+            ("aac_latm", 6, 30_000, false),
+            ("ac3", 2, 32_000, true),
+            ("aac", 2, 0, false),
+        ] {
+            assert_eq!(stated_rate(&track(codec, channels, Some(rate))), believed.then_some(rate), "{codec} {rate}");
+        }
+        let mut mp4 = track("aac", 2, Some(2_000));
+        mp4.time_base = 1.0 / 48_000.0;
+        assert_eq!(stated_rate(&mp4), Some(2_000));
     }
 
     /// A rate of nought is a container saying it does not know, which is the

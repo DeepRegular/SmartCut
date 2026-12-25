@@ -430,6 +430,49 @@ fn phase_near(points: &[AccessPoint], t: f64) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// How far apart the pictures of a recording at a constant rate come, for the
+/// grid [`on_the_pictures`] lays: a frame of the average, or of the declared
+/// rate where the entry points stand whole numbers of that apart and not of
+/// the average.
+///
+/// An MP4's average is its pictures over its length, and one gap in the
+/// recording brings it down: 29.97 with a third of a second missing in thirty
+/// averages 29.6, and a grid of that is a picture's rounding off within three
+/// pictures of an entry point. The bounds near no entry point were left where
+/// they were, a fraction of a millisecond past the picture after OUT, and the
+/// cut took that picture too.
+///
+/// More of them have to stand on the declared rate than on the average, not
+/// only most of them: two entry points close together are a whole number of
+/// either apart, and an encoder that puts one at every change of scene has as
+/// many of those as of the long ones that tell the two.
+fn pictures_apart(video: &VideoInfo, points: &[AccessPoint], tick: f64) -> f64 {
+    let fd = video.frame_duration();
+    let declared = 1.0 / video.base_rate;
+    if video.variable_rate
+        || video.pulldown
+        || !(declared.is_finite() && declared < fd && declared > fd * 0.9)
+    {
+        return fd;
+    }
+    let on = |step: f64| {
+        points
+            .windows(2)
+            .filter(|w| {
+                let gap = w[1].time - w[0].time;
+                (gap - (gap / step).round() * step).abs() < 1.1 * tick
+            })
+            .count()
+    };
+    let gaps = points.len().saturating_sub(1);
+    let stand = on(declared);
+    if stand * 3 >= gaps * 2 && stand > on(fd) {
+        declared
+    } else {
+        fd
+    }
+}
+
 /// The ranges, with every bound that sits on a picture moved to just ahead
 /// of it, where the container keeps time too coarsely for the picture's
 /// stored time and the bound to be told apart.
@@ -470,10 +513,10 @@ fn on_the_pictures(
     points: &[AccessPoint],
     ranges: &[(f64, f64)],
 ) -> Vec<(f64, f64)> {
-    let fd = video.frame_duration();
     let Some(tick) = coarse_tick(video) else {
         return ranges.to_vec();
     };
+    let fd = pictures_apart(video, points, tick);
     // The grid is of fields wherever a picture can be held for three of
     // them: soft telecine (which a remux of MPEG-2 film need not say -- an
     // index read off the container leaves `pulldown` unset), and an
@@ -503,6 +546,112 @@ fn on_the_pictures(
     ranges.iter().map(|&(a, b)| (near(a), near(b))).collect()
 }
 
+/// [`on_the_pictures`] for a recording whose pictures do not come at a rate,
+/// where no grid can say which picture a bound beside one means and the
+/// pictures are asked: a bound within a tick and a half of one is that
+/// picture's, and is put on its stored time.
+///
+/// **Most of what is called varying is a constant recording with a few
+/// pictures missing**, and a time worked out from its rate is as good there
+/// as in one with none: `--keep` at the thousandth picture of 29.97 is a third
+/// of a millisecond off what a remuxed Matroska stored. Left there, the
+/// picture went to the range on the other side of the cut.
+///
+/// Read only where that can be so: not of a bound on a whole tick, which was
+/// read off a picture (the editor's are) or typed as one, and not of one the
+/// declared rate puts no picture near. Bounds that lie close together in the
+/// file are read for at once: an open costs more than the pictures between.
+fn on_the_varying_pictures(
+    src: &crate::Source,
+    video: &VideoInfo,
+    ranges: &[(f64, f64)],
+) -> Vec<(f64, f64)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let (tick, gap) = (video.time_base, video.least_gap());
+    let known = |rate: f64| rate.is_finite() && rate > 0.0 && rate < 1000.0;
+    let first = src.points.first().map(|p| p.time);
+    let (Some(first), true) = (
+        first,
+        video.variable_rate
+            && known(video.base_rate)
+            && src.joins.is_empty()
+            && tick.is_finite()
+            && tick > gap * 0.01,
+    ) else {
+        return ranges.to_vec();
+    };
+    let reach = (1.5 * tick).min(gap / 4.0);
+    let step = 1.0 / video.base_rate;
+    let asked = |t: f64| {
+        if !t.is_finite() || t <= first || (src.duration > 0.0 && t >= src.duration) {
+            return false;
+        }
+        let ticks = (t - first) / tick;
+        let phase = phase_near(&src.points, t);
+        let off = (t - phase) - ((t - phase) / step).round() * step;
+        (ticks - ticks.round()).abs() >= 2e-3 && off.abs() < 2.0 * tick
+    };
+    let mut bounds: Vec<f64> = ranges.iter().flat_map(|&(a, b)| [a, b]).filter(|&t| asked(t)).collect();
+    if bounds.is_empty() {
+        return ranges.to_vec();
+    }
+    // Kept as [`plan_range_on`]'s are, and for the same reason.
+    type Key = (String, u64, u64);
+    static SEEN: OnceLock<Mutex<HashMap<Key, f64>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let walked = walked_as(src);
+    let key = |t: f64| -> Key { (src.input.url.clone(), walked, t.to_bits()) };
+    let mut put: HashMap<u64, f64> = HashMap::new();
+    if let Ok(seen) = seen.lock() {
+        put.extend(bounds.iter().filter_map(|&t| Some((t.to_bits(), *seen.get(&key(t))?))));
+    }
+    bounds.retain(|t| !put.contains_key(&t.to_bits()));
+    bounds.sort_by(f64::total_cmp);
+    bounds.dedup();
+    let entry = |t: f64| {
+        src.points.partition_point(|p| p.time <= t - reach + 1e-6).checked_sub(1).map(|i| &src.points[i])
+    };
+    let together = |a: f64, b: f64| match (entry(a), entry(b)) {
+        (Some(x), Some(y)) => {
+            x.time == y.time || (x.pos >= 0 && (x.pos..=x.pos + READ_ON).contains(&y.pos))
+        }
+        _ => false,
+    };
+    for near in bounds.chunk_by(|&a, &b| together(a, b)) {
+        let read = |near: &[f64]| picture_starts(src, near[0] - reach, near[near.len() - 1] + reach);
+        // Not kept where the pictures could not be read: that may pass.
+        let Some(starts) = read(near) else { continue };
+        // One picture with no time leaves the whole read without an answer.
+        let alone = starts.is_empty() && near.len() > 1;
+        for &t in near {
+            let own = if alone { read(&[t]) } else { None };
+            if alone && own.is_none() {
+                continue;
+            }
+            let at = own
+                .as_ref()
+                .unwrap_or(&starts)
+                .iter()
+                .copied()
+                .filter(|x| (x - t).abs() <= reach)
+                .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+                .unwrap_or(t);
+            put.insert(t.to_bits(), at);
+            if let Ok(mut seen) = seen.lock() {
+                seen.insert(key(t), at);
+            }
+        }
+    }
+    let near = |t: f64| put.get(&t.to_bits()).copied().unwrap_or(t);
+    ranges.iter().map(|&(a, b)| (near(a), near(b))).collect()
+}
+
+/// How far apart in the file, in bytes, two entry points may lie for the
+/// bounds after them to be read for in one go by [`on_the_varying_pictures`]:
+/// about what opening the recording once more reads.
+const READ_ON: i64 = 512 << 10;
+
 /// The start of the picture on screen at `t`, as a bound: where a stretch
 /// written after a range's body has to begin for the two to meet on a
 /// picture. `t` itself where it is on one already, and on a recording whose
@@ -531,8 +680,10 @@ pub(crate) fn on_screen_at(video: &VideoInfo, points: &[AccessPoint], t: f64) ->
     if video.variable_rate || !(fd.is_finite() && fd > 0.0) || !t.is_finite() {
         return t;
     }
-    let step = if video.pulldown { fd / 2.0 } else { fd };
     let tick = coarse_tick(video);
+    // The grid [`on_the_pictures`] put the bound on.
+    let apart = tick.map_or(fd, |k| pictures_apart(video, points, k));
+    let step = if video.pulldown { apart / 2.0 } else { apart };
     let phase = phase_near(points, t);
     // A bound already on a picture -- within a thousandth of a frame of one,
     // or the two ticks ahead of it [`on_the_pictures`] puts one -- stays.
@@ -687,6 +838,11 @@ fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
             if p as f64 * tb - src.start_time > key {
                 head_leading = None;
             }
+        }
+        // Nor one an edit list hides between the pictures it shows, whose
+        // time says nothing of when anything is shown.
+        if !src.edits.is_empty() && crate::hidden_by_edit(&packet) {
+            continue;
         }
         let second_half = src.video.field_shape.is_some() && {
             if let Some(restated) = packet
@@ -915,7 +1071,79 @@ pub(crate) fn plan_range_on(
         }
         found
     };
-    plan_asking(video, src.duration, points, t_in, t_out, opts, &begins)
+    let mut plan = plan_asking(video, src.duration, points, t_in, t_out, opts, &begins);
+    not_across_an_edit(&src.edits, points, video, src.duration, &mut plan, opts);
+    plan
+}
+
+/// Writes the pictures either side of an edit afresh, where a copy was
+/// planned across it: from the last entry point before to the first after
+/// that a copy can start on. The hidden pictures between are decoded and not
+/// shown. See [`crate::Source::edits`].
+fn not_across_an_edit(
+    edits: &[(f64, Option<f64>)],
+    points: &[AccessPoint],
+    video: &VideoInfo,
+    duration: f64,
+    plan: &mut RangePlan,
+    opts: &PlanOptions,
+) {
+    let fd = video.frame_duration();
+    let eps = fd / 2.0;
+    let min_copy = opts.min_copy.unwrap_or_else(|| (2.0 * fd).max(0.5));
+    let fps = if video.frame_rate > 0.0 { video.frame_rate } else { 30.0 };
+    for &(before, after) in edits {
+        let Some(i) = plan.segments.iter().position(|s| {
+            s.kind == SegmentKind::Copy
+                && s.start <= before + eps
+                && s.end > before + eps
+                && s.copy_until.is_none_or(|u| u > before + eps)
+        }) else {
+            continue;
+        };
+        let was = plan.segments[i].clone();
+        let lead = points
+            .iter()
+            .find(|p| (p.time - before).abs() < 1e-9)
+            .map_or(before, |p| p.lead_start);
+        let count = |a: f64, b: f64| frames_in(video, points, fps, a, b, duration).max(1);
+        // Copies too short to be worth a seam go in with what is written
+        // afresh, and that with the head or the tail beside it.
+        let left = (lead - was.start >= min_copy).then(|| Segment {
+            end: lead,
+            frames: count(was.start, lead),
+            copy_until: Some(before),
+            ..was.clone()
+        });
+        let right = after.filter(|&a| was.end - a >= min_copy).map(|a| Segment {
+            start: a,
+            frames: count(a, was.end),
+            seek_from: a,
+            ..was.clone()
+        });
+        let (mut lo, mut hi) = (i, i + 1);
+        let mut from = left.as_ref().map_or(was.start, |s| s.end);
+        let mut to = right.as_ref().map_or(was.end, |s| s.start);
+        let afresh = |s: &Segment| s.kind == SegmentKind::Reencode && s.retouch.is_none();
+        if left.is_none() && i.checked_sub(1).is_some_and(|k| afresh(&plan.segments[k])) {
+            lo -= 1;
+            from = plan.segments[lo].start;
+        }
+        if right.is_none() && plan.segments.get(hi).is_some_and(afresh) {
+            to = plan.segments[hi].end;
+            hi += 1;
+        }
+        let between = Segment {
+            kind: SegmentKind::Reencode,
+            start: from,
+            end: to,
+            frames: count(from, to),
+            copy_until: None,
+            seek_from: safe_seek(points, from, 2),
+            retouch: None,
+        };
+        plan.segments.splice(lo..hi, left.into_iter().chain([between]).chain(right));
+    }
 }
 
 /// `begins` answers whether a picture begins between two instants, for a
@@ -1177,7 +1405,8 @@ pub fn plan(
 pub fn plan_on(src: &crate::Source, ranges: &[(f64, f64)], opts: &PlanOptions) -> Vec<RangePlan> {
     let seams = seam_times(&src.joins);
     let video = &on_its_own_clock(src);
-    let ranges = on_the_pictures(video, src.duration, &src.points, ranges);
+    let ranges = on_the_varying_pictures(src, video, ranges);
+    let ranges = on_the_pictures(video, src.duration, &src.points, &ranges);
     let ranges = at_the_seams(&ranges, &src.joins, &src.points, video);
     let ranges = no_sliver_before_a_seam(src, ranges);
     let ranges = past_the_seam(&ranges, &seams, &src.points, video);
@@ -1794,6 +2023,39 @@ mod tests {
             .collect()
     }
 
+    /// No copy goes across an edit, or on into what one hides at the end, and
+    /// the pieces still cover the range.
+    #[test]
+    fn a_copy_stops_at_an_edit() {
+        let video = video();
+        let fd = video.frame_duration();
+        // The point between the two of an edit is gone, as `take_hidden` has it.
+        let mut points = points(39, fd);
+        points.remove(21);
+        let length = 600.0 * fd;
+        let edits = [(points[20].time, Some(points[21].time)), (points[37].time, None)];
+        let opts = PlanOptions::default();
+        for (a, b) in [(0, 600), (7, 593), (290, 340), (301, 329), (0, 300), (331, 560), (310, 599)] {
+            let (t_in, t_out) = (a as f64 * fd, b as f64 * fd);
+            let mut plan = plan_asking(&video, length, &points, t_in, t_out, &opts, &|_, _| true);
+            let whole = plan.clone();
+            not_across_an_edit(&edits, &points, &video, length, &mut plan, &opts);
+            let (first, last) = (plan.segments.first().unwrap(), plan.segments.last().unwrap());
+            assert_eq!(first.start, whole.segments[0].start);
+            assert_eq!(last.end, whole.segments.last().unwrap().end);
+            assert!(plan.segments.windows(2).all(|w| (w[0].end - w[1].start).abs() < 1e-9 && w[0].kind != w[1].kind));
+            for s in plan.segments.iter().filter(|s| s.kind == SegmentKind::Copy) {
+                assert!(s.end <= points[20].time + 1e-9 || s.start >= points[21].time - 1e-9);
+                assert!(s.end <= points[37].time + 1e-9);
+            }
+        }
+        // And one that meets no edit is left alone.
+        let mut plan = plan_asking(&video, length, &points, 0.0, 200.0 * fd, &opts, &|_, _| true);
+        let was = format!("{plan:?}");
+        not_across_an_edit(&edits, &points, &video, length, &mut plan, &opts);
+        assert_eq!(was, format!("{plan:?}"));
+    }
+
     /// The bug this guards against: a bound landing a rounding away from
     /// where the copy has to stop left a re-encode segment with no picture
     /// in it, and the cutter -- rightly -- refuses a window it can decode
@@ -1942,6 +2204,54 @@ mod tests {
             let count: usize = plan.segments.iter().map(|s| s.frames).sum();
             assert_eq!(count, 15 * k, "point {k}: {:?}", plan.segments);
         }
+    }
+
+    /// An MP4 remuxed from a Matroska with a gap in it: its average is under
+    /// the rate its pictures come at, which its entry points stand on.
+    #[test]
+    fn a_gap_in_the_recording_does_not_move_the_grid() {
+        let fd = 1001.0 / 30000.0;
+        let ms = |t: f64| (t * 1e3).round() / 1e3;
+        // Thirty seconds of pictures and a third of a second missing halfway.
+        let at = |n: usize| ms((n + if n >= 480 { 10 } else { 0 }) as f64 * fd);
+        let mut points = points(60, fd);
+        for (i, p) in points.iter_mut().enumerate() {
+            p.time = at(i * 15);
+            p.lead_start = p.time;
+        }
+        let average = 29.6;
+        let mut video = VideoInfo {
+            codec: "h264".into(),
+            frame_rate: average,
+            base_rate: 1.0 / fd,
+            time_base: 1e-3,
+            field_order: 1,
+            ..video()
+        };
+        // As the editor ends a range: a frame of the average past a picture.
+        for n in 100..400 {
+            let moved = on_the_pictures(&video, 40.0, &points, &[(1.0, at(n - 1) + 1.0 / average)])[0].1;
+            assert!(moved < at(n) - 5e-4 && moved > at(n - 1) + fd / 2.0, "{n}: {moved} for {}", at(n));
+        }
+        // Three entry points in four close together, a whole number of either
+        // rate's frames apart, and the fourth ten seconds on.
+        let mut uneven = points.clone();
+        uneven.truncate(29);
+        let mut n = 0;
+        for (i, p) in uneven.iter_mut().enumerate() {
+            p.time = ms(n as f64 * fd);
+            n += [9, 12, 15, 260][i % 4];
+        }
+        let slow = VideoInfo { frame_rate: 29.96, ..video.clone() };
+        assert_eq!(pictures_apart(&slow, &uneven, 1e-3), 1.0 / slow.base_rate);
+        // Two entry points are enough, one says nothing.
+        assert_eq!(pictures_apart(&slow, &uneven[3..5], 1e-3), 1.0 / slow.base_rate);
+        assert_eq!(pictures_apart(&slow, &uneven[..1], 1e-3), slow.frame_duration());
+        // Not where they stand on the average as well, or no rate is stated.
+        video.frame_rate = 1.0 / fd - 1e-3;
+        assert_eq!(pictures_apart(&video, &points, 1e-3), video.frame_duration());
+        video.base_rate = 0.0;
+        assert_eq!(pictures_apart(&video, &points, 1e-3), video.frame_duration());
     }
 
     /// After a picture held for three fields the next ones sit half a frame

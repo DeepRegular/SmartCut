@@ -1144,28 +1144,6 @@ struct SegmentCtx<'a> {
     theora_frame: bool,
 }
 
-/// Seconds of sound a page of Vorbis may hold: the Ogg muxer ends one at a
-/// second, after the block that reaches it.
-const VORBIS_PAGE: f64 = 1.2;
-
-/// What [`Writer::ends_vorbis`] keeps of one track.
-struct VorbisEnd {
-    lengths: crate::sound::Lengths,
-    /// The blocks the last page may hold, each as where it is said to end and
-    /// how long it is.
-    page: std::collections::VecDeque<(i64, i64)>,
-    /// The block kept back.
-    kept: Option<ff::Packet>,
-}
-
-impl VorbisEnd {
-    /// The furthest a reader can count to, whichever of the blocks the last
-    /// page began after.
-    fn reach(&self) -> i64 {
-        self.page.iter().fold(i64::MIN / 2, |reach, &(ends, length)| ends.max(reach + length))
-    }
-}
-
 /// Everything the writer needs that is shared across segments.
 struct Writer {
     octx: ff::format::context::Output,
@@ -1187,8 +1165,8 @@ struct Writer {
     sub: i64,
     our_tb: ff::Rational,
     out_tb: ff::Rational,
-    /// The frame of an `.avi` the last picture went to, where its clock is
-    /// the frame. See [`avi_clock`].
+    /// The tick of an `.avi`'s clock the last picture went to: `None` into
+    /// any other file, -1 before the first picture. See [`avi_clock`].
     avi_frame: Option<i64>,
     depth: i64,
     /// Pictures held back so DTS can be derived from display order.
@@ -1237,7 +1215,7 @@ struct Writer {
     /// where the last one was. See [`Writer::push_audio`].
     laid: std::collections::HashMap<usize, f64>,
     /// Vorbis into Ogg, track by track. See [`Writer::ends_vorbis`].
-    vorbis: std::collections::HashMap<usize, VorbisEnd>,
+    vorbis: std::collections::HashMap<usize, crate::sound::VorbisEnd>,
     /// The output's caption tracks, likewise.
     captions: Vec<CaptionTrack>,
     /// And the graphics tracks: a disc's own subtitles, which carry the
@@ -2402,9 +2380,10 @@ impl Writer {
             (p + fields * self.field_ticks).rescale(self.our_tb, self.out_tb)
         });
         e.packet.rescale_ts(self.our_tb, self.out_tb);
-        // A picture nearer the one before than a frame, which only damage
-        // gives a recording at a constant rate, goes on the next: an AVI
-        // holds one a frame, and its muxer refuses the second.
+        // A picture nearer the one before than a tick of the clock goes on
+        // the next: an AVI holds one a tick, and its muxer refuses the
+        // second. Only damage does that to a recording at a constant rate; a
+        // varying one with B pictures does it by itself where it is cut.
         if let (Some(last), Some(dts)) = (self.avi_frame.as_mut(), e.packet.dts()) {
             if self.written > 0 && dts <= *last {
                 e.packet.set_dts(Some(*last + 1));
@@ -2514,9 +2493,7 @@ impl Writer {
             self.release(held, None)?;
         }
         for mut end in std::mem::take(&mut self.vorbis).into_values() {
-            if let Some(mut last) = end.kept.take() {
-                let reach = end.reach();
-                last.set_duration(reach - last.pts().unwrap_or(reach));
+            if let Some(last) = end.last() {
                 self.write(last, None)?.context("writing the last of the sound")?;
             }
         }
@@ -2833,9 +2810,17 @@ impl Writer {
         // is before the short one began: left out as damage, a clean
         // recording lost up to 33 ms at the cut. It is laid where the sound
         // has reached; the ones after it go at their own instants.
+        //
+        // **So can an Opus one, at a join**: its first frame begins 7 ms
+        // before the clip does, and where the clip before was coded in
+        // shorter frames (20 ms, then 60) that is on or before the last of
+        // them. Left out, the clip opened on up to 53 ms of silence.
         if let (Some(last), Some(end), None) = (self.audio[track].last_out, self.audio[track].end, self.audio[track].head)
         {
-            if self.audio[track].info.codec == "vorbis" && clash(last, pts) && out_start + out_dur / 2.0 >= end - tb {
+            if matches!(self.audio[track].info.codec.as_str(), "vorbis" | "opus")
+                && clash(last, pts)
+                && out_start + out_dur / 2.0 >= end - tb
+            {
                 pts = ((end / tb).round() as i64).max(last + 1);
             }
         }
@@ -2910,48 +2895,22 @@ impl Writer {
         Ok(())
     }
 
-    /// The sound's last page in an Ogg file may not end before its last
-    /// block begins.
-    ///
-    /// **Ogg states no block's time, only where each page ends**, and a
-    /// reader takes the last block for what is left of the last page once
-    /// the blocks before it are counted off by their lengths. Where a range
-    /// opened a few milliseconds before the sound had reached, the blocks
-    /// come to that much more than the stamps, and a file ending in blocks
-    /// shorter than that (3 ms) had less than nothing left: libavformat read
-    /// 2^32 samples, a last block 89478 s long. A block that falls so short
-    /// is kept back: written as it is once another follows, and as far as
-    /// the blocks reach where it is the last. `None` where it is kept.
-    ///
-    /// The lengths are the reader's: each block overlapped with the one in
-    /// front of it in the output, which at a cut is not the recording's.
+    /// The frame `packet`, or `None` where it is kept back until the next: the
+    /// last page of Vorbis in an Ogg file. See [`crate::sound::VorbisEnd`].
     fn ends_vorbis(&mut self, track: usize, packet: ff::Packet) -> Result<Option<ff::Packet>> {
         if self.takes_repeats_in() || self.audio[track].info.codec != "vorbis" {
             return Ok(Some(packet));
         }
         let (index, tb) = (self.audio[track].out_index, self.audio[track].out_tb);
-        let mut end = self.vorbis.remove(&track).unwrap_or_else(|| VorbisEnd {
-            lengths: crate::sound::Lengths::new(self.octx.stream(index).map(|s| s.parameters())),
-            page: Default::default(),
-            kept: None,
-        });
-        if let Some(kept) = end.kept.take() {
+        let mut end = self
+            .vorbis
+            .remove(&track)
+            .unwrap_or_else(|| crate::sound::VorbisEnd::new(self.octx.stream(index).map(|s| s.parameters())));
+        let (kept, now) = end.take(packet, tb);
+        self.vorbis.insert(track, end);
+        if let Some(kept) = kept {
             self.write(kept, None)?.context("writing sound kept back at a range's end")?;
         }
-        let ends = packet.pts().unwrap_or(0) + packet.duration();
-        let short = !end.page.is_empty() && ends <= end.reach();
-        let length = end.lengths.own(&packet).map_or(packet.duration(), |own| (own / tb).round() as i64);
-        end.page.push_back((ends, length));
-        while end.page.front().is_some_and(|&(first, _)| ((ends - first) as f64) * tb > VORBIS_PAGE) {
-            end.page.pop_front();
-        }
-        let now = if short {
-            end.kept = Some(packet);
-            None
-        } else {
-            Some(packet)
-        };
-        self.vorbis.insert(track, end);
         Ok(now)
     }
 
@@ -4689,16 +4648,44 @@ fn take_audio(
     // that goes backwards outright. Keeping a whole number of frames per
     // range and centring the error is the only arrangement that neither
     // overlaps nor accumulates, so it is what every mode uses.
+    //
+    // **By the frame's own length where the stated one holds a dropout** (past
+    // four of its own; see `dur` below). Asked of the stated one, a range
+    // opening in the first half of a dropout claimed the frame in front of
+    // it, sound the cut took away, up to seconds from before the range: laid
+    // there, or refused as clashing with the range before and said to be
+    // lost. Vorbis, whose own length depends on the block before, is left as
+    // it is, and so are TrueHD and MLP, whose MP4 samples hold several frames.
+    let range_end = if comes_as_stills(&src.video)
+        && !src.video.variable_rate
+        && audio.range_out < audio.planned_out - on_a_picture_slack(&src.video)
+    {
+        audio.range_out
+    } else {
+        audio.range_out.max(audio.planned_out)
+    };
+    let opens_early =
+        first_segment && t < audio.range_in.max(audio.pick_from) && t + dur / 2.0 > audio.pick_from;
+    let own = if packet.duration() > 0
+        && !past_end
+        && (t + dur > range_end || opens_early)
+        && !matches!(audio.info.codec.as_str(), "vorbis" | "truehd" | "mlp")
+    {
+        writer.own_length(&src.input.url, audio.in_index, &packet)
+    } else {
+        0.0
+    };
+    let long = own > 0.0 && dur > 4.0 * own;
+    let sounds = if long { own } else { dur };
     let claimed = if first_segment {
-        t + dur / 2.0 > audio.pick_from && t >= audio.min_start
+        t + sounds / 2.0 > audio.pick_from && t >= audio.min_start
     } else {
         t >= seg.start
     };
     // The range is over, and its sound may have been over well before.
     if past_end && seg.end >= audio.planned_out {
         let track = &mut writer.audio[audio.track];
-        let reach = track.upto.map_or(audio.range_in, |at| (at - audio.offset).max(audio.range_in));
-        track.broke_off |= crate::sound::breaks_off(reach, seg_end, dur);
+        track.broke_off |= track.short_of(audio, seg_end, dur);
     }
     if !claimed || past_end {
         return Ok(past_end);
@@ -4733,7 +4720,7 @@ fn take_audio(
                 crate::say!("  sound stamp {t:.4} out of place in range {:.4}-{seg_end:.4}, laid at {at:.4}", seg.start);
             }
             let claimed = if first_segment {
-                at + dur / 2.0 > audio.pick_from && at >= audio.min_start
+                at + sounds / 2.0 > audio.pick_from && at >= audio.min_start
             } else {
                 at >= seg.start
             };
@@ -4755,33 +4742,19 @@ fn take_audio(
     // its own length. Held to its own length alone, the next range would
     // open early on sound the cut took away instead. The same rule as
     // [`crate::sound`]'s. Looked at only for a frame stated to run past the
-    // range's end, the only one the rule can change: the frame's own length
-    // is read from the stream's parameters, an open of its own. Vorbis, whose
-    // own length depends on the block before, is left as it is, and so are
-    // TrueHD and MLP, whose MP4 samples hold several frames.
-    let dur = {
-        let range_end = if comes_as_stills(&src.video)
-            && !src.video.variable_rate
-            && audio.range_out < audio.planned_out - on_a_picture_slack(&src.video)
-        {
-            audio.range_out
-        } else {
-            audio.range_out.max(audio.planned_out)
-        };
-        let stated = packet.duration();
-        if stated > 0
-            && t + dur > range_end
-            && !matches!(audio.info.codec.as_str(), "vorbis" | "truehd" | "mlp")
-        {
-            let own = writer.own_length(&src.input.url, audio.in_index, &packet);
-            if own > 0.0 && dur > 4.0 * own {
-                (range_end - t).min(dur).max(own)
-            } else {
-                dur
-            }
-        } else {
-            dur
-        }
+    // range's end, or claimed from in front of it, the only ones the rule can
+    // change (`long`, above).
+    //
+    // **From the range's start where the frame begins before it**, as
+    // [`crate::sound`] counts it: the range opens on it, so it is laid where
+    // the range begins. Counted from its own instant, it reached past the
+    // range by what of it lies in front, and the next range opened that much
+    // late.
+    let dur = if long {
+        let at = if first_segment { t.max(audio.range_in) } else { t };
+        ((t + dur).min(range_end) - at).max(sounds)
+    } else {
+        dur
     };
     // Trimming the frame that straddles a boundary was tried with
     // AV_PKT_DATA_SKIP_SAMPLES; the MP4 muxer does not act on it, and the
@@ -4830,7 +4803,7 @@ fn take_audio(
     // (Where a Matroska track's lengths were summed in whole milliseconds,
     // every range after the first looked short and opened early this way;
     // the lengths are the frames' own now -- see `dur` above.)
-    let cut_away = first_segment && t + dur / 2.0 <= audio.range_in;
+    let cut_away = first_segment && t + sounds / 2.0 <= audio.range_in;
     // A frame of another channel count, into a file that describes its
     // track once: written again in the track's shape, or it does not decode.
     // See [`crate::audio::Mender`]. Every other frame goes through it too, so
@@ -4847,7 +4820,26 @@ fn take_audio(
         writer.push_mended(audio.track, ready)?;
     }
     writer.push_audio(audio.track, packet, t + audio.offset, dur, cut_away)?;
+    // **Asked of every frame, not only once one has come past the end.** A
+    // second sound track that stops with the programme, just before the
+    // range does, and comes back after the commercials has no frame for the
+    // read to meet ([`STILL_ARRIVING`]), nor has a recording whose sound ends
+    // before its pictures: the next range opened that much early, on up to
+    // half a second of what the cut had taken away (0.35 s, a track gone for
+    // a minute). The range's last frame has the last word, and an ordinary
+    // one runs on to the end.
+    let track = &mut writer.audio[audio.track];
+    track.broke_off = track.short_of(audio, range_end, dur);
     Ok(past_end)
+}
+
+impl AudioTrack {
+    /// Whether what is written of the range `audio` places stops short of
+    /// `end`, on the recording's clock. See [`crate::sound::breaks_off`].
+    fn short_of(&self, audio: &AudioCtx, end: f64, dur: f64) -> bool {
+        let reach = self.upto.map_or(audio.range_in, |at| (at - audio.offset).max(audio.range_in));
+        crate::sound::breaks_off(reach, end, dur)
+    }
 }
 
 /// Whether a clock of `tb` seconds a tick counts every frame of sound at
@@ -13534,10 +13526,9 @@ fn reencode_segment(
     let mut shown_any = false;
     // Packets libavcodec would not take. See where they are counted.
     let mut damaged = 0usize;
-    // Those of them from the segment's start on. The read begins a few GOPs
-    // ahead, and one damaged there was said to be missing from every segment
-    // that read past it.
-    let mut missing = 0usize;
+    // The segment's own pictures, handed over and come out, for the note of
+    // what they cost it. See [`Unshown`].
+    let mut unshown = Unshown::default();
     // Whether the decoder has taken a key picture of this read yet.
     let mut keyed = false;
     // Whether the decoder reads H.264 in start codes, whose key pictures
@@ -13886,6 +13877,7 @@ fn reencode_segment(
                     }
                 }
                 still_on_screen = None;
+                unshown.came.push(t);
                 place!(frame, t);
             }
         };
@@ -14254,13 +14246,15 @@ fn reencode_segment(
         if leading_b.skip(&packet) {
             continue;
         }
+        let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
+        if let Some(t) = at.filter(|&t| t >= seg.start - tol && t < seg.end - tol) {
+            unshown.asked.push(t);
+        }
         if decoder.send_packet(&packet).is_err() {
-            let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
-            let own = at.is_none_or(|t| t >= seg.start - tol);
-            if keyed || own {
+            unshown.timeless += usize::from(at.is_none());
+            if keyed || at.is_none_or(|t| t >= seg.start - tol) {
                 damaged += 1;
             }
-            missing += usize::from(own);
             continue;
         }
         keyed |= packet.is_key();
@@ -14369,6 +14363,7 @@ fn reencode_segment(
             seg.end
         );
     }
+    let missing = unshown.lost(src.video.least_gap()).min(damaged);
     if missing > 0 {
         crate::say!(
             "note: {missing} packet(s) between {:.3}s and {:.3}s are damaged and could not be \
@@ -14392,6 +14387,47 @@ fn reencode_segment(
         });
     }
     Ok(span)
+}
+
+/// The pictures a segment written afresh handed to the decoder and the ones
+/// that came out, for the note of what damaged packets cost it.
+///
+/// **Not the packets refused, one for one.** The read goes on past the
+/// segment for the sound, and a packet refused there -- the last one of a
+/// recording that breaks off, a VC-1 clip in a `.ts` -- was said to have cost
+/// the segment a picture with every one of them there. A decoder that works
+/// on several pictures at once can also answer for one only when a later one
+/// is handed over, past the end. So a refusal is what is asked about, and the
+/// pictures that did not come out are what is counted.
+#[derive(Default)]
+pub(crate) struct Unshown {
+    /// Where each picture handed over is shown.
+    pub(crate) asked: Vec<f64>,
+    /// Those refused with no time at all, which nothing can be matched to.
+    pub(crate) timeless: usize,
+    pub(crate) came: Vec<f64>,
+}
+
+impl Unshown {
+    /// How many did not come out, of pictures at least `least` apart. A second
+    /// field in a packet of its own, half a picture on, is no picture more.
+    pub(crate) fn lost(mut self, least: f64) -> usize {
+        let near = |a: f64, b: f64| (-least / 8.0..least * 0.6).contains(&(b - a));
+        self.asked.sort_by(f64::total_cmp);
+        self.came.sort_by(f64::total_cmp);
+        let (mut lost, mut k, mut last) = (0, 0, f64::NEG_INFINITY);
+        for t in self.asked {
+            while self.came.get(k).is_some_and(|&c| c + least * 0.6 <= t) {
+                k += 1;
+            }
+            if self.came.get(k).is_some_and(|&c| near(c, t)) || near(last, t) {
+                continue;
+            }
+            last = t;
+            lost += 1;
+        }
+        lost + self.timeless
+    }
 }
 
 /// Where the streams go on the way out.
@@ -14720,6 +14756,55 @@ pub(crate) fn derived_bit_rate(target: ff::codec::Id, channels: u16) -> usize {
             n => 64_000 * n as usize,
         },
     }
+}
+
+/// The first recording's track as the sound of a join is planned from it:
+/// stated at no less than the recordings joined on spend.
+///
+/// The rate is an average, and of a clip with next to no sound in it -- a
+/// title card, a muted one -- it is 2 kbit/s. Everything written afresh in
+/// the join was written at that: a mono or 44.1 kHz clip joined on came out
+/// whole at 20 kbit/s for its 192, and a clip's fade-in the same. Only where
+/// the rates are twice apart or more, so that two like recordings give the
+/// bytes they always gave. `others` are the tracks in its place.
+///
+/// What the codec is ordinarily carried at stands in for a track of another
+/// codec or one that states nothing, but only against a quarter of it: a
+/// 128 kbit/s MP3 is not a quiet clip, and joined to a phone's AAC it was
+/// written at 256.
+pub(crate) fn rated_for<'a>(
+    own: &crate::AudioInfo,
+    others: impl Iterator<Item = &'a crate::AudioInfo>,
+) -> crate::AudioInfo {
+    let worth = Some(crate::fit::worth(own))
+        .filter(|w| own.bit_rate.is_some_and(|r| r.saturating_mul(4) <= *w))
+        .unwrap_or(0);
+    let most = others
+        .map(|a| match crate::fit::stated_rate(a).filter(|_| a.codec == own.codec) {
+            // By the channel, and folded down to no less than `plan_audio`
+            // gives a downmix. But a clip of fewer channels than the join
+            // has asks for no more than the join's are ordinarily carried
+            // at, or than it spends itself: mono at 192 kbit/s called for
+            // 1152 of a 5.1 recording that is well served by its 384. Nor of
+            // one that is not quiet for more than itself.
+            Some(r) => (r.saturating_mul(own.channels.into()) / usize::from(a.channels.max(1)))
+                .max(r.min(128_000))
+                .min(r.max(worth)),
+            None => worth,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut own = own.clone();
+    if let Some(stated) = own.bit_rate.filter(|r| r.saturating_mul(2) <= most) {
+        // And what the encoder takes: a Vorbis track that leaves its rate
+        // unset states 4294967295, and GSM has one rate and no other.
+        let id = ff::decoder::find_by_name(&own.codec).map(|c| c.id());
+        let opens = |r: usize| {
+            r > stated && id.is_some_and(|id| crate::audio::opens_at(id, own.sample_rate, own.channels, r))
+        };
+        own.bit_rate = [most, worth].into_iter().find(|&r| opens(r)).or(Some(stated));
+    }
+    own
 }
 
 /// One sound track as it stands, for [`writable_sound`].
@@ -15488,8 +15573,10 @@ pub(crate) fn plan_audio(
         // re-encoded frames at the stereo figure costs a few bytes and loses
         // nothing, and quietly halving what a track is written at on a guess
         // is not the same kind of act.
-        let src_rate = info
-            .bit_rate
+        //
+        // Nor where what it said is a silent opening's rate and not the
+        // track's: see [`crate::fit::stated_rate`].
+        let src_rate = crate::fit::stated_rate(info)
             .unwrap_or_else(|| derived_bit_rate(target, channels).max(192_000));
         match downmix {
             // Saturating: the rate is the container's word, and a file is
@@ -15523,12 +15610,18 @@ pub(crate) fn plan_audio(
     let refused = bit_rate > 0
         && !lossless
         && !crate::audio::opens_at(target, sample_rate, channels, bit_rate);
+    // Nor of Vorbis the smart cut copies whole (see `crate::audio`, which
+    // writes no frame of it): every ordinary cut of an 8 or 16 kHz Vorbis
+    // .mkv was told its track was written at another rate, or afresh.
+    let copied_whole = mode != AudioMode::Reencode && target == ff::codec::Id::VORBIS;
     let bit_rate = if refused && crate::audio::opens_at(target, sample_rate, channels, ordinary) {
-        crate::say!(
-            "note: {bit_rate} bit/s was asked for{named} and {target:?} is not written at that \
-             rate with {channels} channels at {sample_rate} Hz, so the track is written at \
-             {ordinary} bit/s, which is what it is ordinarily carried at."
-        );
+        if !copied_whole {
+            crate::say!(
+                "note: {bit_rate} bit/s was asked for{named} and {target:?} is not written at that \
+                 rate with {channels} channels at {sample_rate} Hz, so the track is written at \
+                 {ordinary} bit/s, which is what it is ordinarily carried at."
+            );
+        }
         ordinary
     } else if refused && crate::audio::opens_at(target, sample_rate, channels, 0) {
         // **And where the encoder takes neither, at its own default.**
@@ -15543,10 +15636,6 @@ pub(crate) fn plan_audio(
         // Said with the figures somebody asked for. Nobody asked for the
         // one that stands in where a recording states none, and an Ogg
         // Vorbis track that leaves its nominal rate unset states 4294967295.
-        // And not said of Vorbis the smart cut copies whole (see
-        // `crate::audio`, which writes no frame of it): every ordinary cut
-        // of an 8 kHz Vorbis .mkv was told its track was written afresh.
-        let copied_whole = mode != AudioMode::Reencode && target == ff::codec::Id::VORBIS;
         if copied_whole {
             // Nothing of it is encoded, so there is nothing to say.
         } else if opts.audio_bit_rate.is_some() && bit_rate != ordinary {
@@ -17146,7 +17235,10 @@ fn ranges_with_transitions(
                 };
                 let tinted_head = take_head > 0.0 && !head.kind.overlaps();
                 let body_start = if tinted_head {
-                    let moved = if fits[n].video {
+                    // Not on the output's frames into a master whose pictures
+                    // vary, as the tail below: the picture there stood for
+                    // the last few milliseconds of itself after the fade.
+                    let moved = if fits[n].video && !own_instants {
                         on_the_frames(t_in, t_in + take_head)
                     } else {
                         on_screen(t_in + take_head)
@@ -18675,9 +18767,13 @@ fn cut_into(
             } else {
                 opts
             };
+            let a = rated_for(
+                a,
+                reels.iter().filter(|r| !std::ptr::eq(r.src, src)).filter_map(|r| r.src.audios.get(mine?)),
+            );
             plan_audio(
                 &src.input.url,
-                a,
+                &a,
                 opts,
                 to_ts,
                 src.on_a_ts,
@@ -18859,7 +18955,8 @@ fn cut_into(
                 let own = (setup.mode != AudioMode::Reencode)
                     .then(|| ictx.stream(setup.info.stream_index).map(|s| s.parameters()))
                     .flatten();
-                crate::carry::avi_mistimes(&codec, own.as_ref())
+                let from_avi = codec == "flac" && reels.iter().any(|r| crate::carry::comes_from_an_avi(r.src));
+                crate::carry::avi_mistimes(&codec, setup.channels, from_avi, own.as_ref())
             };
             if mistimed || !crate::carry::holds(family, &codec) {
                 return Err(refuse(&codec, "sound", mistimed));
@@ -19094,9 +19191,15 @@ fn cut_into(
         // never reaches 81.
         //
         // Asking for a fiftieth is asking for "every frame", which on the
-        // same material comes to 33 and never reaches 79 -- between the two
+        // same material came to 33 and stayed under 79 -- between the two
         // discs, and the recorder's own rate almost exactly. It costs the
         // pair twice over per frame, which is 0.4% of a disc.
+        //
+        // **It is not a promise of a tenth.** The pair goes out between
+        // pictures and never inside one, so a large picture still parts it by
+        // as long as the picture takes to send: 115 and 117 at the longest on
+        // the recordings of two other stations (one gap in thirty over 100),
+        // 80 on a third.
         //
         // Only on a disc's own stream: a `.ts` cut is meant to be the
         // recording it came from, and a broadcast repeats its tables at the
@@ -20403,7 +20506,11 @@ fn cut_into(
         sub: grid.sub,
         our_tb: grid.time_base(),
         out_tb,
-        avi_frame: avi_clock.map(|_| -1),
+        // On any clock: an AVI keeps none finer than a 600th of a second, and
+        // the decode times of a variable .mkv with B pictures, a millisecond
+        // apart where it is cut, met on one there ("writing picture 27 of the
+        // output: Invalid argument", and no cut).
+        avi_frame: into_avi.then_some(-1),
         depth,
         pending: Default::default(),
         seen: Default::default(),
@@ -20482,6 +20589,9 @@ fn cut_into(
     // came off, and a reel written after it is a stretch of the same file
     // that carries no account of itself. See [`graft_tables`].
     let mut range_starts: Vec<f64> = Vec::with_capacity(plans.len());
+    // Where the range before began in the output, and how many frames each
+    // sound track had by then.
+    let mut range_before: Option<(f64, Vec<i64>)> = None;
     // And where every other reel's ranges began, for that reel's own data
     // broadcast: which reel, which of its ranges, how many of the master's
     // came before it, and where in the output. See [`reel_carousels`].
@@ -20624,14 +20734,43 @@ fn cut_into(
         //
         // Nor is a recording joined on that has none of the track: a clip of
         // 0.4 s without sound had the one after it open 0.4 s early.
+        //
+        // Nor is a range with no frame of the track in it, one wholly inside
+        // a dropout: no frame was there to say so ([`take_audio`]), and the
+        // range after one of 0.3 s opened that much early, on sound the cut
+        // had taken away.
         for (k, t) in writer.audio.iter_mut().enumerate() {
             t.broke_off |= thread.audio[k].is_none();
+            if let Some((from, _)) = range_before.as_ref().filter(|(_, had)| had[k] == t.written) {
+                let frame = t.upto.zip(writer.laid.get(&k)).map_or(0.0, |(upto, &at)| upto - at);
+                let reached = t.upto.map_or(*from, |upto| upto.max(*from));
+                t.broke_off |= crate::sound::breaks_off(reached, target_start, frame);
+            }
         }
+        range_before = Some((target_start, writer.audio.iter().map(|t| t.written).collect()));
+        // **But a dissolve or a wipe has shown this reel's first seconds**,
+        // and what they sound like is nobody's cut: a broadcast whose sound
+        // ends 0.1 s before its pictures left that much silence inside the
+        // crossing. The drift reaches back for it, and no further than the
+        // crossing. See [`crate::sound::reaches_back`].
+        let crosses = |p: Option<&RangePlan>| match p?.segments.last()? {
+            Segment { start, retouch: Some(crate::plan::Retouch::Cross { theirs, .. }), .. } => {
+                Some((*start, *theirs))
+            }
+            _ => None,
+        };
+        let crossing_in = (plan_no == 0 && reel_no > 0)
+            .then(|| crosses(reel_plans[reel_no - 1].last()))
+            .flatten()
+            .map(|(_, theirs)| theirs);
+        let shown = crossing_in.map_or(0.0, |theirs| (sound_spans[reel_no][plan_no].0 - theirs).max(0.0));
         if writer.keeps_holes() {
             for t in writer.audio.iter_mut().filter(|t| t.broke_off && t.mode != AudioMode::Reencode) {
-                if let Some(end) = t.end.filter(|&end| end < target_start) {
-                    t.unsounded += target_start - end;
-                    t.end = Some(target_start);
+                let Some(lack) = t.end.map(|end| target_start - end) else { continue };
+                let back = crate::sound::reaches_back(lack, shown);
+                if lack > back {
+                    t.unsounded += lack - back;
+                    t.end = Some(target_start - back);
                 }
             }
         }
@@ -20712,19 +20851,9 @@ fn cut_into(
         // range, where the next reel's pictures start)`. The caption plane
         // is the incoming reel's from the first of those; see
         // [`take_caption`].
-        let crosses = |p: Option<&RangePlan>| match p?.segments.last()? {
-            Segment { start, retouch: Some(crate::plan::Retouch::Cross { theirs, .. }), .. } => {
-                Some((*start, *theirs))
-            }
-            _ => None,
-        };
         let crossing_out = (plan_no + 1 == reel_plans[reel_no].len())
             .then(|| crosses(Some(plan)))
             .flatten();
-        let crossing_in = (plan_no == 0 && reel_no > 0)
-            .then(|| crosses(reel_plans[reel_no - 1].last()))
-            .flatten()
-            .map(|(_, theirs)| theirs);
         let began = if crossing_in.is_some() { crossing_began.take() } else { None };
         if let Some((start, _)) = crossing_out {
             crossing_began = Some(start + target_start - plan.t_in);
@@ -21028,6 +21157,15 @@ fn cut_into(
             // as it does where the first set the segments carry is shown
             // sooner than the replay would be. See
             // [`crate::pgs::Plane::replay_at_once`].
+            //
+            // And a set shown only past the range's end is not this range's:
+            // written, its line went up after the clear that ends a range of
+            // a picture or two, and stood into whatever came next.
+            let stops = plan.t_out - rsrc.video.frame_duration() / 2.0;
+            let mut late = late;
+            late.retain(|(_, set)| {
+                set.iter().map(|h| h.pts).fold(f64::NEG_INFINITY, f64::max) < stops
+            });
             let mut late_from = vec![(f64::INFINITY, false); writer.graphics.len()];
             for (track, set) in &late {
                 if let (Some(first), Some(from)) = (set.first(), late_from.get_mut(*track)) {
@@ -21050,7 +21188,9 @@ fn cut_into(
                 if shown >= late_at && !changes {
                     continue;
                 }
-                if shown >= late_at.min(next[track] + shift) {
+                // The clear that ends the range is such a set too, where the
+                // range is a picture or two long.
+                if shown >= late_at.min(next[track] + shift).min(stops + shift) {
                     replay = plane.replay_at_once(head);
                 }
                 for held in replay {
@@ -21933,6 +22073,57 @@ mod tests {
 
     /// A copied picture with no palette is given the recording's; one with
     /// its own keeps it. See [`head_palette`].
+    /// A silent clip put first in a join does not set what the sound of the
+    /// others is written at; a clip honestly low, and two like ones, do.
+    #[test]
+    fn a_silent_first_clip_does_not_starve_the_ones_joined_on() {
+        crate::init().unwrap();
+        let track = |codec: &str, channels: u16, bit_rate: Option<usize>| crate::AudioInfo {
+            stream_index: 1,
+            pid: 0,
+            language: None,
+            codec: codec.into(),
+            sample_rate: 48_000,
+            channels,
+            bits: 16,
+            time_base: 1.0 / 48_000.0,
+            bit_rate,
+            said: None,
+        };
+        let rated = |own: &crate::AudioInfo, others: &[crate::AudioInfo]| super::rated_for(own, others.iter()).bit_rate;
+        let silent = track("aac", 2, Some(2_000));
+        assert_eq!(rated(&silent, &[]), Some(2_000));
+        assert_eq!(rated(&silent, &[track("aac", 2, Some(160_000))]), Some(160_000));
+        // Of another codec, or stating nothing: what the track is worth.
+        assert_eq!(rated(&silent, &[track("ac3", 6, Some(448_000))]), Some(192_000));
+        assert_eq!(rated(&silent, &[track("aac", 2, None)]), Some(192_000));
+        // By the channel, and never up past what the join's are worth.
+        assert_eq!(rated(&silent, &[track("aac", 6, Some(480_000))]), Some(160_000));
+        assert_eq!(rated(&silent, &[track("aac", 6, Some(270_000))]), Some(128_000));
+        assert_eq!(rated(&silent, &[track("aac", 1, Some(192_000))]), Some(192_000));
+        let surround = track("aac", 6, Some(384_000));
+        assert_eq!(rated(&surround, &[track("aac", 1, Some(192_000))]), Some(384_000));
+        // Less than twice apart: as stated. Nothing stated: nothing said.
+        assert_eq!(rated(&track("aac", 2, Some(128_000)), &[track("aac", 2, Some(255_000))]), Some(128_000));
+        assert_eq!(rated(&track("aac", 2, None), &[track("aac", 2, Some(320_000))]), None);
+        // Samples have no rate to raise.
+        assert_eq!(rated(&track("pcm_s16le", 2, Some(1_536_000)), &[silent.clone()]), Some(1_536_000));
+        // Vorbis that leaves its rate unset.
+        let unset = track("vorbis", 2, Some(u32::MAX as usize));
+        assert_eq!(rated(&track("vorbis", 2, Some(40_000)), &[unset.clone()]), Some(192_000));
+        assert_eq!(rated(&track("vorbis", 2, Some(80_000)), &[unset]), Some(80_000));
+        // An ordinary clip and one of another codec, or that states nothing,
+        // or of fewer channels: nothing says it is the quiet one.
+        let phone = track("aac", 2, Some(128_000));
+        assert_eq!(rated(&track("mp3", 2, Some(128_000)), &[phone.clone()]), Some(128_000));
+        assert_eq!(rated(&track("aac", 2, Some(64_000)), &[track("aac", 2, None)]), Some(64_000));
+        assert_eq!(rated(&track("mp2", 2, Some(128_000)), &[track("mp2", 1, Some(160_000))]), Some(128_000));
+        // A codec of one rate keeps it.
+        let mut gsm = track("gsm", 1, Some(13_000));
+        gsm.sample_rate = 8_000;
+        assert_eq!(rated(&gsm, &[phone]), Some(13_000));
+    }
+
     #[test]
     fn a_copied_picture_is_given_the_palette() {
         let theirs: Vec<u8> = (0..1024u32).map(|i| i as u8).collect();
@@ -23342,5 +23533,22 @@ mod tests {
         // And an ordinary picture is not asked at all.
         let after: Vec<f64> = (0..64).map(|k| (101 + k) as f64 * fd).collect();
         assert_eq!(stray_slot(101.0 * fd, None, fd, &recent, &after), None);
+    }
+
+    /// What damaged packets cost a segment is the pictures of it that did not
+    /// come out, not the packets refused.
+    #[test]
+    fn pictures_that_did_not_come_out() {
+        let fd = 1.0 / 25.0;
+        let lost = |asked: &[f64], came: &[f64], timeless: usize| {
+            let at = |l: &[f64]| l.iter().map(|n| n * fd).collect();
+            Unshown { asked: at(asked), timeless, came: at(came) }.lost(fd)
+        };
+        // Handed over in decode order, all there.
+        assert_eq!(lost(&[2.0, 0.0, 1.0, 5.0, 3.0, 4.0], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 0), 0);
+        assert_eq!(lost(&[2.0, 0.0, 1.0, 5.0, 3.0, 4.0], &[0.0, 1.0, 2.0, 4.0], 0), 2);
+        // Two fields, each in a packet of its own: one picture.
+        assert_eq!(lost(&[0.0, 0.5, 1.0, 1.5, 2.0, 2.5], &[0.0, 2.0], 0), 1);
+        assert_eq!(lost(&[0.0, 1.0], &[], 1), 3);
     }
 }

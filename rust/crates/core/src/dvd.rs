@@ -823,7 +823,10 @@ fn title_set_of(base: &str) -> Option<(&str, usize)> {
             None => (0, 0),
         },
     };
-    let number = upper[file..].strip_prefix("VTS_")?.get(..2)?.parse().ok()?;
+    // A separator written twice (`VIDEO_TS//VTS_01_1.VOB`) is one to the
+    // system, and left in the way it took the title's languages and subtitles.
+    let name = upper[file..].trim_start_matches('/');
+    let number = name.strip_prefix("VTS_")?.get(..2)?.parse().ok()?;
     // A disc at the root of its drive (`D:\VIDEO_TS\...`, or `/VIDEO_TS/...`)
     // keeps the separator that makes it the root: `D:` alone is wherever the
     // program last was on that drive, and nothing at all is no folder.
@@ -1543,6 +1546,8 @@ mod tests {
         // The disc in a drive: its root and not the drive's current folder.
         assert_eq!(title_set_of(r"D:\VIDEO_TS\VTS_01_1.VOB"), Some((r"D:\", 1)));
         assert_eq!(title_set_of("/VIDEO_TS/VTS_01_1.VOB"), Some(("/", 1)));
+        // A separator written twice.
+        assert_eq!(title_set_of("/d//VIDEO_TS//VTS_02_1.VOB"), Some(("/d/", 2)));
         assert_eq!(title_set_of("/rec/programme.vob"), None);
         // Named from inside the disc's folder.
         assert_eq!(title_set_of("VTS_04_1.VOB"), Some((".", 4)));

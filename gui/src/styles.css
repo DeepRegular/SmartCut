@@ -1709,6 +1709,9 @@ input[type="number"]::-webkit-outer-spin-button {
 .out-status {
   flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--line); padding: 6px 10px;
 }
+/* A recording's name with nowhere to break in it (Latin letters and
+   underscores) wraps too: whole, it ran the window's page out past its edge. */
+#out-state, #out-note, #out-shots-note { min-width: 0; overflow-wrap: anywhere; }
 #out-list {
   list-style: none; margin: 6px 0 0; padding: 0; height: 104px; overflow-y: auto;
   font-size: 11px; font-variant-numeric: tabular-nums;

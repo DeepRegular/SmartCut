@@ -1578,10 +1578,11 @@ produce.** An export never fails at the last moment.
 cannot hold the recordings in the list: a `.ts` or a `.m2ts` cannot carry VP8,
 VP9 or AV1 pictures, and a `.mov` cannot carry those or lossless sound. `Same as
 the input` is never greyed — each recording goes back into the kind of container
-it came out of. A `.mkv` holds everything SmartCut writes, so it is the one to
-reach for when the container you wanted is grey. The one exception is the
-signed 8-bit PCM an old QuickTime `.mov` can carry: a `.mkv` and an `.mp4` are
-both grey for it, so such a recording stays a `.mov`.
+it came out of. A `.mkv` holds nearly everything SmartCut writes, so it is the
+one to reach for when the container you wanted is grey. What it cannot hold is
+mostly found in a QuickTime `.mov`: uncompressed pictures, QuickTime Animation,
+and signed 8-bit or 64-bit floating point PCM. The `.mkv` is grey for those too,
+and such a recording stays a `.mov`.
 
 **Values larger than the material are greyed out too.** Channels, sample rate
 and bit depth can all be written larger than the recording once you are
@@ -1720,16 +1721,21 @@ both passes, so it never stands still. A clip written onto a disc is the same.
 While it writes, that same button reads `Stop export`. Pressing it **finishes
 writing the clip currently in progress**, then stops. It never leaves a
 half-written file behind. While it writes, no project can be opened or started.
-A cut you made in the editor that is still being worked out is waited for before its
-recording is written; the state line says so, and `Stop export` ends the wait.
 
-Closing the list window while it writes asks first. Quit then, and the current file is
-left unfinished and the rest are not written.
+A recording is waited for before it is written when a cut you made in the editor is
+still being worked out, when the editor has not finished reading it, or when its file has changed since it was added and is being read again. The state line
+says which, and `Stop export` ends the wait.
+
+Closing the list window while it writes asks first. Quit then, and a file being
+written is left unfinished and the rest are not written.
 
 A clip whose output would be the file of another recording in the list is not
 written, and its row says so. It happens when the output folder is another
 recording's folder and the prefix is empty, say: written anyway, that recording
 would be cut short before its own turn came.
+
+A row that failed gives the reason in short; where it is cut off, hover over it
+for the whole of it.
 
 `Add to batch` puts the list in the queue instead of writing it now, with no
 picker. **What goes into the queue is a copy of the list, written into a folder
@@ -1976,9 +1982,9 @@ prefix, the container, what is done to the audio, and which of file output and
 BDAV output you were on. A project that is opened brings its own settings and
 wins.
 
-Two things are never carried: the disc title, and the name of the folder made
-under the output folder. Both are read off whatever is in the list, and
-carrying either to another recording would mean answering for a recording this
+Three things are never carried: the disc title, the name of the folder made
+under the output folder, and the master clip. All are read off whatever is in the
+list, and carrying any of them to another recording would mean answering for a recording this
 session has not seen.
 
 **Back to the defaults** puts the output settings back where they started.
@@ -2018,9 +2024,9 @@ removes them. Nothing there is worth keeping: it is what another pass would
 build again, never a cut or a project. Only files SmartCut named itself are
 removed, so a folder of your own chosen as the cache keeps everything else in it.
 
-The black/white and silence findings are kept in this cache and nowhere else, so
-once it is emptied the clip list offers those two detections again on rows where
-they had been greyed as done.
+Apart from what a project has saved, the black/white and silence findings are
+kept in this cache and nowhere else, so once it is emptied the clip list offers
+those two detections again on rows where they had been greyed as done.
 
 ### Logging
 

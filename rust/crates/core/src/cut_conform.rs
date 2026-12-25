@@ -431,8 +431,9 @@ fn pictures_afresh(
     let mut fed = 0i64;
     let mut span = Span::default();
     let mut damaged = 0usize;
-    // Those of them from the segment's start on, as in the cut's own.
-    let mut missing = 0usize;
+    // The segment's own pictures, handed over and come out, as in the cut's
+    // own. See [`Unshown`].
+    let mut unshown = Unshown::default();
     // Whether the decoder has taken a key picture of this read yet; see
     // where `damaged` is counted.
     let mut keyed = false;
@@ -667,6 +668,9 @@ fn pictures_afresh(
                     past_end = true;
                     break;
                 }
+                if t >= seg.start - slack {
+                    unshown.came.push(t);
+                }
                 // Everything the picture already on screen still covers is
                 // written before it is replaced.
                 lay!(t);
@@ -867,13 +871,15 @@ fn pictures_afresh(
         if leading_b.skip(&packet) {
             continue;
         }
+        let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
+        if let Some(t) = at.filter(|&t| t >= seg.start - slack && t < until) {
+            unshown.asked.push(t);
+        }
         if decoder.send_packet(&packet).is_err() {
-            let at = packet.pts().or(packet.dts()).map(|p| p as f64 * in_tb - src.start_time);
-            let own = at.is_none_or(|t| t >= seg.start - slack);
-            if keyed || own {
+            unshown.timeless += usize::from(at.is_none());
+            if keyed || at.is_none_or(|t| t >= seg.start - slack) {
                 damaged += 1;
             }
-            missing += usize::from(own);
             continue;
         }
         keyed |= packet.is_key();
@@ -918,6 +924,7 @@ fn pictures_afresh(
             seg.end
         );
     }
+    let missing = unshown.lost(src.video.least_gap()).min(damaged);
     if missing > 0 {
         crate::say!(
             "note: {missing} packet(s) between {:.3}s and {:.3}s of {} are damaged and could \

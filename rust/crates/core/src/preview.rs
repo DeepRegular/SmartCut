@@ -1122,8 +1122,13 @@ impl Glancer {
         // [`crate::container_start`].
         // The length as the outline has it is worked out from these where a
         // glimpse at a fraction of it asks (see `length`), so that it lands
-        // where the list's does: see [`crate::container_length`].
-        let (duration, start) = (crate::container_duration(&ictx), crate::container_start(&ictx));
+        // where the list's does: see [`crate::container_length`]. And none, as
+        // there, where libavformat only guessed one off the bit rate: a tenth
+        // of the 305 s it gave 40 s of ProRes in a Matroska written live is
+        // three quarters of the file, all of it read to get there.
+        let guessed = crate::index::length_guessed(&ictx);
+        let duration = if guessed { 0.0 } else { crate::container_duration(&ictx) };
+        let start = crate::container_start(&ictx);
         // One core, because this runs beside the passes that want the rest of
         // them, and because frame threading holds the first pictures back
         // until its pipeline fills -- and the first picture after a seek is

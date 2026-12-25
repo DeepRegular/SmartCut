@@ -89,14 +89,20 @@ const clipName = (clip) => clip.renamed || clip.name;
 function rowSays(text, clip) {
   let said = engineSays(text);
   if (clip && said.startsWith(clip.path)) {
-    const rest = said.slice(clip.path.length).replace(/^(?:: | には、?| は、?| )/, "");
-    if (rest) said = rest;
+    // Only where the path ends there: of `a.ts.scix: Permission denied` it is
+    // the front of another file's name, and cut off left `.scix: ...`.
+    const rest = said.slice(clip.path.length);
+    const bare = rest.replace(/^(?:: | には、?| は、?| )/, "");
+    if (bare && bare !== rest) said = bare;
   }
   const dirs = new Set([...clips.map((c) => dirOf(c.path)), withSep(outDir() || "")]);
   // The deeper folder first: taken after the one it is in, its own name was
-  // left standing in front of the file's.
+  // left standing in front of the file's. And only where a path begins and a
+  // name follows: `/mnt/` taken out of the middle of `/media/mnt/x.ts` made a
+  // file of another name of it.
   for (const dir of [...dirs].filter((d) => d.length > 1).sort((a, b) => b.length - a.length)) {
-    said = said.split(dir).join("");
+    const front = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    said = said.replace(new RegExp(`(^|[\\s"'\`(（「『:：、=])${front}(?=[^\\s:：])`, "g"), "$1");
   }
   return said;
 }
@@ -640,6 +646,7 @@ async function edit(clip) {
     // A window built again for the row it was on keeps the visit's.
     if (!again) cutBefore = heldFrom;
   };
+  if (starting) openedInRun.add(clip);
   const left = again ? null : editing;
   // With whether the playlist's cuts were still owed to it, which leaving it
   // settles below (`takePlays` on an edit the visit made): a visit put back
@@ -1692,7 +1699,7 @@ async function addPaths(inputs) {
   try {
     resolved = await invoke("resolve_paths", { paths: inputs });
   } catch (e) {
-    note(`${e}`);
+    sayRaw(String(e));
     return [];
   }
   // Another project was put up while the folder was being read.
@@ -1758,7 +1765,7 @@ async function addPaths(inputs) {
   dropAgain = null;
   if (failed.length) {
     dropAgain = () =>
-      failed[0].error + (failed.length > 1 ? t("list.andMore", { n: failed.length - 1 }) : "");
+      engineSays(failed[0].error) + (failed.length > 1 ? t("list.andMore", { n: failed.length - 1 }) : "");
   } else if (skipped.length) {
     dropAgain = () =>
       t("list.unsupported", { names: skipped.slice(0, 3).join(", ") }) +
@@ -2244,6 +2251,10 @@ let starting = false;
 /// 中止 pressed in those seconds stops.
 let rereading = false;
 
+/// The rows the editor was opened on since the run under way began: weighed
+/// once more as their turn comes (`readAtTurn`).
+const openedInRun = new Set();
+
 /// The last thing worth saying that was not a lane saying it -- an error, or
 /// what 中止 did. Shown when no lane has anything to report.
 let sticky = "";
@@ -2640,6 +2651,12 @@ function recheckLength(clip) {
       }
       if (!Array.isArray(stamps) || typeof stamps[0] !== "string" || stamps[0] === known) return;
       if (!clips.includes(clip) || clip.state !== "ready" || clip === editing || stampOf(clip) !== stamp) return;
+      // A container that states no length (a live .mkv, still being written)
+      // looks the same however far it has grown: only the walk can say.
+      if (!(now.duration > 0)) {
+        await walkAgain(clip);
+        return;
+      }
       clip.staleFrom = { walk: stamp, now: stamps[0] };
       staleAnswers(clip);
       paintRow(clip);
@@ -2986,13 +3003,120 @@ async function restamp(rows, settled = new Set(), passed = null) {
   while (round.length && invoke && !abort) {
     for (const c of round) settled.add(c);
     if (passed) passed.push(...round.filter((c) => c.walkOwed));
-    const due = round.filter(
-      (c) => c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path)
-    );
+    const due = round.filter(weighable);
     if (due.length) await restampRound(due, stopped, settled);
     round = ready().filter((c) => !settled.has(c));
   }
   return stopped;
+}
+
+/// `wait`, or nothing the moment 中止 is pressed. For what a run waits for
+/// that 中止 may not reach: a share gone without failing answers no look and
+/// no stat, the walk's stop is only seen between two reads, and the run
+/// stood there under 中止します until the program was quit. What was waited
+/// for goes on by itself, and the next run waits for it in turn.
+async function orStopped(wait) {
+  let tick;
+  const stop = new Promise((r) => {
+    tick = setInterval(() => abort && r(), 50);
+  });
+  try {
+    return await Promise.race([wait, stop]);
+  } finally {
+    clearInterval(tick);
+  }
+}
+
+/// `work`, with what `text` answers on the state line once it is a second
+/// long. The line is put back as it was, unless something else -- 中止します
+/// -- is on it by then.
+async function saidWhile(text, work) {
+  const line = el("out-state");
+  const was = line.textContent;
+  let said = was;
+  const say = (next) => {
+    if (next !== said && line.textContent === said) line.textContent = said = next;
+  };
+  const since = Date.now();
+  const tick = setInterval(() => !abort && Date.now() - since >= 1000 && say(text()), 200);
+  try {
+    return await work();
+  } finally {
+    clearInterval(tick);
+    say(was);
+  }
+}
+
+/// The row being read again (`rechecks`), as the state line says it; before
+/// there is one, that the files are being looked at -- on a share that has
+/// gone, the line went on about the row written before for as long as it hung.
+function rereadSaid() {
+  const clip = clips.find((c) => rechecks.has(c.id));
+  return clip ? t("queue.indexing", { clip: clipLabel(clip) }) : t("out.weighing");
+}
+
+/// Whether the run has something to settle before it writes `clip`: a ✂
+/// waiting on the stage, cuts still on the outline's clock (a row on screen
+/// since before the run as well as one opened in it), a visit begun since the
+/// run began, or the look after one.
+const owesTurn = (clip) =>
+  clip.id === cutPendingId || clip.walkOwed || openedInRun.has(clip) || rechecks.has(clip.id);
+
+/// That, settled: round again for a ✂ made or a visit ended in the waits. Why
+/// the row cannot be written (`readAtTurn`), or null.
+async function settledAtTurn(clip) {
+  let why = null;
+  while (!abort && !why && owesTurn(clip)) {
+    if (clip.id === cutPendingId) await cutLandedSaid(() => abort || clip.id !== cutPendingId);
+    else {
+      openedInRun.delete(clip);
+      why = await readAtTurn(clip);
+    }
+  }
+  return why;
+}
+
+/// Whether `restamp` can tell that a row's file has moved.
+const weighable = (c) =>
+  c.info && typeof c.info.stamp === "string" && !c.walkOwed && !/\.iso[\\/]|@\d+-\d+$/i.test(c.path);
+
+/// A row whose turn in the run has come and which was opened in the editor
+/// since the run began, or left by it a moment ago: what the run does with
+/// every row as it starts, done again for this one. The window shows the file
+/// as it is now; with the window still up, or the look after the visit still
+/// out, a recording that had grown since was written to the length read
+/// before the run, and said 完了. Any other row passes with nothing asked.
+///
+/// Why the row cannot be written, or null. 中止 stops it as it does at the
+/// start (`rereading`); the caller asks `abort` after.
+async function readAtTurn(clip) {
+  const stopped = [];
+  rereading = true;
+  try {
+    await saidWhile(
+      () => (clip.walkOwed ? t("out.readOwed", { name: clipLabel(clip) }) : rereadSaid()),
+      async () => {
+        // Cut by hand while the window walks the file: on the outline's clock
+        // until that walk lands (`walkOwedRow`). A window that has gone owes
+        // nothing -- asked twice, as its last word may still be on its way.
+        for (let i = 1, gone = 0; clip.walkOwed && !abort; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+          if (i % 20) continue;
+          gone = (await invoke("editor_up").catch(() => true)) ? 0 : gone + 1;
+          if (gone > 1) clip.walkOwed = false;
+        }
+        if (!abort && rechecks.has(clip.id)) await orStopped(rechecks.get(clip.id));
+        if (!abort && clip.state === "ready" && weighable(clip)) await restampRound([clip], stopped, new Set());
+      }
+    );
+  } finally {
+    rereading = false;
+  }
+  if (abort) return null;
+  if (clip.state === "error") return clip.error || t("badge.error");
+  // Stopped by something else, or put back to be read by a lane that stands
+  // aside for the run.
+  return stopped.length || clip.state !== "ready" ? t("out.rowNotReadAgain") : null;
 }
 
 /// One round of `restamp`: `due` weighed together, and each row moved read
@@ -3002,7 +3126,7 @@ async function restamp(rows, settled = new Set(), passed = null) {
 async function restampRound(due, stopped, settled) {
   let now;
   try {
-    now = await invoke("clip_stamps", { paths: due.map((c) => c.path) });
+    now = await orStopped(invoke("clip_stamps", { paths: due.map((c) => c.path) }));
   } catch (e) {
     jlog(`clip_stamps: ${e}`);
     return;
@@ -3031,7 +3155,7 @@ async function restampRound(due, stopped, settled) {
     // Nor one whose walk has landed on the file exactly as it was weighed --
     // a visit ended while an earlier row was read here.
     const stamp = c.info.stamp;
-    if (rechecks.has(c.id)) await rechecks.get(c.id);
+    if (rechecks.has(c.id)) await orStopped(rechecks.get(c.id));
     if (abort) break;
     if (!clips.includes(c) || c.state !== "ready" || !c.info) {
       settled.delete(c);
@@ -3040,7 +3164,7 @@ async function restampRound(due, stopped, settled) {
     if (c.info.stamp !== stamp || c.info.stamp === weighed.get(c)) continue;
     const job = walkAgain(c).finally(() => rechecks.delete(c.id));
     rechecks.set(c.id, job);
-    if ((await job) === false && clips.includes(c)) stopped.push(c);
+    if ((await orStopped(job)) === false && clips.includes(c)) stopped.push(c);
   }
 }
 
@@ -4044,6 +4168,13 @@ function clipActions() {
   };
 }
 
+/// A button's words, written only where they change: they are drawn again at
+/// every report of a run or a pass, and the words replaced under a pointer
+/// that is down, even by the same ones, cost the press its `click`.
+function relabel(button, text) {
+  if (button.textContent !== text) button.textContent = text;
+}
+
 function paintButtons() {
   const busy = running();
   const can = clipActions();
@@ -4056,8 +4187,9 @@ function paintButtons() {
   el("detect-quiet-selected").disabled = !can.detectQuiet;
   const queued = queuedWork();
   el("stop-batch").disabled = stopping || (!busy && !(paused && queued));
-  el("stop-batch").textContent = t(
-    stopping ? "list.stopping" : paused && queued && !busy ? "side.resumeBatch" : "side.stopBatch"
+  relabel(
+    el("stop-batch"),
+    t(stopping ? "list.stopping" : paused && queued && !busy ? "side.resumeBatch" : "side.stopBatch")
   );
   el("move-up").disabled = !can.move;
   el("move-down").disabled = !can.move;
@@ -4067,7 +4199,7 @@ function paintButtons() {
   el("undo-remove").disabled = removed.length === 0;
   // What it would put back: the last removal, or the last division.
   const last = removed[removed.length - 1];
-  el("undo-remove").textContent = t(last && last.divided ? "side.undoDivide" : "side.undoRemove");
+  relabel(el("undo-remove"), t(last && last.divided ? "side.undoDivide" : "side.undoRemove"));
   paintExportButton();
   paintEnlistButton();
   // The queue drives this screen, so what it can do changes with it.
@@ -10507,7 +10639,11 @@ function renderOutScreen() {
         ? t("outset.sameAsInputSub", { name: sub })
         : t("outset.sameAsInput");
   const list = ready();
-  el("out-idle").hidden = list.length > 0;
+  // And a row the run could not write for want of its recording: a read of it
+  // again at its turn that failed takes it out of `ready`, and with it went
+  // the only place this screen said why -- 失敗 1 本, and no row in red.
+  const drawn = clips.filter((c) => c.state === "ready" || (c.state === "error" && c.out.state === "error"));
+  el("out-idle").hidden = drawn.length > 0;
   // Idle, the screen speaks for whichever clip is about to be written first;
   // running, `runExport` points it at the one under the head. Just finished,
   // it stays on the frame the head stopped at.
@@ -10534,7 +10670,7 @@ function renderOutScreen() {
   // same shape as a cut because they are the same thing to whoever is
   // watching: a named piece of the run, with how far through it is.
   const shown = [
-    ...list.map((c, i) => ({
+    ...drawn.map((c, i) => ({
       n: String(i + 1),
       name: clipLabel(c),
       len: fmt(keepsOf(c).reduce((n, k) => n + (k.b - k.a), 0)),
@@ -10737,7 +10873,7 @@ function paintExportButton() {
   // being taken. Still labelled 出力開始 then, a second press looked like
   // a start and stopped the run instead.
   const running = exporting || starting;
-  button.textContent = t(running ? "out.abort" : "out.run");
+  relabel(button, t(running ? "out.abort" : "out.run"));
   button.disabled = running ? abort : ready().length === 0 || batchRunning;
 }
 
@@ -10751,7 +10887,7 @@ function paintExportButton() {
 function paintEnlistButton() {
   const button = el("enlist-export");
   if (!button || button.hidden) return;
-  button.textContent = t(queuedJob ? "out.overwrite" : "out.enlist");
+  relabel(button, t(queuedJob ? "out.overwrite" : "out.enlist"));
   button.disabled = clips.length === 0 || exporting || batchRunning;
 }
 
@@ -10849,7 +10985,7 @@ function paintLogButton() {
 
 el("open-log").addEventListener("click", () => {
   if (!runLog) return;
-  invoke("open_log", { path: runLog }).catch((e) => note(String(e)));
+  invoke("open_log", { path: runLog }).catch((e) => sayRaw(String(e)));
 });
 
 // --- 出力後の検証 -------------------------------------------------------------
@@ -11200,6 +11336,7 @@ async function runExport() {
   // on a ✂ (`cutLandedNow`), with nothing left to press.
   abort = false;
   starting = true;
+  openedInRun.clear();
   sayRunning();
   paintExportButton();
   // What the state line says, for a 中止 that comes before anything is
@@ -11326,11 +11463,16 @@ async function startExport() {
   const settled = new Set();
   const passed = [];
   try {
-    if (rechecks.size) await Promise.all([...rechecks.values()]);
-    // And a row nobody has opened since it was read: its file weighed again
-    // (a stat each), and read afresh where it moved -- a recording still being
-    // written when it was added, written now only up to the length it had then.
-    stopped = await restamp(ready(), settled, passed);
+    await saidWhile(rereadSaid, async () => {
+      // Of the rows still in the list: the look of one taken out, or of the
+      // batch job before this one, stands for good on a share that went away.
+      const looks = clips.filter((c) => rechecks.has(c.id)).map((c) => rechecks.get(c.id));
+      if (looks.length) await orStopped(Promise.all(looks));
+      // And a row nobody has opened since it was read: its file weighed again
+      // (a stat each), and read afresh where it moved -- a recording still being
+      // written when it was added, written now only up to the length it had then.
+      stopped = await restamp(ready(), settled, passed);
+    });
   } finally {
     rereading = false;
   }
@@ -11363,7 +11505,9 @@ async function startExport() {
     for (const c of late) settled.delete(c);
     rereading = true;
     try {
-      stopped = await restamp(late, settled);
+      await saidWhile(rereadSaid, async () => {
+        stopped = await restamp(late, settled);
+      });
     } finally {
       rereading = false;
     }
@@ -11610,6 +11754,8 @@ async function startExport() {
   await openRunLog(list, share);
   heldAfterRun = false;
   list.forEach((c) => (c.out = { state: "waiting", progress: 0, note: t("out.waiting") }));
+  // What an earlier run could not write is not this one's failure.
+  clips.forEach((c) => !list.includes(c) && (c.out = { state: "idle", progress: 0, note: "" }));
   paintButtons();
   renderOutScreen();
 
@@ -11629,18 +11775,42 @@ async function startExport() {
   // summary, the bar and the folder are the run's either way.
   //
   // A ✂ made since the run began, still waiting on the stage: waited for
-  // here as at the start (`cutLandedNow`), and at each row's turn below.
-  if (joining() && list.length > 1 && list.some((c) => c.id === cutPendingId)) await cutLandedSaid(() => abort);
+  // here as at the start (`cutLandedNow`), and at each row's turn below. And
+  // a row opened since, as at its turn (`readAtTurn`).
+  let unjoined = null;
+  if (joining() && list.length > 1) {
+    // Until none owes anything: the first can be opened again while the last
+    // is waited for.
+    for (let c; !abort && !unjoined && (c = list.find(owesTurn)); ) {
+      const why = await settledAtTurn(c);
+      if (why) unjoined = { clip: c, why };
+    }
+  }
   if (abort) list.forEach((c) => (c.out = { state: "skipped", progress: 0, note: t("out.skipped") }));
-  else if (joining() && list.length > 1) {
+  else if (unjoined) {
+    for (const c of list) {
+      c.out = c === unjoined.clip
+        ? { state: "error", progress: 0, note: unjoined.why }
+        : { state: "skipped", progress: 0, note: t("out.skipped") };
+    }
+    runLogLine(`${t("log.failed")}: ${unjoined.clip.path}: ${unjoined.why}`);
+    renderOutScreen();
+  } else if (joining() && list.length > 1) {
     done = (await writeJoined(list)) ? list.length : 0;
   } else
   for (const [i, clip] of list.entries()) {
     // A row opened while the one before it was written, its ✂ still waiting
     // on the stage: written whole, it said 完了, and the cut landed after.
-    if (clip.id === cutPendingId) await cutLandedSaid(() => abort || clip.id !== cutPendingId);
+    // And its file, where it was opened since the run began (`readAtTurn`).
+    const unwritable = await settledAtTurn(clip);
     if (abort) {
       clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
+      continue;
+    }
+    if (unwritable) {
+      clip.out = { state: "error", progress: 0, note: unwritable };
+      runLogLine(`${t("log.failed")}: ${clip.path}: ${clip.out.note}`);
+      renderOutScreen();
       continue;
     }
     // A recording on a disc is `BDAV/STREAM/00001.m2ts`; which number it is
@@ -12978,7 +13148,7 @@ async function putProject(path, settled = outputSettled, forRun = false, took = 
       body: JSON.stringify(captureProject(settled, forRun), null, 2),
     });
   } catch (e) {
-    note(`${e}`);
+    sayRaw(String(e));
     return false;
   }
   return true;
@@ -13628,6 +13798,9 @@ let afterTimer = null;
 let jobPress = null;
 /// The drag proper: which rows are being carried, and where they would land.
 let jobDrag = null;
+/// The button is down on a row's 中止 or ×: the list is not rebuilt until it
+/// is up and its click has been, or the press landed on nothing.
+let jobHeld = false;
 
 const isTool = () => batchRole === "batch";
 
@@ -14033,7 +14206,8 @@ function renderBatch() {
   // Not while a row is being carried: the list is rebuilt whole, and rebuilt
   // rows are not the ones the drag is holding on to. The poll that would have
   // repainted it comes round again the moment the row lands.
-  if (jobDrag) return;
+  // Nor while a row's 中止 or × is held down: see `jobHeld`.
+  if (jobDrag || jobHeld) return;
   const count = (state) => batchJobs.filter((j) => j.state === state).length;
   el("batch-total").textContent = t("batch.counts", {
     all: batchJobs.length,
@@ -14072,14 +14246,14 @@ function renderBatch() {
             <span class="fill"></span>
             <span class="what">${jobSaid(j)}</span>
           </div>
-          <button class="jobstop mini" data-stop="${i}"${
+          <button class="jobstop mini" data-stop="${esc(j.path)}"${
             canStop(j) ? "" : " disabled"
           }>${esc(t("batch.stopJob"))}</button>
         </div>
         ${
           batchRunning
             ? ""
-            : `<button class="kill" data-kill="${i}" title="${esc(t("batch.drop"))}">×</button>`
+            : `<button class="kill" data-kill="${esc(j.path)}" title="${esc(t("batch.drop"))}">×</button>`
         }
       </li>`;
     })
@@ -14276,7 +14450,10 @@ el("batch-list").addEventListener("mousedown", (ev) => {
     paintPicked();
     return;
   }
-  if (ev.target.closest("[data-stop]") || ev.target.closest("[data-kill]")) return;
+  if (ev.target.closest("[data-stop]") || ev.target.closest("[data-kill]")) {
+    jobHeld = true;
+    return;
+  }
   const plain = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey;
   jobPress = {
     path: job.path,
@@ -14286,6 +14463,16 @@ el("batch-list").addEventListener("mousedown", (ev) => {
   };
   if (!jobPress.collapse) pickJob(job, ev);
 });
+
+/// Let the queue be drawn again. After the click the release makes, which is
+/// sent straight behind it.
+function letJobGo() {
+  if (!jobHeld) return;
+  jobHeld = false;
+  renderBatch();
+}
+window.addEventListener("mouseup", () => jobHeld && setTimeout(letJobGo, 0));
+window.addEventListener("blur", letJobGo);
 
 /// What a double click does to a clip is open it; what it does to a job is
 /// open the project the job is, which is the same act one window further out.
@@ -14341,7 +14528,7 @@ async function addPickedProject(path) {
   try {
     copy = await invoke("queue_copy", { path });
   } catch (e) {
-    sayHere(String(e));
+    sayHere(engineSays(String(e)));
     return;
   }
   // A copy of a file that turns out not to be a project is a copy of nothing:
@@ -14429,7 +14616,7 @@ async function projectForQueue() {
     try {
       path = await invoke("queue_temp_path", { stem, ext: PROJECT_EXT });
     } catch (e) {
-      sayHere(String(e));
+      sayHere(engineSays(String(e)));
       return "";
     }
   }
@@ -14546,7 +14733,7 @@ async function enlistList() {
   try {
     await invoke("open_batch_tool");
   } catch (e) {
-    sayHere(String(e));
+    sayHere(engineSays(String(e)));
   }
 }
 
@@ -14777,7 +14964,7 @@ async function openJobProject() {
   try {
     await invoke("open_project_window", { path: job.path, queued: true });
   } catch (e) {
-    sayHere(String(e));
+    sayHere(engineSays(String(e)));
   }
 }
 el("job-open").addEventListener("click", () => {
@@ -14794,7 +14981,7 @@ el("job-folder").addEventListener("click", async () => {
   try {
     await invoke("show_folder", { path: look.dir });
   } catch (e) {
-    sayHere(String(e));
+    sayHere(engineSays(String(e)));
   }
 });
 
@@ -15040,7 +15227,7 @@ async function openBatchTool() {
   try {
     sayHere(t((await invoke("open_batch_tool")) ? "batch.opened" : "batch.alreadyUp"));
   } catch (e) {
-    sayHere(String(e));
+    sayHere(engineSays(String(e)));
   }
 }
 
@@ -15121,7 +15308,8 @@ el("batch-list").addEventListener("click", async (ev) => {
   const at = ev.target.closest("[data-kill]");
   if (!at || batchRunning) return;
   ev.stopPropagation();
-  const job = batchJobs[Number(at.dataset.kill)];
+  // By path: the queue can have been read again while the button was down.
+  const job = batchJobs.find((j) => j.path === at.dataset.kill);
   if (!job) return;
   const anchored = batchJobs[batchAnchor];
   batchJobs = batchJobs.filter((j) => j !== job);
@@ -15136,7 +15324,7 @@ el("batch-list").addEventListener("click", (ev) => {
   const at = ev.target.closest("[data-stop]");
   if (!at) return;
   ev.stopPropagation();
-  const job = batchJobs[Number(at.dataset.stop)];
+  const job = batchJobs.find((j) => j.path === at.dataset.stop);
   if (!job || !canStop(job)) return;
   // The same mark either way, because the loop takes it the same way: at the
   // next moment control comes back to it. `abort` is the other half, and only
@@ -16226,7 +16414,7 @@ el("pref-logs-open").addEventListener("click", async () => {
   try {
     await invoke("show_folder", { path: await invoke("logs_folder") });
   } catch (e) {
-    note(String(e));
+    sayRaw(String(e));
   }
 });
 
@@ -16510,14 +16698,14 @@ function paintUpdateBox() {
   if (upd.phase === "ready") {
     el("update-head").textContent = t("update.readyHead", { v: upd.ready });
     el("update-what").textContent = t(`update.ready.${upd.status.kind}`, { v: upd.ready });
-    go.textContent = t("update.restart");
+    relabel(go, t("update.restart"));
     return;
   }
   const f = upd.found;
   if (!f) {
     el("update-head").textContent = t("update.latest", { v: cur });
     el("update-what").textContent = "";
-    go.textContent = t("update.close");
+    relabel(go, t("update.close"));
     return;
   }
   el("update-head").textContent = t("update.foundHead", { v: f.version, cur });
@@ -16526,12 +16714,12 @@ function paintUpdateBox() {
     const pct = upd.total ? Math.floor((upd.done / upd.total) * 100) : 0;
     el("update-fill").style.width = `${pct}%`;
     said.textContent = t("update.fetching", { done: size(upd.done), total: size(upd.total), pct });
-    go.textContent = t("update.stop");
+    relabel(go, t("update.stop"));
   } else if (upd.phase === "failed") {
     said.textContent = t("update.failed", { e: upd.error });
-    go.textContent = t("update.retry");
+    relabel(go, t("update.retry"));
   } else {
-    go.textContent = t("update.download");
+    relabel(go, t("update.download"));
   }
 }
 
