@@ -2936,7 +2936,15 @@ fn run() -> Result<()> {
     // Whether the ranges are the ones `--keep` named, for the note below.
     let named_ranges = !keeps.is_empty();
     let ranges = if !cuts.is_empty() {
-        complement(&mut cuts, src.duration)
+        let mut over = smartcut_core::plan::cuts_over_holes(&src, &cuts);
+        for &(_, end) in over.iter().filter(|&&(_, end)| !cuts.iter().any(|c| c.1 == end)) {
+            smartcut_core::say!(
+                "note: a cut ends where the recording has no pictures, and runs on to the next \
+                 one, at {}",
+                fmt_hms(end)
+            );
+        }
+        complement(&mut over, src.duration)
     } else if !keeps.is_empty() {
         merge_ranges(keeps)
     } else if !unplayed.is_empty() {
@@ -4837,9 +4845,8 @@ fn refused_by_container(
     use smartcut_core::carry;
     let family = carry::family(out);
     // What an .avi has a tag for and would time wrongly, asked as the cut
-    // asks it: of the recording, and of what it states about the track where
-    // its own frames go in.
-    let from_avi = family == "avi" && carry::comes_from_an_avi(src);
+    // asks it: of what the recording states about the track, where its own
+    // frames go in.
     let opened = (family == "avi").then(|| smartcut_core::input::demux(&src.input.url).ok()).flatten();
     let mistimed = |a: &smartcut_core::AudioInfo, codec: &str| {
         let channels = want.channels.unwrap_or(a.channels);
@@ -4852,7 +4859,7 @@ fn refused_by_container(
             .filter(|_| !afresh)
             .and_then(|i| i.stream(a.stream_index))
             .map(|s| s.parameters());
-        family == "avi" && carry::avi_mistimes(codec, channels, from_avi, own.as_ref())
+        family == "avi" && carry::avi_mistimes(codec, channels, own.as_ref())
     };
     let refuse = |codec: &str, what: &str| {
         anyhow::anyhow!(

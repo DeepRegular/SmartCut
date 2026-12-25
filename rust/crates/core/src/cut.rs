@@ -18955,8 +18955,7 @@ fn cut_into(
                 let own = (setup.mode != AudioMode::Reencode)
                     .then(|| ictx.stream(setup.info.stream_index).map(|s| s.parameters()))
                     .flatten();
-                let from_avi = codec == "flac" && reels.iter().any(|r| crate::carry::comes_from_an_avi(r.src));
-                crate::carry::avi_mistimes(&codec, setup.channels, from_avi, own.as_ref())
+                crate::carry::avi_mistimes(&codec, setup.channels, own.as_ref())
             };
             if mistimed || !crate::carry::holds(family, &codec) {
                 return Err(refuse(&codec, "sound", mistimed));

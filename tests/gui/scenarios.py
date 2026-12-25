@@ -40262,6 +40262,44 @@ def join_in_hole_77(cfg, t):
 SCENARIOS.append(join_in_hole_77)
 
 
+def saved_cut_in_hole_921(cfg, t):
+    """Cuts a project already holds that end inside a stretch with no
+    pictures (0.9.20 saved them there, a frame past OUT), written without the
+    editor: (f) up to the last picture before it, (d) half way in, (i) wholly
+    inside it, and (p) the first two as a divided row's own end; then (j) two
+    of them joined. Want: no picture the cut took out in the file, but (i)
+    and (p) opening on the one on screen; the row's cuts left as they were."""
+    v = os.path.join(_p76_dir(cfg), "hole77.ts")
+    if not os.path.exists(v):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _p76_make(cfg, "n30.mkv"), "-vf",
+                        "setpts=N*1001/30000/TB,select='not(between(n,101,127))'", "-fps_mode", "passthrough",
+                        "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2", "-c:a", "copy", v], check=True)
+    whole, at = _numbers(v), _h58_times(v)
+    k = whole.index(100)
+    cut = lambda a, b: {"cuts": [{"a": a, "b": b}], "keyframes": [at[k + 20]]}
+    f, d = cut(at[k - 10], at[k] + 1001 / 30000), cut(at[k - 10], at[k] + 0.5)
+    i = cut(at[k] + 0.2, at[k] + 0.5)
+    p = {**cut(0.0, at[k] + 0.5), "fresh": True, "partCuts": [{"a": 0.0, "b": at[k] + 0.5}]}
+    gone = whole[:k - 10] + whole[k + 1:]
+    want = {"f": gone, "d": gone, "i": whole, "p": whole[k:]}
+    for join in (False, True):
+        edits = {"f": f, "d": d} if join else {"f": f, "d": d, "i": i, "p": p}
+        with App(cfg, f"saved_cut_in_hole_921{'j' if join else ''}", [{"path": v, "edit": e} for e in edits.values()],
+                 {"joinAll": True} if join else {}) as app:
+            files = app.export()
+            got = [[n for n, m in zip(g, [None] + g) if n != m] for g in map(_numbers, files)]
+            saved = [cuts_of(app.save(), n + 1) for n in range(len(edits))]
+            _w74_drop(files)
+        wants = [gone + gone] if join else [want[x] for x in edits]
+        said = [f"lost {sorted(set(w) - set(g))[:4]} extra {sorted(set(g) - set(w))[:4]} {len(g)} for {len(w)}"
+                for g, w in zip(got, wants)]
+        t.check(f"921{'j' if join else 'h'} saved cuts ending in a stretch with no pictures",
+                got == wants and len(saved) == len(edits), f"{said}; saved {saved}")
+
+
+SCENARIOS.append(saved_cut_in_hole_921)
+
+
 def mark_quick_77(cfg, t):
     """(77th pass, p3main.) K, the flag button and Insert 0.2 s after a press
     on the timeline between two pictures, the stage 1.5 s late. Want: each

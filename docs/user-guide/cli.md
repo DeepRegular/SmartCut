@@ -39,7 +39,7 @@ smartcut input.ts --cut 8.0-20.0 --bdav ~/disc  # onto a disc instead of a file
 | Option | Meaning |
 |---|---|
 | `--keep START-END` | A range to keep. Repeatable |
-| `--cut START-END` | A range to drop. Repeatable. Not with `--keep` |
+| `--cut START-END` | A range to drop. Repeatable. Not with `--keep`. Where the recording loses its pictures for a moment and a cut ends inside that gap, the cut runs on to the next picture, sound included, and a note says so. (Not on a variable frame rate, where a picture held on screen is a picture to keep.) |
 | `--no-open-gop` | Never start a copy at an open GOP |
 | `--clean-joins` | Re-encode up to two extra seconds at the start of each range, far enough to reach a point where no picture comes out of the decoder in the wrong order. **Off by default** — see the note below |
 
@@ -147,9 +147,10 @@ track is written afresh. Nothing is lost in quality, and `--audio-mode copy`
 still copies the frames as they are.
 
 An `.avi` cannot keep the times of every sound. E-AC-3, DTS, Vorbis, Speex,
-G.722 and Flash ADPCM are refused before anything is written. So is FLAC from an
-`.avi` or `.asf` recording, FLAC with more than two channels, and 24-bit stereo
-FLAC copied as it is; and so is other ADPCM where the recording states a wrong
+G.722 and Flash ADPCM are refused before anything is written. So is FLAC
+copied from an `.avi` or `.asf` recording (of a join, the one the output takes its
+shape from), FLAC with more than two channels, and 24-bit stereo FLAC copied as it
+is; and so is other ADPCM where the recording states a wrong
 bit rate for it. Write a `.mkv` instead, or name another codec with
 `--audio-codec ac3`.
 

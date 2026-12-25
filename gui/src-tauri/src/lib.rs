@@ -4465,6 +4465,22 @@ async fn clip_plan(
     .await
 }
 
+/// The cuts of a clip of the list, each that ends in a stretch with no
+/// pictures run on to the picture after it, as a run is about to write it:
+/// one for each sent, in order. See `smartcut_core::plan::cuts_over_holes`.
+#[tauri::command]
+async fn cuts_over_holes(
+    path: String,
+    cuts: Vec<(f64, f64)>,
+    app: tauri::AppHandle,
+) -> Result<Vec<(f64, f64)>, String> {
+    off_thread(move || {
+        let (src, _) = scan_cached(&app, &path)?;
+        Ok(smartcut_core::plan::cuts_over_holes(&src, &cuts))
+    })
+    .await
+}
+
 /// One thing a clip of a join does not have in common with the master.
 #[derive(Serialize)]
 struct MismatchInfo {
@@ -11225,6 +11241,7 @@ pub fn run() {
             cm_cached,
             stop_batch,
             clip_plan,
+            cuts_over_holes,
             join_fit,
             tracks,
             media_info,

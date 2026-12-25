@@ -6185,7 +6185,7 @@ function keptRanges(clip) {
   const dur = facts.duration;
   const keeps = [];
   let pos = clip.info ? clip.info.first_point : 0;
-  for (const c of normalise(clip.edit ? clip.edit.cuts : [])) {
+  for (const c of cutsWritten(clip)) {
     // A cut past the end -- a Trim line written for a longer file -- keeps
     // nothing, rather than a range that runs backwards.
     const a = Math.min(c.a, dur);
@@ -6194,6 +6194,47 @@ function keptRanges(clip) {
   }
   if (pos < dur - 1e-6) keeps.push({ a: pos, b: dur });
   return keeps;
+}
+
+/// The cuts a run found to end in a stretch with no pictures, run on to the
+/// picture after it (`cutsOverHoles`), by the cuts they were asked for.
+const overHoles = new WeakMap();
+const holesSig = (clip, cuts) => JSON.stringify([clip.info && clip.info.stamp, cuts]);
+
+/// A row's cuts, as they are written.
+function cutsWritten(clip) {
+  const cuts = normalise(clip.edit ? clip.edit.cuts : []);
+  const found = cuts.length ? overHoles.get(clip) : null;
+  return found && found.sig === holesSig(clip, cuts) ? found.cuts : cuts;
+}
+
+/// Ask where a row's cuts end, as a run is about to write it, before anything
+/// is counted from them: its chapters, its marks file and what the file is
+/// checked against all follow the ranges.
+///
+/// ✂ in the editor runs a cut that ends in a broadcast's dropout on to the
+/// picture after it (`lookForHole` in main.js). One saved by 0.9.20 or before,
+/// or made by a Del quicker than that answer, ends inside it, and the picture
+/// just cut away was written again and held for as long as the dropout lasts.
+/// The row's own cuts stay as they are. Not the end of a cut that makes a
+/// divided row a part: what is on screen there is the part's own.
+async function cutsOverHoles(clip) {
+  const cuts = normalise(clip.edit ? clip.edit.cuts : []);
+  const sig = holesSig(clip, cuts);
+  const found = overHoles.get(clip);
+  if (!cuts.length || !clip.info || clip.info.variable || (found && found.sig === sig)) return;
+  const part = clip.edit.fresh && Array.isArray(clip.edit.partCuts) ? clip.edit.partCuts : [];
+  try {
+    const ends = await orStopped(invoke("cuts_over_holes", { path: clip.path, cuts: cuts.map((c) => [c.a, c.b]) }));
+    if (!Array.isArray(ends) || ends.length !== cuts.length) return;
+    overHoles.set(clip, {
+      sig,
+      cuts: normalise(cuts.map((c, i) => (part.some((p) => p.b === c.b) ? c : { a: c.a, b: ends[i][1] }))),
+    });
+  } catch (e) {
+    // The run opens the recording itself, and says what is wrong with it.
+    jlog(`cutsOverHoles: ${e}`);
+  }
 }
 
 /// Where a recorder's clip, read as one, has clock and no pictures: at each
@@ -11205,6 +11246,12 @@ async function writeJoined(list) {
     renderOutScreen();
     return false;
   }
+  for (const c of list) if (!abort) await cutsOverHoles(c);
+  if (abort) {
+    for (const c of list) c.out = { state: "skipped", progress: 0, note: t("out.skipped") };
+    renderOutScreen();
+    return false;
+  }
   const empty = list.find((c) => !rangesOf(c).length);
   if (empty) {
     for (const c of list) {
@@ -11844,6 +11891,11 @@ async function startExport() {
       clip.out = { state: "error", progress: 0, note: t("out.writtenThisRun") };
       runLogLine(`${t("log.failed")}: ${clip.path}: ${clip.out.note}`);
       renderOutScreen();
+      continue;
+    }
+    await cutsOverHoles(clip);
+    if (abort) {
+      clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
       continue;
     }
     // A clip whose cuts cover the whole recording. The engine refuses it too

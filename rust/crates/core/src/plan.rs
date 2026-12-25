@@ -1016,6 +1016,68 @@ pub(crate) fn picture_after(src: &crate::Source, t: f64, slack: f64) -> Option<f
     (*next <= reach).then(|| as_a_bound(video, *next))
 }
 
+/// `cuts` with each that ends in a stretch with no pictures, on a recording
+/// that keeps to a rate, run on to the picture after it: a broadcast's
+/// dropout, where the picture on screen is one the cut took out.
+///
+/// **What is on screen where a range opens is put back there**, and in such
+/// a stretch that is the last picture before it. A cut of pictures 90 to 100
+/// ends a frame past picture 100, and with 101 to 127 missing the range after
+/// it opened on picture 100 again and held it for the 0.9 s of the dropout.
+/// The sound of the stretch goes with the cut, as the editor's own ✂ has it
+/// (`lookForHole` in main.js); this is for the cuts it never saw: `--cut`, a
+/// project saved before it did that, a Del pressed ahead of its answer.
+///
+/// Asked of the cuts, not of the ranges they leave: a range somebody named
+/// (`--keep`) opens where they said, on what is on screen there. And a cut
+/// that begins in the stretch as well took no picture out of it, so the one
+/// on screen is still wanted. Left alone too: a rate that varies, where the
+/// editor's ends are on the pictures; a recording of stills, all of them
+/// held; and a stretch across a recorder's seam.
+pub fn cuts_over_holes(src: &crate::Source, cuts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(cuts.len());
+    let mut sorted: Vec<(f64, f64)> = cuts.iter().copied().filter(|(a, b)| b > a).collect();
+    sorted.sort_by(|x, y| x.0.total_cmp(&y.0));
+    for (a, b) in sorted {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let video = &src.video;
+    let fd = video.frame_duration();
+    if video.variable_rate || !(fd.is_finite() && fd > 0.0) || crate::cut::comes_as_stills(video) {
+        return merged;
+    }
+    let slack = crate::cut::on_a_picture_slack(video);
+    merged
+        .into_iter()
+        .map(|(a, b)| (a, picture_over_a_hole(src, a, b, fd, slack).unwrap_or(b)))
+        .collect()
+}
+
+/// Where the cut `a`..`b` has to end for [`cuts_over_holes`], if not at `b`.
+fn picture_over_a_hole(src: &crate::Source, a: f64, b: f64, fd: f64, slack: f64) -> Option<f64> {
+    if !b.is_finite() || (src.duration > 0.0 && b >= src.duration - slack) {
+        return None;
+    }
+    // The stretch is inside one GOP, or between its last picture and the
+    // next one's first: from the entry point before the end to the one after.
+    let after = src.points.partition_point(|p| p.time < b - slack);
+    let from = src.points.get(after.checked_sub(1)?)?.time;
+    let to = src.points.get(after).map_or(src.duration, |p| p.time);
+    if to - b <= slack {
+        return None;
+    }
+    let starts = picture_starts(src, from - slack, to + slack)?;
+    let next = *starts.iter().find(|&&p| p >= b - slack)?;
+    let up = *starts.iter().rev().find(|&&p| p < b - slack)?;
+    // A picture with a repeated field is up for a frame and a half.
+    let hole = next - b > slack && next - up > 1.6 * fd;
+    let seam = src.joins.iter().any(|s| s.time > up && s.ends.min(s.time) <= next + slack);
+    (hole && up >= a - slack && !seam).then_some(next)
+}
+
 pub fn plan_range(
     video: &VideoInfo,
     duration: f64,
