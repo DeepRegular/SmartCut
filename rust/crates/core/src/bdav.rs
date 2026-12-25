@@ -752,6 +752,9 @@ struct Schedule {
     /// One entry per clock reference: which packet carries it, and when that
     /// packet arrives once the schedule has been solved.
     at: Vec<(u32, i64)>,
+    /// Packets between two references far apart that are placed by when what
+    /// they carry is due. See [`crate::m2ts::pace`].
+    paced: Vec<(u32, i64)>,
 }
 
 impl Schedule {
@@ -764,7 +767,19 @@ impl Schedule {
             let room = at[k + 1].1 - i64::from(at[k + 1].0 - at[k].0) * step;
             at[k].1 = at[k].1.min(room);
         }
-        Schedule { step, at }
+        Schedule { step, at, paced: Vec::new() }
+    }
+
+    /// Place what lies between references far apart by when it is due:
+    /// `gaps` is what [`survey`] found in each, by the reference it ends on.
+    fn pace(&mut self, gaps: &[(usize, Vec<(u32, i64)>)]) {
+        let wide = |(p, t): (u32, i64)| (i64::from(p), t);
+        for (k, units) in gaps {
+            let (from, to) = (wide(self.at[k - 1]), wide(self.at[*k]));
+            let units: Vec<_> = units.iter().map(|&u| wide(u)).collect();
+            let placed = crate::m2ts::pace(from, Some(to), 0, &units, self.step);
+            self.paced.extend(placed.iter().map(|&(p, t)| (p as u32, t)));
+        }
     }
 
     /// The furthest any one clock reference had to be moved.
@@ -786,7 +801,18 @@ impl Schedule {
             // from it, and the room the run does not need spread through it
             // rather than left in a lump at the front. See [`PAUSE`].
             Some(&(packet, when)) if next > 0 => {
-                let (first, began) = self.at[next - 1];
+                let (mut first, mut began) = self.at[next - 1];
+                let (mut packet, mut when) = (packet, when);
+                // Where the run is paced, between the two places `i` is in.
+                if !self.paced.is_empty() {
+                    let k = self.paced.partition_point(|&(p, _)| p < i);
+                    if let Some(&(p, t)) = self.paced.get(k).filter(|&&(p, _)| p < packet) {
+                        (packet, when) = (p, t);
+                    }
+                    if let Some(&(p, t)) = k.checked_sub(1).map(|k| &self.paced[k]).filter(|&&(p, _)| p > first) {
+                        (first, began) = (p, t);
+                    }
+                }
                 let back = i64::from(packet - i);
                 let count = i64::from(packet - first);
                 let slots = (when - began) / self.step;
@@ -882,10 +908,12 @@ pub fn stamp(path: &Path, on: Option<&(dyn Fn(f64) + Sync)>) -> Result<Timing> {
     // write, so the first is a third of the work and the second the rest.
     const SURVEYED: f64 = 1.0 / 3.0;
     let mut told = crate::Told::new();
-    let Surveyed { packets: read, anchors, pictures, shown, map_pid, retype } =
+    let Surveyed { packets: read, anchors, pictures, shown, map_pid, retype, gaps } =
         survey(path, &mut |i: u64| told.at(on, i as f64 / packets as f64 * SURVEYED))?;
     let step = choose_step(&anchors);
-    let plan = Schedule::new(&anchors, step);
+    let mut plan = Schedule::new(&anchors, step);
+    plan.pace(&gaps);
+    let plan = plan;
     // Faster than a disc is written. Held to 48 Mbit/s anyway, the backlog
     // piles up and drags the clock references ever earlier: at 70 Mbit/s for
     // two hours the first went nearly an hour ahead of its picture, and past
@@ -1129,6 +1157,10 @@ fn survey(path: &Path, told: &mut dyn FnMut(u64)) -> Result<Surveyed> {
     let mut private: Option<Vec<u16>> = None;
     let mut retype: Vec<(u16, u8)> = Vec::new();
     let (mut i, mut wrap, mut was) = (0u32, 0i64, -1i64);
+    // The units begun since the last reference and when each is due, kept
+    // where the next one is far off.
+    let mut units: Vec<(u32, u64)> = Vec::new();
+    let mut gaps: Vec<(usize, Vec<(u32, i64)>)> = Vec::new();
     loop {
         match src.read_exact(&mut frame) {
             Ok(()) => {}
@@ -1184,19 +1216,29 @@ fn survey(path: &Path, told: &mut dyn FnMut(u64)) -> Result<Surveyed> {
                 wrap += (1i64 << 33) * 300;
                 now += (1i64 << 33) * 300;
             }
+            if was >= 0 && now - was > crate::m2ts::FAR_APART {
+                let due = units.iter().map(|&(p, d)| (p, crate::m2ts::due(d, was)));
+                gaps.push((anchors.len(), due.collect()));
+            }
+            units.clear();
             was = now;
             anchors.push((i, now));
+        } else if was >= 0 {
+            units.extend(crate::m2ts::pes_due(p).map(|due| (i, due)));
         }
         i += 1;
         told(u64::from(i));
     }
-    Ok(Surveyed { packets: i, anchors, pictures, shown, map_pid, retype })
+    Ok(Surveyed { packets: i, anchors, pictures, shown, map_pid, retype, gaps })
 }
 
 /// What [`survey`] found: how many whole source packets the stream holds,
 /// every clock reference as `(packet, time)`, where every picture begins and
 /// the time it carries, the map's PID, and the streams the map calls private
-/// data that are pictures or sound, with the coding each one is.
+/// data that are pictures or sound, with the coding each one is. And, by the
+/// reference it ends on, what lies in each gap between references further
+/// apart than [`crate::m2ts::FAR_APART`]: the packet each PES begins in and
+/// when it is due.
 struct Surveyed {
     packets: u32,
     anchors: Vec<(u32, i64)>,
@@ -1204,6 +1246,7 @@ struct Surveyed {
     shown: Vec<Option<u64>>,
     map_pid: Option<u16>,
     retype: Vec<(u16, u8)>,
+    gaps: Vec<(usize, Vec<(u32, i64)>)>,
 }
 
 /// The presentation time stamp of the PES packet a transport stream packet
@@ -2485,6 +2528,33 @@ mod tests {
         // in the low hundreds: well short of a stop per packet, and far more
         // than one for the run. See [`PAUSE`].
         assert!((100..400).contains(&pauses), "{pauses} stops in the run");
+    }
+
+    /// Where the pictures stop and the sound goes on, the last picture and
+    /// the sound behind it arrive by when they are due and not spread evenly
+    /// over the gap, still a whole number of steps apart.
+    #[test]
+    fn a_gap_in_the_pictures_is_paced() {
+        let step = NOMINAL_STEP;
+        let sec = 27_000_000i64;
+        let anchors = [(0u32, 0i64), (1000, 2 * sec), (1010, 2 * sec + sec / 30)];
+        let units: Vec<(u32, i64)> =
+            (0..20).map(|k| (800 + k * 10, sec * 3 / 10 + i64::from(k) * sec / 12)).collect();
+        let mut plan = Schedule::new(&anchors, step);
+        plan.pace(&[(1, units.clone())]);
+        let at: Vec<i64> = (0..=1010)
+            .map(|i| plan.when(i, plan.at.partition_point(|a| a.0 < i)))
+            .collect();
+        assert_eq!((at[1000], at[1010]), (anchors[1].1, anchors[2].1));
+        for pair in at[1..].windows(2) {
+            let d = pair[1] - pair[0];
+            assert!(d >= step && (d % step == 0 || pair[0] >= at[1000]), "{d}");
+        }
+        assert!(at[1] >= step);
+        for (k, &(_, due)) in units.iter().enumerate() {
+            assert!(at[800 + k * 10 + 9] < due, "unit {k} is late");
+        }
+        assert!(at[799] < sec / 5, "the picture took {} ms", at[799] / 27_000);
     }
 
     /// The buckets a picture's length falls in, at the boundaries a disc was

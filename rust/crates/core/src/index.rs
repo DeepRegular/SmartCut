@@ -256,6 +256,14 @@ pub fn walk(
     // sequence allows fields at all (`field_shape`), which is a handful.
     let mut shown: Vec<f64> = Vec::new();
     let mut hidden: Vec<(f64, u64)> = Vec::new();
+    // When the first picture no edit list hides is shown.
+    let mut opens = f64::INFINITY;
+    // When the first picture of each later edit is shown: one after hidden
+    // pictures, a key among them or itself one (every edit is handed over
+    // from a key picture on). Then whether any was hidden since the last one
+    // shown, and whether a key was.
+    let mut edits: Vec<f64> = Vec::new();
+    let (mut run, mut run_key) = (false, false);
     let mut half_open = false;
     // Whether any picture came as a field, which takes `shown` out of
     // [`closest`]'s hands; see there.
@@ -391,7 +399,20 @@ pub fn walk(
         // Nor one an edit list hides, which would stand among the shown ones
         // of the edit beside it. Those ahead of the recording's start are
         // counted as they always were, being where nothing else is.
-        if crate::hidden_by_edit(&p) && view.pts >= 0.0 {
+        let unseen = crate::hidden_by_edit(&p);
+        if unseen {
+            run = true;
+            run_key |= view.key;
+        } else {
+            if run && opens.is_finite() && (run_key || view.key) {
+                edits.push(view.pts);
+            } else if let Some(first) = edits.last_mut() {
+                *first = first.min(view.pts);
+            }
+            (run, run_key) = (false, false);
+            opens = opens.min(view.pts);
+        }
+        if unseen && view.pts >= 0.0 {
             hidden.push((view.pts, p.size() as u64));
         } else if !second_half {
             shown.push(view.pts);
@@ -405,6 +426,13 @@ pub fn walk(
     // weigh is no part of what the shown ones do.
     video_bytes -= hidden.iter().map(|h| h.1).sum::<u64>();
     let last = shown.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // Those ahead of the start neither, once any other is hidden: a track that
+    // opens after the sound left a gap between them and its first picture, and
+    // a second edit's stand among the first's on another beat. A clip of three
+    // seconds was called one whose pictures vary for either.
+    if opens.is_finite() && !(hidden.is_empty() || (hidden.len() == 1 && hidden[0].0 > last)) {
+        shown.retain(|&t| t >= opens);
+    }
     hidden.retain(|&(t, _)| t > last);
     if let [(only, size)] = hidden[..] {
         shown.push(only);
@@ -480,7 +508,7 @@ pub fn walk(
         points: points_from(&packets, &codec),
         leading_known: true,
         pulldown: Some(pulldown),
-        variable: Some(varies(&shown, video.frame_duration())),
+        variable: Some(varies(&closed_up(&shown, &edits), video.frame_duration())),
         // **Not where the pictures came as fields.** A field-coded
         // recording's pictures are read off the pairs above, and one field
         // lost to damage (a recorder's 1080i with a dropout) leaves its
@@ -1053,6 +1081,26 @@ pub(crate) fn closest(shown: &[f64]) -> Option<f64> {
         .map(|w| w[1] - w[0])
         .filter(|g| g.is_finite() && *g > 0.0)
         .reduce(f64::min)
+}
+
+/// `shown`, in order, with no time between an edit and the one before it
+/// (`edits`: when each later one begins): what an edit list leaves between two
+/// of its edits -- the frame and a bit where they meet, the pause of an empty
+/// one -- is not how long the pictures come apart, and one such gap in a clip
+/// of three seconds is over the share [`varies`] allows.
+fn closed_up<'a>(shown: &'a [f64], edits: &[f64]) -> std::borrow::Cow<'a, [f64]> {
+    if edits.is_empty() {
+        return shown.into();
+    }
+    let mut off = 0.0;
+    let mut out: Vec<f64> = shown.first().copied().into_iter().collect();
+    for w in shown.windows(2) {
+        if edits.contains(&w[1]) {
+            off += w[1] - w[0];
+        }
+        out.push(w[1] - off);
+    }
+    out.into()
 }
 
 /// How few gaps have to be the wrong size before a stream counts as one
@@ -1711,10 +1759,8 @@ fn tail_end(
 ) -> Option<f64> {
     let last = points.iter().filter(|p| p.pos >= 0).max_by_key(|p| p.pos)?;
     let from = last.pos as u64;
-    unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
-            return None;
-        }
+    if !seek_byte(ictx, from as i64) {
+        return None;
     }
     let codec = video.codec.as_str();
     let framing = video.framing;
@@ -1880,13 +1926,171 @@ pub fn seek_to_entry(
     if entry.pos < 0 {
         return None;
     }
+    seek_byte(ictx, entry.pos).then_some(entry.time)
+}
+
+/// Put the demuxer at byte `pos`, where a packet begins. False where it
+/// would not go.
+///
+/// **On packets of 192 bytes, past the arrival stamp in front where that
+/// holds a 0x47, or the four bytes before it do.** A `.m2ts` packet's place is
+/// its stamp's, and from four bytes ahead of there libavformat looks for the
+/// next 0x47, the byte a packet opens on. Among those eight stands one at
+/// about one packet in 40, and the read then went on from the wrong place,
+/// without the packet sought. That was the key picture of
+/// one entry point in 49 of a 4K broadcast: a still in its GOP was grey, and
+/// `--verify` of a right cut opening there said "26 frame(s) do not match".
+/// Four bytes on is the packet itself, and its place is stated as before.
+pub(crate) fn seek_byte(ictx: &mut ff::format::context::Input, pos: i64) -> bool {
     // Stream index -1 with AVSEEK_FLAG_BYTE means "the timestamp is a byte
     // offset": libavformat repositions the file and flushes what it had
     // buffered, and the demuxer picks the stream up again from there.
-    let placed = unsafe {
-        ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, entry.pos, ff::ffi::AVSEEK_FLAG_BYTE) >= 0
+    if unsafe { ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, pos, ff::ffi::AVSEEK_FLAG_BYTE) } < 0 {
+        return false;
+    }
+    past_stamp(ictx)
+}
+
+/// [`seek_byte`]'s step over the arrival stamp, from wherever the last seek
+/// put the demuxer. A seek to the head goes by the clock and lands on the
+/// first picture's stamp all the same, and lost that picture where the stamp
+/// held a 0x47.
+pub(crate) fn past_stamp(ictx: &mut ff::format::context::Input) -> bool {
+    if ictx.format().name() != "mpegts" {
+        return true;
+    }
+    let mut head = [0u8; 3 * 192 + 5];
+    // SAFETY: the context is open, and `head` holds what is asked for. What
+    // is read here is read again out of the reader's own buffer.
+    unsafe {
+        let pb = (*ictx.as_mut_ptr()).pb;
+        if pb.is_null() {
+            return true;
+        }
+        let pos = ff::ffi::avio_seek(pb, 0, 1);
+        if pos < 0 {
+            return true;
+        }
+        let got = ff::ffi::avio_read(pb, head.as_mut_ptr(), head.len() as i32).max(0) as usize;
+        let mut past = 0;
+        if opens_on_a_stamp(&head[..got]) {
+            // The end of the packet before, which that search goes back to
+            // (`mpegts_resync`: by a packet of 192 from 188 on).
+            let mut before = [0u8; 4];
+            let hides = head[..4].contains(&0x47)
+                || (pos >= 4
+                    && ff::ffi::avio_seek(pb, pos - 4, 0) >= 0
+                    && ff::ffi::avio_read(pb, before.as_mut_ptr(), 4) == 4
+                    && before.contains(&0x47));
+            past = if hides { 4 } else { 0 };
+        }
+        ff::ffi::avio_seek(pb, pos + past, 0) >= 0
+    }
+}
+
+/// Whether these bytes open on the arrival stamp of a 192-byte packet. See
+/// [`seek_byte`].
+fn opens_on_a_stamp(head: &[u8]) -> bool {
+    let runs = |from: usize, step: usize| {
+        head.len() > from && head[from..].iter().step_by(step).all(|&b| b == 0x47)
     };
-    placed.then_some(entry.time)
+    head.len() > 4 && runs(4, 192) && !runs(0, 188)
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::opens_on_a_stamp;
+    use crate::input::ReadPackets;
+
+    #[test]
+    fn an_arrival_stamp_is_told_from_a_packet() {
+        let packets = |stamp: Option<[u8; 4]>| {
+            let mut all = Vec::new();
+            for k in 0..4u8 {
+                match stamp {
+                    Some(s) if k == 0 => all.extend(s),
+                    Some(_) => all.extend([0x10, k, 0, 0]),
+                    None => {}
+                }
+                all.push(0x47);
+                all.extend([k; 187]);
+            }
+            all.truncate(3 * 192 + 5);
+            all
+        };
+        assert!(opens_on_a_stamp(&packets(Some([0x10, 0x47, 0x04, 0xca]))));
+        assert!(opens_on_a_stamp(&packets(Some([0x47, 0x47, 0x04, 0x47]))));
+        assert!(opens_on_a_stamp(&packets(Some([0x0f, 0x6b, 0x11, 0x94]))));
+        // Packets of 188 bytes, a 0x47 in the first one's header or not.
+        assert!(!opens_on_a_stamp(&packets(None)));
+        let mut plain = packets(None);
+        plain[4] = 0x47;
+        plain[196] = 0x47;
+        plain[388] = 0x47;
+        plain[580] = 0x47;
+        assert!(!opens_on_a_stamp(&plain));
+        // The file's last packet, and less than one.
+        assert!(opens_on_a_stamp(&packets(Some([0x47, 0, 0, 0]))[..192]));
+        assert!(!opens_on_a_stamp(&[0x47, 0, 0, 0]));
+        assert!(!opens_on_a_stamp(&[]));
+    }
+
+    /// A 0x47 in any of the eight bytes ahead of a packet, and the packet is
+    /// still the first one read after the seek to it: in the middle of a
+    /// stream and at its last packet.
+    #[test]
+    fn a_packet_is_met_whatever_stands_ahead_of_it() {
+        fn section(pid: u8, mut body: Vec<u8>) -> Vec<u8> {
+            let crc = crate::si::crc32(&body);
+            body.extend(crc.to_be_bytes());
+            let mut p = vec![0x47, 0x40, pid, 0x10, 0];
+            p.extend(body);
+            p.resize(188, 0xFF);
+            p
+        }
+        // One programme (map on 0x20, its one stream of private data on
+        // 0x101), then a null packet and a unit of one packet by turns.
+        let mut packets = vec![
+            section(0, vec![0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE0, 0x20]),
+            section(0x20, vec![2, 0xB0, 18, 0, 1, 0xC1, 0, 0, 0xE1, 0x01, 0xF0, 0, 6, 0xE1, 0x01, 0xF0, 0]),
+        ];
+        const UNITS: u8 = 60;
+        for k in 0..UNITS {
+            packets.push([&[0x47, 0x1F, 0xFF, 0x10][..], &[0xFF; 184]].concat());
+            let pts = 90_000 + 3_000 * u64::from(k);
+            let mut p = vec![0x47, 0x41, 0x01, 0x10 | (k & 15), 0, 0, 1, 0xBD, 0, 178, 0x80, 0x80, 5];
+            p.extend([
+                0x21 | (pts >> 29) as u8 & 0x0E,
+                (pts >> 22) as u8,
+                (pts >> 14) as u8 | 1,
+                (pts >> 7) as u8,
+                (pts << 1) as u8 | 1,
+            ]);
+            p.resize(188, k);
+            packets.push(p);
+        }
+        let mut clean = Vec::new();
+        for p in &packets {
+            clean.extend([0x10, 0, 0, 0]);
+            clean.extend(p);
+        }
+        let at = std::env::temp_dir().join(format!("stamps-{}.m2ts", std::process::id()));
+        for unit in [20, UNITS - 1] {
+            let pos = (2 + 2 * usize::from(unit) + 1) * 192;
+            for ahead in 0..=8 {
+                let mut bytes = clean.clone();
+                if ahead > 0 {
+                    bytes[pos + 4 - ahead] = 0x47;
+                }
+                std::fs::write(&at, &bytes).unwrap();
+                let mut ictx = crate::input::demux(&at.to_string_lossy()).unwrap();
+                assert!(super::seek_byte(&mut ictx, pos as i64));
+                let met = ictx.read_packets().next().map(|(_, p)| (p.position(), p.data().map(|d| d[0])));
+                assert_eq!(met, Some((pos as isize, Some(unit))), "a 0x47 {ahead} byte(s) ahead");
+            }
+        }
+        let _ = std::fs::remove_file(&at);
+    }
 }
 
 // --- shared machinery ---------------------------------------------------
@@ -2171,10 +2375,8 @@ fn tail_read(
     hi: u64,
 ) -> Option<Tail> {
     let from = hi.saturating_sub(TAIL_BYTES).max(lo);
-    unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
-            return None;
-        }
+    if !seek_byte(ictx, from as i64) {
+        return None;
     }
     let mut last = f64::NEG_INFINITY;
     let mut place = StretchRead::new(from, hi);
@@ -2403,11 +2605,8 @@ fn key_at_byte(
     start_time: f64,
     byte: u64,
 ) -> Option<f64> {
-    unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, byte as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0
-        {
-            return None;
-        }
+    if !seek_byte(ictx, byte as i64) {
+        return None;
     }
     for (s, p) in ictx.read_packets().take(8192) {
         if s.index() != video.stream_index || !p.is_key() {
@@ -2441,10 +2640,8 @@ fn stretch_points(
     lo: u64,
     hi: u64,
 ) -> (Vec<AccessPoint>, Option<f64>) {
-    unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, lo as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
-            return (Vec::new(), None);
-        }
+    if !seek_byte(ictx, lo as i64) {
+        return (Vec::new(), None);
     }
     let mut out = Vec::new();
     let mut last = f64::NEG_INFINITY;
@@ -2665,9 +2862,7 @@ fn window_at(
     // and a timestamp seek a second short of it otherwise. Should the read
     // from the byte not find it there, the timestamp is tried instead.
     if let Some(pos) = byte {
-        let placed = unsafe {
-            ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, pos, ff::ffi::AVSEEK_FLAG_BYTE) >= 0
-        };
+        let placed = seek_byte(ictx, pos);
         if placed {
             let out = window_from(ictx, video, start_time, at, Some(pos))?;
             if out.iter().any(|p| p.key && p.pos == pos) {
@@ -2684,6 +2879,7 @@ fn window_at(
         crate::input::head_seek(ictx)
     };
     let _ = ictx.seek(target, ..target);
+    past_stamp(ictx);
     window_from(ictx, video, start_time, at, None)
 }
 
@@ -2891,12 +3087,8 @@ pub fn sample_bit_rate(
         if to.pos <= from.pos {
             continue;
         }
-        unsafe {
-            if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from.pos, ff::ffi::AVSEEK_FLAG_BYTE)
-                < 0
-            {
-                continue;
-            }
+        if !seek_byte(ictx, from.pos) {
+            continue;
         }
         let (mut took, mut read_at) = (0u64, from.pos);
         let mut reading = ictx.read_packets();
@@ -3378,6 +3570,25 @@ mod tests {
         // Going back where the byte is not known says nothing.
         let points = vec![point(0.0, 0), point(10.0, 100), point(0.5, -1), point(11.0, 300)];
         assert_eq!(clock_restart(&by_time(points)), None);
+    }
+
+    /// Two edits of a constant recording, three frames apart where they meet,
+    /// and an empty edit between them: neither is a hold. One inside an edit
+    /// still is.
+    #[test]
+    fn where_two_edits_meet_is_no_hold() {
+        let fd = 0.04;
+        let two = |gap: f64| -> Vec<f64> {
+            let first = (0..25).map(|i| i as f64 * fd);
+            let from = 24.0 * fd + gap;
+            first.chain((0..66).map(|i| from + i as f64 * fd)).collect()
+        };
+        for gap in [0.12, 0.54] {
+            let shown = two(gap);
+            assert!(varies(&shown, fd));
+            assert!(!varies(&closed_up(&shown, &[shown[25]]), fd));
+            assert!(varies(&closed_up(&shown, &[shown[40]]), fd));
+        }
     }
 
     #[test]

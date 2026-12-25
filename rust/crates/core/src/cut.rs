@@ -680,6 +680,44 @@ pub(crate) fn still_up_from(src: &Source, start: f64, next: f64) -> Option<f64> 
     (k >= 1.0).then(|| next - k * unit)
 }
 
+/// Finish the file. libavformat's fragmented MP4 writers (`.ismv`, `.isma`)
+/// answer with the size of the last box they wrote, a positive number and no
+/// error, and `ffmpeg-next` takes anything but nought for one: every such
+/// file ended in "Unknown error -338" and was deleted, whole.
+pub(crate) fn write_trailer(octx: &mut ff::format::context::Output) -> std::result::Result<(), ff::Error> {
+    match octx.write_trailer() {
+        Err(ff::Error::Other { errno }) if errno < 0 => {
+            // Which libavformat leaves unsaid beside such an answer: a disk
+            // that filled up.
+            // SAFETY: only read; the file is open until `octx` is dropped.
+            let failed = unsafe { (*octx.as_ptr()).pb.as_ref().map_or(0, |pb| pb.error) };
+            if failed < 0 { Err(failed.into()) } else { Ok(()) }
+        }
+        done => done,
+    }
+}
+
+/// The number just below `t`, a time on the recording's clock (`t` itself at
+/// or below zero, where no bound of a range is).
+fn just_under(t: f64) -> f64 {
+    if t > 0.0 && t.is_finite() { f64::from_bits(t.to_bits() - 1) } else { t }
+}
+
+#[cfg(test)]
+mod just_under_tests {
+    /// 3.1667 s at 30 fps less a thousandth of a frame is picture 95 to the
+    /// last bit: taken by the cutter's `>=`, and so by a `>` asked just
+    /// under it.
+    #[test]
+    fn a_picture_on_the_edge_is_past_just_under_it() {
+        let picture = 48640.0 * (1.0 / 15360.0);
+        let edge = 3.1667 - (1.0 / 30.0) * 1e-3;
+        assert_eq!(edge, picture);
+        assert!(picture > super::just_under(edge));
+        assert_eq!(super::just_under(0.0), 0.0);
+    }
+}
+
 /// Where a range's sound starts and ends: where its pictures do.
 ///
 /// **A range asked for in seconds need not start on a picture.** `--keep
@@ -738,7 +776,12 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     // it is (`slack`).
     let tick = video.time_base.min(fd / 12.0);
     let ahead = if tick.is_finite() && tick > fd * 0.01 { 2.0 * tick } else { 0.0 };
-    let after = |t: f64| crate::plan::picture_after(src, t - tol, 0.0).map(|p| p + ahead);
+    // Asked from just under the cutter's own edge: it takes a picture that
+    // begins at `t - tol` exactly, and `picture_after` only one past where it
+    // is asked. A bound typed to four places can fall right on it (3.1667 s
+    // at 30 fps, picture 95): that picture was written and the sound laid
+    // from the one after, a frame ahead of the pictures for the whole range.
+    let after = |t: f64| crate::plan::picture_after(src, just_under(t - tol), 0.0).map(|p| p + ahead);
     // The first picture to begin at `t` or after it, as the re-encode takes
     // it (`t >= start - tol`), where that is between pictures.
     let next = |t: f64| -> Option<f64> {
@@ -1216,6 +1259,9 @@ struct Writer {
     laid: std::collections::HashMap<usize, f64>,
     /// Vorbis into Ogg, track by track. See [`Writer::ends_vorbis`].
     vorbis: std::collections::HashMap<usize, crate::sound::VorbisEnd>,
+    /// Linear PCM into a .mov or .mp4 (`None`: another track). See
+    /// [`Writer::fill_untimed`].
+    untimed: std::collections::HashMap<usize, Option<Untimed>>,
     /// The output's caption tracks, likewise.
     captions: Vec<CaptionTrack>,
     /// And the graphics tracks: a disc's own subtitles, which carry the
@@ -1453,6 +1499,8 @@ struct AudioTrack {
     /// sound written: the range is not taken to end on it until the frame
     /// after it says so too. See `past_end` in [`take_audio`].
     end_doubted: bool,
+    /// The lengths its last few packets were stated at. See [`Stated`].
+    stated: Stated,
     /// Where the track's last frame read by the segment's loop ended, on the
     /// recording's clock. See [`put_back_together`].
     came: Option<f64>,
@@ -2150,10 +2198,15 @@ impl Writer {
     /// The fewest units between two decode times for the output to keep
     /// them apart. One wherever a unit is no finer than the output's own
     /// tick, which is every grid but a variable recording's own clock (see
-    /// [`Grid::on_clock`]) written into the 90 kHz of MPEG-TS or -PS: those
+    /// [`Grid::on_clock`]) written into the 90 kHz of MPEG-TS or -PS, or
+    /// into an MP4 on a coarser clock (see [`coarser_timescale`]): those
     /// muxers refuse a decode time that does not move on.
     fn dts_gap(&self) -> i64 {
-        if !matches!(self.octx.format().name(), "mpegts" | "mpeg" | "vob" | "dvd" | "svcd" | "vcd") {
+        if !matches!(
+            self.octx.format().name(),
+            "mpegts" | "mpeg" | "vob" | "dvd" | "svcd" | "vcd"
+                | "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "ismv" | "f4v"
+        ) {
             return 1;
         }
         let (our, out) = (self.our_tb, self.out_tb);
@@ -2870,6 +2923,7 @@ impl Writer {
             crate::track_name(self.on_a_ts, t.pid, t.stream_index)
         };
         let tolerated = (!self.into_ts && self.audio[track].adts.is_some()).then_some(track);
+        self.fill_untimed(track, out_start, out_dur, packet.size())?;
         let packet = self.audio[track].opening(packet);
         let opens = self.audio[track].opens_on_pce(&packet);
         let Some(packet) = self.ends_vorbis(track, packet)? else {
@@ -2912,6 +2966,83 @@ impl Writer {
             self.write(kept, None)?.context("writing sound kept back at a range's end")?;
         }
         Ok(now)
+    }
+
+    /// **Lay a hole in linear PCM as silence where the file is a .mov or
+    /// .mp4**, before the frame of `size` bytes that goes at `out_start`.
+    /// libavformat's muxer writes samples of one size as one run of one
+    /// length each and passes over the stamps between them, so a hole was
+    /// closed up and all the sound after it played that much early: a clip
+    /// of 6 s whose PCM ends at 5.4 s, joined to itself, by 0.6 s from there
+    /// on. The time before the track's first frame is an edit list's, and
+    /// kept.
+    ///
+    /// Counted from where the file's own samples reach, and only at a hole:
+    /// the rounding of where frames fall lays nothing. Inside a range that is
+    /// a frame stamped well past the end of the one before it
+    /// ([`Untimed::skips`]), **and not one that the sum of the lengths has
+    /// fallen behind** (`end`): a recording whose stamps run a little faster
+    /// than its samples (0.02 to 0.05 %) had 11 ms of silence laid in the
+    /// middle of unbroken sound once or twice a minute. Where a range opens
+    /// it is [`AudioTrack::after_a_hole`], or a hole between the two, which
+    /// moves `end` alone. **A range that opens inside a hole** has one in
+    /// front of its first frame as soon as that is more than half a packet
+    /// late, the usual packet's and not its own (the last of a chunk can be a
+    /// short one): the nearest frame never is. Left as it was, up to a packet
+    /// of the hole was closed up, and the whole range played 67 ms early in
+    /// packets of 85 ms.
+    fn fill_untimed(&mut self, track: usize, out_start: f64, out_dur: f64, size: usize) -> Result<()> {
+        let (index, tb) = (self.audio[track].out_index, self.audio[track].out_tb);
+        if !self.untimed.contains_key(&track) {
+            let par = self.octx.stream(index).map(|s| s.parameters());
+            let run = par.and_then(|p| Untimed::of(self.octx.format().name(), &p));
+            self.untimed.insert(track, run);
+        }
+        let Some(Some(run)) = self.untimed.get(&track).cloned() else { return Ok(()) };
+        let mut upto = run.upto.unwrap_or(out_start.max(0.0));
+        let t = &self.audio[track];
+        let short = out_start - upto;
+        let kept = match (t.head, t.upto) {
+            (Some(_), Some(before)) => Untimed::skips(before, out_start, out_dur),
+            _ => {
+                t.after_a_hole(out_start, out_dur)
+                    || t.end.is_some_and(|end| end - upto > 1e-3)
+                    || short > t.stated.longest() / 2.0 + 1e-3
+            }
+        };
+        if kept && short > (out_dur / 2.0).max(Untimed::LEAST) {
+            let mut left = (short * run.rate).round() as usize;
+            if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                crate::say!("  sound hole of {short:.4}s at {upto:.4}s laid as {left} sample(s) of silence");
+            }
+            let mut last = t.last_out;
+            while left > 0 {
+                let count = left.min(1024);
+                let long = count as f64 / run.rate;
+                let mut packet = ff::Packet::copy(&vec![run.silence; count * run.sample]);
+                let mut pts = (upto / tb).round() as i64;
+                if let Some(last) = last {
+                    pts = pts.max(last + 1);
+                }
+                last = Some(pts);
+                packet.set_stream(index);
+                packet.set_flags(ff::packet::Flags::KEY);
+                packet.set_pts(Some(pts));
+                packet.set_dts(Some(pts));
+                packet.set_duration((long / tb).round() as i64);
+                packet.set_position(-1);
+                self.write(packet, None)?.context("writing silence in a hole of the sound")?;
+                upto += long;
+                left -= count;
+            }
+            // The silence is sound the file has: the next range goes by it.
+            let t = &mut self.audio[track];
+            t.end = Some(out_start);
+            t.head = Some(0.0);
+        }
+        upto += (size / run.sample) as f64 / run.rate;
+        self.untimed.insert(track, Some(Untimed { upto: Some(upto), ..run }));
+        Ok(())
     }
 
     /// Whether the file keeps a hole in its sound as one.
@@ -2964,11 +3095,7 @@ impl Writer {
         // .mkv of a broadcast). The range's first frame itself is a hole only past a
         // whole frame and 50 ms, which no frame nearest the owed instant is.
         let late = t.end.map(|reached| out_start - reached);
-        let hole = match (late, t.head) {
-            (Some(late), None) => late > out_dur.max(0.05),
-            (Some(late), Some(head)) => late - head > out_dur / 2.0,
-            (None, _) => false,
-        };
+        let hole = t.after_a_hole(out_start, out_dur);
         t.unsounded += match late {
             Some(late) if hole => late,
             None => out_start.max(0.0),
@@ -4529,6 +4656,9 @@ fn take_audio(
         }
         _ => writer.audio[audio.track].frame_secs,
     };
+    // What the packets before this one were stated at. See [`Stated`].
+    let stated = writer.audio[audio.track].stated;
+    writer.audio[audio.track].stated.saw(dur);
     // The range's last segment runs its sound on to where its last picture
     // stops being shown. See [`sound_span`].
     //
@@ -4649,8 +4779,8 @@ fn take_audio(
     // range and centring the error is the only arrangement that neither
     // overlaps nor accumulates, so it is what every mode uses.
     //
-    // **By the frame's own length where the stated one holds a dropout** (past
-    // four of its own; see `dur` below). Asked of the stated one, a range
+    // **By the frame's own length where the stated one holds a dropout** (see
+    // [`Stated::frame_before_a_hole`], and `dur` below). Asked of the stated one, a range
     // opening in the first half of a dropout claimed the frame in front of
     // it, sound the cut took away, up to seconds from before the range: laid
     // there, or refused as clashing with the range before and said to be
@@ -4675,8 +4805,9 @@ fn take_audio(
     } else {
         0.0
     };
-    let long = own > 0.0 && dur > 4.0 * own;
-    let sounds = if long { own } else { dur };
+    let alone = stated.frame_before_a_hole(dur, own);
+    let long = alone.is_some();
+    let sounds = alone.unwrap_or(dur);
     let claimed = if first_segment {
         t + sounds / 2.0 > audio.pick_from && t >= audio.min_start
     } else {
@@ -4737,7 +4868,7 @@ fn take_audio(
     // past the range's own end, and the next range took that for sound
     // already written and opened late by it: `--keep 6.3-9.0 --keep
     // 9.8-17.1` of an `.mp4` whose AAC dropped out from 8.5 s to 9.45 s lost
-    // 0.21 s of kept sound at 9.8. So a frame stated past four of its own
+    // 0.21 s of kept sound at 9.8. So a frame stated well past its own
     // length counts up to the range's end and no further -- never less than
     // its own length. Held to its own length alone, the next range would
     // open early on sound the cut took away instead. The same rule as
@@ -4834,11 +4965,207 @@ fn take_audio(
 }
 
 impl AudioTrack {
+    /// Whether a frame going at `out_start` leaves a hole before it that the
+    /// file keeps. The rule is told in [`Writer::sounded`].
+    fn after_a_hole(&self, out_start: f64, out_dur: f64) -> bool {
+        match (self.end.map(|reached| out_start - reached), self.head) {
+            (Some(late), None) => late > out_dur.max(0.05),
+            (Some(late), Some(head)) => late - head > out_dur / 2.0,
+            (None, _) => false,
+        }
+    }
+
     /// Whether what is written of the range `audio` places stops short of
     /// `end`, on the recording's clock. See [`crate::sound::breaks_off`].
     fn short_of(&self, audio: &AudioCtx, end: f64, dur: f64) -> bool {
         let reach = self.upto.map_or(audio.range_in, |at| (at - audio.offset).max(audio.range_in));
         crate::sound::breaks_off(reach, end, dur)
+    }
+}
+
+/// A track of samples of one size in a file that writes no time for them.
+/// See [`Writer::fill_untimed`].
+#[derive(Debug, Clone)]
+pub(crate) struct Untimed {
+    /// Bytes in one sample of every channel, and samples in a second.
+    pub(crate) sample: usize,
+    pub(crate) rate: f64,
+    /// The byte its silence is made of.
+    pub(crate) silence: u8,
+    /// Where the samples written so far reach, on the output's clock.
+    upto: Option<f64>,
+}
+
+impl Untimed {
+    pub(crate) fn of(muxer: &str, par: &ff::codec::Parameters) -> Option<Self> {
+        use ff::codec::Id;
+        if !matches!(muxer, "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "ismv" | "f4v") {
+            return None;
+        }
+        let (bytes, silence) = match par.id() {
+            Id::PCM_U8 => (1, 0x80),
+            Id::PCM_ALAW => (1, 0xD5),
+            Id::PCM_MULAW => (1, 0xFF),
+            Id::PCM_S8 => (1, 0),
+            Id::PCM_S16LE | Id::PCM_S16BE => (2, 0),
+            Id::PCM_S24LE | Id::PCM_S24BE => (3, 0),
+            Id::PCM_S32LE | Id::PCM_S32BE | Id::PCM_F32LE | Id::PCM_F32BE => (4, 0),
+            Id::PCM_F64LE | Id::PCM_F64BE => (8, 0),
+            _ => return None,
+        };
+        // SAFETY: the parameters are only read.
+        let (channels, rate) = unsafe { ((*par.as_ptr()).ch_layout.nb_channels, (*par.as_ptr()).sample_rate) };
+        let channels = usize::try_from(channels).ok().filter(|&c| c > 0)?;
+        (rate > 0).then(|| Untimed { sample: bytes * channels, rate: f64::from(rate), silence, upto: None })
+    }
+
+    /// The least taken for a hole, in seconds: over what stamps in whole
+    /// milliseconds are out by, and under a packet of 5 ms, a Blu-ray's.
+    const LEAST: f64 = 0.003;
+
+    /// Whether a frame of `dur` seconds stamped `at` leaves a hole after the
+    /// one before it, stamped to end at `before`.
+    fn skips(before: f64, at: f64, dur: f64) -> bool {
+        at - before > (dur / 2.0).max(Self::LEAST)
+    }
+}
+
+#[cfg(test)]
+mod untimed_tests {
+    use super::Untimed;
+    use ffmpeg_next::codec::{Id, Parameters};
+
+    #[test]
+    fn pcm_into_an_mp4_has_its_sample_and_silence() {
+        let par = |id: Id, channels: i32| {
+            let mut par = Parameters::new();
+            unsafe {
+                (*par.as_mut_ptr()).codec_id = id.into();
+                (*par.as_mut_ptr()).ch_layout.nb_channels = channels;
+                (*par.as_mut_ptr()).sample_rate = 48_000;
+            }
+            par
+        };
+        let of = |muxer: &str, id, channels| Untimed::of(muxer, &par(id, channels)).map(|u| (u.sample, u.silence));
+        assert_eq!(of("mov", Id::PCM_S16LE, 2), Some((4, 0)));
+        assert_eq!(of("mp4", Id::PCM_S24BE, 6), Some((18, 0)));
+        assert_eq!(of("mov", Id::PCM_U8, 1), Some((1, 0x80)));
+        assert_eq!(of("mov", Id::PCM_MULAW, 1), Some((1, 0xFF)));
+        // Kept by the file itself.
+        assert_eq!(of("matroska", Id::PCM_S16LE, 2), None);
+        assert_eq!(of("mov", Id::ALAC, 2), None);
+    }
+
+    #[test]
+    fn a_drifting_clock_is_no_hole() {
+        let dur = 1024.0 / 48000.0;
+        // Ten minutes of stamps 0.05 % fast: 0.3 s in all, no step of it a
+        // hole, and one lost packet is.
+        for n in 1..28_000 {
+            let at = |n: i32| f64::from(n) * dur * 1.0005;
+            assert!(!Untimed::skips(at(n - 1) + dur, at(n), dur));
+        }
+        assert!(Untimed::skips(5.0, 5.0 + dur, dur));
+        // A Blu-ray's packets in a Matroska: one lost, and a stamp rounded.
+        assert!(Untimed::skips(5.0, 5.005, 0.005));
+        assert!(!Untimed::skips(5.0, 5.002, 0.005));
+    }
+}
+
+/// The lengths the last few packets of a sound track were stated at, which
+/// say what an ordinary packet of it is: [`Stated::frame_before_a_hole`].
+/// For [`take_audio`] and the sound-only writer (`take_range` in
+/// [`crate::sound`]), which have to answer alike.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Stated {
+    last: [f64; 3],
+}
+
+impl Stated {
+    /// One more packet of the track, stated at `dur` seconds.
+    pub(crate) fn saw(&mut self, dur: f64) {
+        if dur > 0.0 {
+            self.last = [dur, self.last[0], self.last[1]];
+        }
+    }
+
+    /// The longest of them.
+    fn longest(&self) -> f64 {
+        self.last.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// The length of the one frame of sound in a packet stated at `dur` where
+    /// the rest of what it states is a dropout after it, as an MP4 keeps one
+    /// (a sample lasts until the next); `None` where it is an ordinary
+    /// packet. `own` is what the frame says of itself (nought: nothing).
+    ///
+    /// **More than one and a half frames is a dropout**, so that a single
+    /// lost frame, which states two, is one. It was taken for one only past
+    /// four: a range of an `.mp4` ending within one to three lost frames had
+    /// all of them counted into where its sound reaches, past its end, and
+    /// the next range opened that much late (three HE-AAC frames lost at
+    /// 17.6 s: 76 ms of the next range's sound gone).
+    ///
+    /// **Against the packets before it, where they are longer than `own`**:
+    /// libavcodec's length for an HE-AAC frame can be half the real one, and
+    /// a packet of AMR holds ten of its frames. The shortest of the last
+    /// three, since one of them may be stated long for a dropout itself. With
+    /// none before it to ask, `own` alone is trusted only past four.
+    pub(crate) fn frame_before_a_hole(&self, dur: f64, own: f64) -> Option<f64> {
+        if own <= 0.0 {
+            return None;
+        }
+        let usual = self.last.iter().copied().filter(|&d| d > 0.0).fold(f64::INFINITY, f64::min);
+        let (one, past) = if usual.is_finite() { (own.max(usual), 1.5) } else { (own, 4.0) };
+        (dur > past * one).then_some(one)
+    }
+}
+
+#[cfg(test)]
+mod stated_tests {
+    use super::Stated;
+
+    fn after(before: &[f64], dur: f64, own: f64) -> Option<f64> {
+        let mut s = Stated::default();
+        before.iter().for_each(|&d| s.saw(d));
+        s.frame_before_a_hole(dur, own)
+    }
+
+    #[test]
+    fn a_dropout_is_told_from_a_long_packet() {
+        let f = 1024.0 / 48000.0;
+        // One to eight frames lost.
+        for n in 1..=8 {
+            assert_eq!(after(&[f; 3], f * f64::from(n + 1), f), Some(f), "{n}");
+        }
+        // Right after another dropout.
+        assert_eq!(after(&[f, f, 6.0 * f], 2.0 * f, f), Some(f));
+        // Ordinary: the frame itself, a drifting clock, Matroska's
+        // milliseconds, a short last frame.
+        for d in [f, f * 1.002, 0.021, 0.022, f / 3.0] {
+            assert_eq!(after(&[f; 3], d, f), None, "{d}");
+        }
+        // HE-AAC whose length is guessed at half or twice what it is, and
+        // the frame before a dropout in the first of them.
+        assert_eq!(after(&[2.0 * f; 3], 2.0 * f, f), None);
+        assert_eq!(after(&[2.0 * f; 3], 4.0 * f, f), Some(2.0 * f));
+        assert_eq!(after(&[f; 3], f, 2.0 * f), None);
+        // Ten AMR frames a packet; Opus packets of unlike lengths.
+        assert_eq!(after(&[0.2; 3], 0.2, 0.02), None);
+        assert_eq!(after(&[0.02, 0.0025, 0.06], 0.06, 0.06), None);
+        // Nothing before it: only what was always taken for one.
+        assert_eq!(after(&[], 2.0 * f, f), None);
+        assert_eq!(after(&[], 5.0 * f, f), Some(f));
+        assert_eq!(after(&[f; 3], 5.0 * f, 0.0), None);
+    }
+
+    /// A chunk's short last packet does not make the packet it is.
+    #[test]
+    fn the_usual_packet_is_the_longest_of_the_last_few() {
+        let mut s = Stated::default();
+        assert_eq!(s.longest(), 0.0);
+        [0.085, 0.085, 0.005].iter().for_each(|&d| s.saw(d));
+        assert_eq!(s.longest(), 0.085);
     }
 }
 
@@ -6670,17 +6997,7 @@ fn seek_into(
 ) -> Result<()> {
     if let Some(seam) = floor.filter(|_| src.byte_seekable) {
         if time - src.seek_margin < seam.time {
-            // Stream index -1 with AVSEEK_FLAG_BYTE means the timestamp is a
-            // byte offset. See [`crate::index`], which seeks the same way.
-            let placed = unsafe {
-                ff::ffi::av_seek_frame(
-                    ictx.as_mut_ptr(),
-                    -1,
-                    seam.at as i64,
-                    ff::ffi::AVSEEK_FLAG_BYTE,
-                ) >= 0
-            };
-            if placed {
+            if crate::index::seek_byte(ictx, seam.at as i64) {
                 return Ok(());
             }
         }
@@ -9465,11 +9782,7 @@ pub(crate) fn sets_in_force(src: &Source, at: u64, floor: u64, known: &[Vec<u8>]
         if from >= end {
             continue;
         }
-        // Stream index -1 with AVSEEK_FLAG_BYTE: the timestamp is a byte.
-        let placed = unsafe {
-            ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from as i64, ff::ffi::AVSEEK_FLAG_BYTE) >= 0
-        };
-        if !placed {
+        if !crate::index::seek_byte(&mut ictx, from as i64) {
             break;
         }
         let mut window = Vec::new();
@@ -12741,6 +13054,66 @@ impl Grid {
     }
 }
 
+/// The timescale an MP4 is written on instead of the grid's own, where that
+/// one is too fine for the gaps between the pictures; `None` where it is not,
+/// which is nearly always.
+///
+/// **An MP4 states how long after its decode time a picture is shown, and
+/// libavformat's reader takes no such offset past 2^28 ticks**: it says
+/// "CTTS invalid" and throws the whole table away, so the first pictures are
+/// lost and the rest are shown at their decode times. A P picture after a gap
+/// is decoded before the B pictures ahead of the gap, so its offset is the
+/// gap at the least. [`Grid::held_within`] bounds the step between two
+/// decode times and not this: a recording averaging 3600000/143063 is laid on
+/// a clock of 132 MHz (see [`Grid::on_clock`]), and a gap of 2.3 s in it lost
+/// 4 pictures of 111. Nor does it see the other reels of a join, whose gaps
+/// are written on the master's clock.
+///
+/// The pictures stay on the grid they were placed on, and only the file's
+/// ticks are coarser: a multiple of the master's own clock wherever one
+/// fits, so that its pictures are still exactly where they were.
+///
+/// How long a gap may be is read off the entry points, `gaps` being the
+/// longest stretch between two of them in any reel: a hold is inside one, and
+/// a picture is decoded no more than `depth` places before it is shown.
+fn coarser_timescale(scale: i64, clock: f64, frame: f64, depth: i64, gaps: f64, joined: bool) -> Option<i64> {
+    /// The largest offset the reader takes, and half of it to aim for.
+    const LIMIT: f64 = (1u32 << 28) as f64;
+    /// A clock no finer than this holds an offset of over four minutes, and
+    /// is that of a constant rate, which no other clock states exactly.
+    const COARSE: i64 = 1_000_000;
+    if scale <= COARSE || !(gaps.is_finite() && gaps > 0.0) {
+        return None;
+    }
+    let lead = if frame.is_finite() { 1.5 * depth.max(0) as f64 * frame } else { 0.0 };
+    let offset = if depth > 0 { (depth + 1) as f64 * gaps + lead } else { 0.0 };
+    // A joined reel's steps are bounded by nothing else.
+    let step = if joined { gaps } else { 0.0 };
+    if scale as f64 * offset <= LIMIT && scale as f64 * step <= f64::from(i32::MAX) {
+        return None;
+    }
+    let most = ((LIMIT / 2.0 / offset.max(step)) as i64).clamp(1, scale);
+    let own = 1.0 / clock;
+    let own = if own.is_finite() && own >= 1.0 && (own - own.round()).abs() < own * 1e-6 {
+        own.round() as i64
+    } else {
+        0
+    };
+    Some(if own > 0 && own <= most { most / own * own } else { most })
+}
+
+/// The longest stretch between two entry points of a recording, its ends
+/// counted as such. See [`coarser_timescale`].
+fn longest_between_keys(src: &Source) -> f64 {
+    let mut times: Vec<f64> = src.points.iter().map(|p| p.time).filter(|t| t.is_finite()).collect();
+    times.push(0.0);
+    if src.duration.is_finite() {
+        times.push(src.duration);
+    }
+    times.sort_by(f64::total_cmp);
+    times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max)
+}
+
 /// The frame rate a Matroska or WebM output states for its pictures, where it
 /// has one to state.
 ///
@@ -13809,12 +14182,17 @@ fn reencode_segment(
         }};
     }
 
-    macro_rules! feed {
-        () => {
-            while decoder.receive_frame(&mut frame).is_ok() {
-                shown_any = true;
-                let Some(pts) = frame.pts() else { continue };
-                let t = pts as f64 * in_tb - src.start_time;
+    // Over a hole in an MPEG-1, MPEG-2, MPEG-4 Part 2 or VC-1 recording the
+    // decoder hands the last picture before it over behind the first B
+    // pictures after it, and the encoder was given them so: that picture was
+    // left out, or written behind the two after it. See
+    // [`crate::preview::ShownOrder`].
+    let mut shown_order = crate::preview::ShownOrder::new(params.id(), fd);
+
+    macro_rules! take_shown {
+        ($ready:expr) => {
+            for (t, shown) in $ready {
+                frame = shown;
                 if t >= seg.end - tol {
                     past_end = true;
                     next_shown = Some(next_shown.map_or(t, |n: f64| n.min(t)));
@@ -13880,6 +14258,23 @@ fn reencode_segment(
                 unshown.came.push(t);
                 place!(frame, t);
             }
+        };
+    }
+
+    macro_rules! feed {
+        () => {
+            while decoder.receive_frame(&mut frame).is_ok() {
+                shown_any = true;
+                let Some(pts) = frame.pts() else { continue };
+                let t = pts as f64 * in_tb - src.start_time;
+                let own = std::mem::replace(&mut frame, ff::frame::Video::empty());
+                take_shown!(shown_order.ready(t, own));
+            }
+        };
+        // Once the decoder has nothing more.
+        (last) => {
+            feed!();
+            take_shown!(shown_order.rest());
         };
     }
 
@@ -13995,7 +14390,7 @@ fn reencode_segment(
                 // no more pictures this segment can be given.
                 past_end = true;
                 decoder.send_eof()?;
-                feed!();
+                feed!(last);
             }
             continue;
         }
@@ -14270,7 +14665,7 @@ fn reencode_segment(
     packets.inner().inner().finished()?;
     if !drained {
         decoder.send_eof()?;
-        feed!();
+        feed!(last);
     }
     // Nothing arrived in the window at all: the whole of it lies inside one
     // picture's hold, and that picture is the whole of what it has to show.
@@ -19401,6 +19796,15 @@ fn cut_into(
             .max()
             .unwrap_or(0),
     );
+    if iso {
+        let gaps = reels.iter().map(|r| longest_between_keys(r.src)).fold(0.0, f64::max);
+        let (clock, frame) = (src.video.time_base, src.video.frame_duration());
+        if let Some(scale) =
+            coarser_timescale(grid.timescale(), clock, frame, depth, gaps, reels.len() > 1)
+        {
+            muxer_opts.set("video_track_timescale", &scale.to_string());
+        }
+    }
     let avi_clock = into_avi.then(|| avi_clock(reels, grid, depth)).flatten();
     // See [`ogg_key_shift`].
     let key_shift = matches!(octx.format().name(), "ogg" | "ogv" | "oga")
@@ -20230,6 +20634,7 @@ fn cut_into(
             upto: None,
             broke_off: false,
             end_doubted: false,
+            stated: Stated::default(),
             came: None,
             fed_to: None,
             adts: (setup.mode != AudioMode::Reencode
@@ -20523,7 +20928,7 @@ fn cut_into(
         halves: 0,
         audio: audio_tracks,
         lengths: Default::default(),
-        laid: Default::default(), vorbis: Default::default(),
+        laid: Default::default(), vorbis: Default::default(), untimed: Default::default(),
         captions: caption_tracks,
         graphics: graphics_tracks,
         subpictures,
@@ -21451,7 +21856,7 @@ fn cut_into(
         writer.ends = Some(display_base + last_on_frames);
     }
     writer.flush()?;
-    writer.octx.write_trailer()?;
+    write_trailer(&mut writer.octx)?;
     // How the pictures are turned is said by the container or not at all:
     // an upright phone clip cut into a `.ts` played on its side with no word.
     if src.video.shape.turn != Default::default() && !states_a_turn(writer.octx.format().name()) {
@@ -22156,6 +22561,36 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_in_an_mp4_is_an_offset_its_reader_takes() {
+        let limit = f64::from(1u32 << 28);
+        // The recording it was found on, and gaps up to minutes.
+        for (scale, clock) in [(132_023_872, 1.0 / 90000.0), (3_840_000, 1.0 / 60000.0),
+                               (2_000_000_000, 1e-7), (7_200_000, 1.0 / 600.0)] {
+            for gap in [0.5, 2.3, 9.0, 30.0, 120.0] {
+                for depth in [1, 2, 4] {
+                    let got = coarser_timescale(scale, clock, 0.04, depth, gap, false);
+                    let used = got.unwrap_or(scale);
+                    assert!(used > 0 && used <= scale);
+                    assert!(used as f64 * gap * (depth + 1) as f64 <= limit);
+                    let own = (1.0 / clock).round() as i64;
+                    if got.is_some_and(|s| s >= own) {
+                        assert_eq!(used % own, 0, "{scale} {gap} {depth}");
+                    }
+                }
+            }
+        }
+        // Constant rates, and recordings without B pictures, are as they were.
+        assert_eq!(coarser_timescale(60000, 1.0 / 90000.0, 0.033, 2, 7200.0, true), None);
+        assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 9.0, false), None);
+        // But for the steps of a joined reel longer than its master.
+        assert!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 30.0, true).is_some());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(coarser_timescale(132_023_872, bad, bad, 2, 9.0, false).is_some_and(|s| s > 0));
+            assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 2, bad, false), None);
+        }
+    }
+
+    #[test]
     fn ordinary_cfr_does_not_acquire_a_new_clock() {
         for (rate, tick) in [(25.0, 1.0 / 12800.0), (25.0, 0.001),
                              (24000.0 / 1001.0, 1.0 / 24000.0),
@@ -22205,7 +22640,7 @@ mod tests {
             field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, avi_frame: None, depth: 2,
             pending: Default::default(), seen: Default::default(), shown: Default::default(),
             first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
-            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), captions: Vec::new(),
+            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), untimed: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
             keep_last: true, hold_latest: true, ends: None, top_written: None, until_written: None, h264_sets: None,
@@ -22266,7 +22701,7 @@ mod tests {
             field_ticks: 1, sub: 1, our_tb: (1, 50).into(), out_tb, avi_frame: None, depth: 0,
             pending: Default::default(), seen: Default::default(), shown: Default::default(),
             first_shown: None, last_dts: None, written: 0, skipped: 0, repeats: 0, ogg_theora: None, halves: 0,
-            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), captions: Vec::new(),
+            audio: Vec::new(), lengths: Default::default(), laid: Default::default(), vorbis: Default::default(), untimed: Default::default(), captions: Vec::new(),
             graphics: Vec::new(), subpictures: None, converted: Vec::new(),
             progress: None, expected: 0, shrink: None, held: None, opening: false,
             keep_last: false, hold_latest: false, ends: None, top_written: None, until_written: None, h264_sets: None,

@@ -235,19 +235,24 @@ fi
 # A cut that ends in the dropout ends on the picture after it: opened inside,
 # the range after it put the last picture cut away back up for as long as the
 # dropout ran. A range named with `--keep` opens on what is on screen there.
-if [ ! -f "$FX/hole.ts" ]; then
-  ffmpeg -hide_banner -loglevel error -y \
+# lost.ts lost its sound there too. hole.ts has it whole, as a still has: a cut
+# ends where it was asked to, none of that sound goes with it, and the picture
+# on screen there is up for the rest of the stretch.
+hole() {  # file, the sound's filter
+  [ -f "$FX/$1" ] || ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i "testsrc2=size=320x240:rate=30000/1001:duration=8" \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=8" \
-    -vf "select='not(between(n,101,127))'" -fps_mode passthrough -shortest \
-    -c:v libx264 -preset veryfast -g 30 -bf 2 -c:a aac "$FX/hole.ts"
-fi
+    -vf "select='not(between(n,101,127))'" -af "$2" -fps_mode passthrough -shortest \
+    -c:v libx264 -preset veryfast -g 30 -bf 2 -c:a aac "$FX/$1"
+}
+hole hole.ts anull
+hole lost.ts "aselect='not(between(t,3.37,4.27))'"
 HOLED=$(ffprobe -v error -select_streams v -count_frames \
         -show_entries stream=nb_read_frames -of csv=p=0 "$FX/hole.ts" | head -1 | tr -d ,)
 RUN=$(awk -v n="$HOLED" 'BEGIN{printf "%.3f", (n+27)*1001/30000}')
-over() {  # name, option, range, pictures, seconds
+over() {  # name, option, range, pictures, seconds, file
   local made="$OUT/hole.ts" n d
-  if ! err=$("$CUT" "$FX/hole.ts" "$2" "$3" -o "$made" 2>&1); then
+  if ! err=$("$CUT" "$FX/${6:-lost.ts}" "$2" "$3" -o "$made" 2>&1); then
     bad "$1" "$(printf '%s' "$err" | tail -1)"; return
   fi
   n=$(ffprobe -v error -select_streams v -count_frames \
@@ -261,8 +266,11 @@ over() {  # name, option, range, pictures, seconds
 }
 over "a cut up to a dropout" --cut 3.003-3.369367 $((HOLED-11)) "$(awk -v r="$RUN" 'BEGIN{print r-1.267}')"
 over "a cut ending inside one" --cut 3.003-3.8 $((HOLED-11)) "$(awk -v r="$RUN" 'BEGIN{print r-1.267}')"
+over "its sound whole, up to it" --cut 3.003-3.369367 $((HOLED-10)) "$(awk -v r="$RUN" 'BEGIN{print r-0.366}')" hole.ts
+over "its sound whole, inside" --cut 3.003-3.8 $((HOLED-10)) "$(awk -v r="$RUN" 'BEGIN{print r-0.797}')" hole.ts
 over "a cut wholly inside one" --cut 3.5-3.8 $((HOLED+1)) "$(awk -v r="$RUN" 'BEGIN{print r-0.3}')"
 over "--keep opening inside one" --keep 3.369367-7 83 3.64
+over "the same, its sound whole" --keep 3.369367-7 83 3.64 hole.ts
 
 echo "=== $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

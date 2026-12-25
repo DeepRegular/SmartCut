@@ -657,7 +657,8 @@ A broadcast *writes* its subtitles: an ARIB caption statement is one packet
 with one timestamp, and carrying one across a cut is carrying one packet. A
 disc *draws* them. What travels is a **display set** — a composition saying
 where things go, a window, a palette, and the picture itself run-length coded
-— and each piece is its own PES packet with its own timestamp:
+— and each piece is its own PES packet with its own timestamp (a Matroska file
+keeps a whole set in one block, which is taken apart again on the way out):
 
 ```
 PCS  WDS  PDS  ODS  END      the subtitle appears
@@ -675,12 +676,14 @@ whole of the difference, and it comes to three rules — [`pgs.rs`](../../rust/c
    it was left behind with the material before the cut, so the cutter reads
    the eight seconds in front of every kept range, keeps the last display set
    that can stand on its own, and sends it again at the range's first frame —
-   marked as opening an epoch, because for this output it does. A set sent
-   after it that changes what is standing without redrawing all of it (moves
-   it, fades its palette, shows an object) is kept with it and sent after it,
-   each a millisecond after the one before it ends; up to 0.8.44 only the first
-   was put up, and the range opened on the subtitle as it stood before the
-   change. A set begun in those eight seconds and shown only after the range opens — a set is
+   marked as opening an epoch, because for this output it does. Sets sent
+   after it that change what is standing without redrawing all of it (move
+   it, fade its palette, add a picture) are kept with it and folded into it: one
+   set goes out, with the last composition and the palettes and pictures as they
+   ended up. Only where the last composition shows a picture none of the sets
+   brought are they sent one after another, each a millisecond after the one
+   before it ends. Up to 0.8.44 only the first was put up, and the range opened
+   on the subtitle as it stood before the change. A set begun in those eight seconds and shown only after the range opens — a set is
    sent 2 to 70 ms ahead of its moment — is finished rather than cut off at
    the range's start, left out of what is put up again, and written at its
    own time. Until 0.8.4 the read stopped at the range's start with that set

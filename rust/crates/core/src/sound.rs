@@ -502,20 +502,19 @@ fn run(
         setup.target
     };
     let fmt = unsafe { (*octx.as_ptr()).oformat };
-    let query = |id: ff::codec::Id| unsafe {
-        ff::ffi::avformat_query_codec(fmt, id.into(), ff::ffi::FF_COMPLIANCE_NORMAL)
-    };
     let mut holds = answer(fmt, octx.format().name(), declared);
     // LATM is a framing and has no file of its own that anything plays:
     // a 4K recording's sound asked for as `.aac`, `.m4a` or `.mp4` -- the
     // names the window gives it -- was refused with advice to name the file
     // `.aac`, which is what it was already called. Where the container
     // holds plain AAC the track is re-encoded into it, as a join of unlike
-    // tracks is above, and said.
+    // tracks is above, and said. By [`answer`], not the muxer's bare word: a
+    // `.flac`, `.opus` or `.ogg` "cannot say", and taken for a yes that ended
+    // on "Invalid argument" at the header.
     if holds == 0
         && setup.target == ff::codec::Id::AAC_LATM
         && declared != ff::codec::Id::AAC
-        && query(ff::codec::Id::AAC) != 0
+        && answer(fmt, octx.format().name(), ff::codec::Id::AAC) != 0
     {
         setup.mode = AudioMode::Reencode;
         setup.frame_as = None;
@@ -1316,7 +1315,7 @@ fn run(
             ));
         }
     }
-    octx.write_trailer()?;
+    crate::cut::write_trailer(&mut octx)?;
     drop(octx);
     // See the same step in `crate::cut`.
     // The sound is all written by now, and a pass over its arrival times that
@@ -1338,7 +1337,7 @@ fn run(
     // that much (see `behind_by` in [`take_range`]).
     if closed >= 0.015 {
         let line = format!(
-            "note: {output} cannot keep the gaps in the sound where packets of it are missing, so \
+            "note: {output} cannot keep the gaps in the sound, so \
              {closed:.3}s of gaps inside the ranges were closed up and the sound after each runs \
              that much early. Written as .mka, or with the sound re-encoded, the file keeps them."
         );
@@ -2491,6 +2490,7 @@ fn take_range(
 
         let in_tb = track.time_base;
         let mut lengths = Lengths::new(ictx.stream(track.stream_index).map(|s| s.parameters()));
+        let mut stated = crate::cut::Stated::default();
         // What tries each frame where broken ones are left out: see
         // `whole_adts` below.
         let tried_with = ictx.stream(track.stream_index).map(|s| s.parameters()).filter(|_| adts_in);
@@ -2681,6 +2681,9 @@ fn take_range(
             // As many frames as such a packet holds. See `headed`.
             let held = if headed { packet.data().map_or(1, adts_frames) as f64 } else { 1.0 };
             let dur = dur * held;
+            // What the packets before this one were stated at.
+            let before_it = stated;
+            stated.saw(dur);
             // See `behind_by`. Where a Vorbis packet's own length was not
             // asked for above (a clock in samples, an Ogg file's: the stamps
             // are taken as they are), it is asked for now, once, so the parser
@@ -2728,10 +2731,10 @@ fn take_range(
                 }
             }
             // **A dropout an MP4 keeps as the length of the frame before it,
-            // running past the range's end.** A packet stated at more than
-            // four of its own frames is that: one frame of sound and the
-            // silence after it. Counted whole, the range reached past its own
-            // end by the part of the dropout after it, that was taken for
+            // running past the range's end.** A packet stated well past the
+            // length of a frame ([`crate::cut::Stated`]) is that: one frame of
+            // sound and the silence after it. Counted whole, the range reached
+            // past its own end by the part of the dropout after it, that was taken for
             // drift, and the next range opened that much late -- kept sound
             // lost (an .mp4 whose sound drops out from 8.53 to 9.47 s, `--keep
             // 6.3-9.0 --keep 9.8-17.1`: 0.48 s at the second range's head).
@@ -2760,10 +2763,10 @@ fn take_range(
             // one. `at` is where the frame is counted from.
             let whole = dur;
             let own = lengths.again(&packet).filter(|&own| own > 0.0);
-            let (dur, at, long, sounds) = match own {
-                Some(own) if dur > 4.0 * own * held => {
+            let (dur, at, long, sounds) = match own.and_then(|own| before_it.frame_before_a_hole(dur, own * held)) {
+                Some(one) => {
                     let at = t.max(range.0);
-                    (((t + dur).min(range.1) - at).max(own), at, true, own * held)
+                    (((t + dur).min(range.1) - at).max(one), at, true, one)
                 }
                 _ => (dur, t, false, dur),
             };
@@ -2893,8 +2896,11 @@ fn take_range(
             }
             // The time before the file's first sound, where it is missing: see
             // [`LateStart`]. Not where a frame ran on up to this one (Vorbis
-            // and Opus frames differ in length), but for a dropout's.
-            let ran_on = !dropped && before.is_some_and(|end| end >= t - 2e-3);
+            // and Opus frames differ in length), but for a dropout's. Vorbis's
+            // slip is no wait either: a clean .ogv said its sound started
+            // 5 ms (16 at 16 kHz) after the pictures where a range opened on
+            // such a frame.
+            let ran_on = !dropped && before.is_some_and(|end| leads_into(end, t, slip));
             let own = lengths.again(&packet).filter(|&own| own > 0.0).map_or(dur, |own| own.min(dur));
             let late_by = late_start.by(t, ran_on).filter(|&by| first.is_none() && by > own / 2.0 + 1e-3);
             // The tail of a frame sent before the sound began is no frame to
@@ -3324,6 +3330,13 @@ fn take_range(
     }
 }
 
+/// Whether a frame ending at `end` runs on into the one stamped `t`: to within
+/// the 2 ms a container rounds by, or short of it by just `slip` (see
+/// [`vorbis_slip`]).
+fn leads_into(end: f64, t: f64, slip: Option<f64>) -> bool {
+    end >= t - 2e-3 || slip.is_some_and(|s| (t - end - s).abs() < 5e-4)
+}
+
 /// How far libavformat stamps a frame of Ogg Vorbis past where it begins at a
 /// long block followed by a short one: (long - short) / 4 samples, 448 of
 /// them (10 ms at 44.1 kHz) with libvorbis's 256 and 2048. Read as a hole,
@@ -3573,6 +3586,20 @@ fn hole_before(reached: Option<f64>, t: f64, dur: f64) -> f64 {
     }
 }
 
+/// A frame of silence and how long it lasts, in seconds.
+type Silent = (Vec<u8>, f64);
+
+/// The muxers whose files keep a time for every frame: libavformat's names
+/// for an MP4 and its kin, and the others. A program stream times the first
+/// frame that opens in each of its packets, and so a hole; the rest time every
+/// frame. **Every one of them that a cut can be written as**: left off, a file
+/// had the next range open on sound the cut had taken away after a range whose
+/// sound stopped early (0.33 s of it in an .mpg, .vob, .wmv, .nut or .f4v,
+/// none in the same cut's .mkv).
+const MP4S: [&str; 8] = ["mp4", "mov", "ipod", "3gp", "3g2", "psp", "ismv", "f4v"];
+const TIMED: [&str; 12] =
+    ["matroska", "webm", "mpegts", "mpeg", "vob", "dvd", "svcd", "vcd", "nut", "asf", "asf_stream", "flv"];
+
 /// What a hole between two frames of a range is laid as.
 ///
 /// The picture writer puts every frame at its own instant, so a hole in the
@@ -3585,17 +3612,16 @@ fn hole_before(reached: Option<f64>, t: f64, dur: f64) -> f64 {
 /// gives for the gap. A file with no clock whose codec has no encoder here
 /// to make silence with (and HE-AAC, whose frames a plain AAC one does not
 /// sit among) closes the hole up, as every file used to.
-/// A frame of silence and how long it lasts, in seconds.
-type Silent = (Vec<u8>, f64);
-
-/// The muxers whose files keep a time for every frame: libavformat's names
-/// for an MP4 and its kin, and the others.
-const MP4S: [&str; 5] = ["mp4", "mov", "ipod", "3gp", "3g2"];
-const TIMED: [&str; 3] = ["matroska", "webm", "mpegts"];
-
 enum Gap {
     Closed,
     Timed,
+    /// Linear PCM in a `.mov` or `.mp4`: libavformat writes samples of one
+    /// size end to end and passes over the stamps between them, so the hole
+    /// is laid as samples of silence, as the cut with pictures lays it
+    /// ([`crate::cut::Untimed`]). Left to the stamps it was closed up and
+    /// everything after it played that much early: 6 s of pictures whose PCM
+    /// ends at 5.4 s, joined to itself, by 0.6 s from there on.
+    Samples(crate::cut::Untimed),
     Silent {
         id: ff::codec::Id,
         bit_rate: usize,
@@ -3625,7 +3651,10 @@ impl Gap {
         }
         let format = octx.format();
         if keeps_times(format.name()) {
-            return Gap::Timed;
+            let written = octx.stream(0).map(|s| s.parameters());
+            return written
+                .and_then(|p| crate::cut::Untimed::of(format.name(), &p))
+                .map_or(Gap::Timed, Gap::Samples);
         }
         let bare = format.flags().contains(ff::format::Flags::NO_TIMESTAMPS);
         // FF_PROFILE_AAC_HE and _HE_V2.
@@ -3653,7 +3682,7 @@ impl Gap {
     fn fills(&self, next: &[u8]) -> bool {
         match self {
             Gap::Closed => false,
-            Gap::Timed => true,
+            Gap::Timed | Gap::Samples(_) => true,
             Gap::Silent { id, .. } => {
                 *id != ff::codec::Id::AAC
                     || crate::adts::AdtsFormat::parse(next)
@@ -3685,6 +3714,23 @@ impl Gap {
         let (id, bit_rate, keep, made) = match self {
             Gap::Closed => return Ok(None),
             Gap::Timed => return Ok(Some(hole)),
+            Gap::Samples(run) => {
+                let mut left = (hole * run.rate).round().max(0.0) as usize;
+                if std::env::var("SMARTCUT_DEBUG").is_ok() {
+                    crate::say!("  sound hole of {hole:.4}s laid as {left} sample(s) of silence");
+                }
+                let mut from = at;
+                while left > 0 {
+                    let count = left.min(1024);
+                    let secs = count as f64 / run.rate;
+                    let mut packet = ff::Packet::copy(&vec![run.silence; count * run.sample]);
+                    packet.set_flags(ff::packet::Flags::KEY);
+                    write_copied(octx, packet, from, secs, clock)?;
+                    from += secs;
+                    left -= count;
+                }
+                return Ok(Some(hole));
+            }
             Gap::Silent { .. } if rewritten => return Ok(None),
             Gap::Silent { id, bit_rate, keep, made, .. } => (*id, *bit_rate, *keep, made),
         };
@@ -4662,7 +4708,8 @@ fn write_copied(
     // still on and no configuration at all: an `.m4a` only FFmpeg plays.
     // Left out before the muxer sees it.
     // SAFETY: the stream's parameters are only read.
-    let headless = matches!(octx.format().name(), "matroska" | "webm" | "mp4" | "ipod" | "mov" | "3gp" | "3g2")
+    let format = octx.format();
+    let headless = (matches!(format.name(), "matroska" | "webm") || MP4S.contains(&format.name()))
         && octx.stream(0).is_some_and(|s| {
             s.parameters().id() == ff::codec::Id::AAC && unsafe { (*s.parameters().as_ptr()).extradata_size } <= 0
         })
@@ -4843,9 +4890,24 @@ fn file_pcm(output: &str) -> Option<ff::codec::Id> {
 mod tests {
     use super::{
         adts_samples, asc_shape, bare_adts, behind, breaks_off, cut_start, drift_from, dts_core, flac_block, head_owed,
-        hole_before, keeps_times, last_shown_to, lays_silence_first, less, opus_samples, silent_frame, whole_adts, Gap,
+        hole_before, keeps_times, last_shown_to, leads_into, lays_silence_first, less, opus_samples, silent_frame, whole_adts, Gap,
         LateStart,
     };
+
+    /// A container that "cannot say" what it takes is answered for: LATM
+    /// sound asked for as one of these is refused by name, not re-encoded as
+    /// AAC and then turned away at the header.
+    #[test]
+    fn a_container_of_its_own_codec_does_not_hold_aac() {
+        use ffmpeg_next::codec::Id;
+        let _ = ffmpeg_next::init();
+        for name in ["x.flac", "x.opus", "x.ogg", "x.amr"] {
+            assert!(!super::file_holds(name, Id::AAC), "{name}");
+        }
+        for name in ["x.aac", "x.m4a", "x.mp4", "x.mka"] {
+            assert!(super::file_holds(name, Id::AAC), "{name}");
+        }
+    }
 
     #[test]
     fn a_silent_frame_filled_to_size_decodes() {
@@ -5057,6 +5119,9 @@ mod tests {
         // Half a second of WavPack a frame.
         assert!(!breaks_off(6.1, 6.5, 0.5));
         assert!(keeps_times("mov,mp4,m4a,3gp,3g2,mj2") && keeps_times("mpegts") && keeps_times("matroska"));
+        for name in ["mpeg", "vob", "dvd", "svcd", "vcd", "f4v", "psp", "ismv", "nut", "asf", "flv"] {
+            assert!(keeps_times(name), "{name}");
+        }
         assert!(!keeps_times("avi") && !keeps_times("ogg") && !keeps_times("adts"));
     }
 
@@ -5178,6 +5243,18 @@ mod tests {
         assert_eq!(asc_shape(&[0x11, 0x90, 0x56, 0xE5, 0x80]), None);
         assert_eq!(asc_shape(&[0x11, 0x80]), None);
         assert!(!lays_silence_first(false, &Parameters::new()));
+    }
+
+    /// Vorbis's slip is not sound that starts late; a hole of any other
+    /// length is.
+    #[test]
+    fn a_frame_short_by_the_vorbis_slip_runs_on() {
+        let slip = Some(448.0 / 48000.0);
+        assert!(leads_into(5.0, 5.0 + 448.0 / 48000.0, slip));
+        assert!(!leads_into(5.0, 5.0 + 448.0 / 48000.0, None));
+        assert!(!leads_into(5.0, 5.0 + 576.0 / 48000.0, slip));
+        assert!(leads_into(5.0, 5.001, None));
+        assert!(leads_into(5.0, 4.98, slip));
     }
 
     #[test]

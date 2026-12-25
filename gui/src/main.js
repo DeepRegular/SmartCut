@@ -403,6 +403,9 @@ let playheadMoves = 0;
 let proxied = false; // whether the pictures now come from a proxy
 let interval = 0.5;
 let previewToken = 0;
+/// The last of those whose picture is up, or whose ask failed. See
+/// `stageSettled`.
+let stageTold = 0;
 /// Source time of the picture on the stage, or -1 for none. What `paintFast`
 /// weighs its stand-in against before putting it up.
 let shownTime = -1;
@@ -1141,7 +1144,9 @@ function paintCards(times, imgs) {
 
 /// `focus` is the mark to leave selected. Adding one by hand selects it; a
 /// batch (CM detection) selects nothing, there being no one mark it is about.
-function addKeyframes(times, focus = null) {
+///
+/// `hand` as in `remember`, for one put down after a wait (`putMark`).
+function addKeyframes(times, focus = null, hand = null) {
   const all = keyframes.concat(times.filter((t) => isFinite(t)).map(onFrame));
   all.sort((a, b) => a - b);
   const next = all.filter((t, i) => i === 0 || t - all[i - 1] > endHalf());
@@ -1149,7 +1154,7 @@ function addKeyframes(times, focus = null) {
   // A mark is not a cut, but it is still something that was done, and 取消
   // steps back through what was done. A press that puts nothing down -- the
   // same frame marked twice -- is not something that was done.
-  if (next.length !== keyframes.length) remember();
+  if (next.length !== keyframes.length) remember(undefined, hand);
   keyframes = next;
   // The new mark alone, for the reason `afterCutsChanged` gives.
   if (focus !== null && isFinite(focus)) {
@@ -1531,13 +1536,24 @@ function toKeyframe(dir) {
 /// one, so a key that only ever added would look broken there.
 function toggleKeyframe() {
   if (!src) return;
-  const on = markOnPlayhead();
+  const on = clearWaits() ? undefined : markOnPlayhead();
   if (on === undefined) {
-    const at = markSpot();
-    addKeyframes([at], at);
+    putMark(markSpot());
     return;
   }
   dropKeyframes([on]);
+}
+
+/// A mark put down by hand at `at`. Behind a 全消去 that waits on a ✂
+/// (`clearDue`), as it was pressed after it: put down at once, the clearing
+/// took it too when it landed.
+function putMark(at) {
+  if (!clearWaits()) {
+    addKeyframes([at], at);
+    return;
+  }
+  const hand = byHand();
+  behindCut(() => addKeyframes([at], at, hand));
 }
 
 /// Where a mark put on the playhead goes: on the frame the counter names, as
@@ -2386,6 +2402,7 @@ async function showFrame(t, keepStep = false) {
     draw();
     el("preview").src = shot.url;
     shownTime = shot.time;
+    stageTold = token;
     // The two readouts that are about the frame rather than about the edit,
     // and the two that cost a read of the recording. Both wait for the
     // playhead to settle; see `scheduleMeterAt`.
@@ -2403,7 +2420,10 @@ async function showFrame(t, keepStep = false) {
     el("ovl-kind").className = onPoint ? "key" : "";
     showSubs(shot.time);
   } catch (e) {
-    if (token === previewToken) el("status").textContent = tr("editor.previewFailed", { e });
+    if (token === previewToken) {
+      stageTold = token;
+      el("status").textContent = tr("editor.previewFailed", { e });
+    }
   }
   scheduleStrip();
 }
@@ -3645,13 +3665,17 @@ function autoSpan() {
 /// The shape is read off a picture that is already on screen rather than off
 /// the coded size, because the coded size is not it: broadcast material is
 /// anamorphic, and the engine has already undone that in everything it hands
-/// over. 16:9 until there is a picture to ask.
+/// over. 16:9 until there is a picture to ask. Between two pictures there is
+/// none for a moment (each one playback sends is loaded anew), and the shape
+/// is then the last one's: taken for 16:9 there, a 4:3 or an upright
+/// recording's strip changed its scale and back as it played.
 const CELL_H = 70;
+let cellShape = 16 / 9;
 
 function cellPx() {
   const p = el("preview");
-  const r = p.naturalWidth > 0 ? p.naturalWidth / p.naturalHeight : 16 / 9;
-  return clamp(Math.round(CELL_H * r), 48, 320);
+  if (p.naturalWidth > 0) cellShape = p.naturalWidth / p.naturalHeight;
+  return clamp(Math.round(CELL_H * cellShape), 48, 320);
 }
 
 /// Ceiling on how many pictures one reel is worth asking for, and the
@@ -3821,80 +3845,34 @@ function gopUnder(t, back) {
 /// cell of its own and the cells between it and the next are the length the
 /// menu named. What those cells cost is a decode; see `refreshStrip`.
 ///
+/// **Which boundaries get a cell is the timeline's business and the menu's
+/// (`cellStarts`), never the playhead's.** Thinned outward from the cell the
+/// playhead stood in, two boundaries closer than `min` were one or the other
+/// by where the playhead was, and a join is usually near an access point: as
+/// it went by, the cell at the join took another start, picture and width.
+///
 /// Cells that fall outside the recording are kept, as blanks. They are what
 /// lets the reel slide far enough to hold the playhead at the middle when it
 /// is near either end; without them the reel would run out and the marker
 /// would drift off the picture it is meant to be standing on.
 function gopCells(o, span, d, reach, min) {
-  const n = gops.length;
   // A recording with nothing in it to divide on. The reel is cut on an even
   // grid instead -- the same cells at the same widths, standing for stretches
   // of time rather than for runs of GOPs. See `refreshStrip`, which sends
   // every unwalked recording the same way.
-  if (!n) return evenCells(o, d, reach);
-  // The longest a GOP may be before it is divided rather than drawn whole.
-  const whole = span / 3;
-
-  /// How a long GOP is divided: where it runs to, the width of its cells and
-  /// how many there are -- or null where it is short enough to be drawn
-  /// whole. The last GOP runs to the end of the recording, which is as much a
-  /// stretch with no boundary in it as any other.
-  const split = (j) => {
-    if (j < 0) return null;
-    const to = j + 1 < n ? gops[j + 1] : outDur;
-    const len = to - gops[j];
-    if (!(len > whole)) return null;
-    const k = Math.max(2, Math.round(len / d));
-    return { k, w: len / k, from: gops[j], to };
-  };
-  /// Where the cell holding `t` begins: its GOP's own boundary, or the mark
-  /// inside it where a long GOP has been divided.
-  const opens = (t) => {
-    const j = gopUnder(t);
-    if (j < 0) return t;
-    const s = split(j);
-    if (!s) return gops[j];
-    const i = Math.min(s.k - 1, Math.floor((t - s.from) / s.w + 1e-9));
-    return s.from + i * s.w;
-  };
-  /// Where the cell after the one beginning at `t` begins: the next access
-  /// point, or the next mark inside a long GOP that has been divided.
-  ///
-  /// **Every access point begins a cell**, however soon after the last one it
-  /// comes -- which is what the reference tool does, and what makes the strip
-  /// say where a cut is free rather than only where there was room to say so.
-  /// Boundaries closer together than `min` are the exception, and `min` is a
-  /// question about the screen rather than about the recording: see
-  /// `refreshStrip`.
-  const opensAfter = (t) => {
-    const j = gopUnder(t);
-    const s = split(j);
-    // Only from inside the stretch: at its far end the next cell is the next
-    // GOP's business, and past the recording there is nothing to divide.
-    if (s && t < s.to - 1e-9) {
-      const i = Math.round((t - s.from) / s.w);
-      return i + 1 >= s.k ? s.to : s.from + (i + 1) * s.w;
-    }
-    let m = j + 1;
-    while (m < n && gops[m] < t + min - 1e-9) m++;
-    // Past the last one there is nothing to stand on, so the reel is carried
-    // on at a picture a cell -- the width the blanks past either end want.
-    return m < n ? gops[m] : t + d;
-  };
-  /// Where the cell before the one beginning at `t` begins.
-  const opensBefore = (t) => {
-    const j = gopUnder(t, true);
-    if (j < 0) return t - d;
-    const s = split(j);
-    if (s && t > s.from + 1e-9) {
-      const i = Math.min(s.k, Math.round((t - s.from) / s.w));
-      return s.from + Math.max(0, i - 1) * s.w;
-    }
-    let m = j;
-    while (m >= 0 && gops[m] > t - min + 1e-9) m--;
-    return m >= 0 ? gops[m] : t - d;
-  };
-
+  if (!gops.length) return evenCells(o, d, reach);
+  const all = cellStarts(span, d, min);
+  // Where the k-th cell begins, the blanks past either end included: there
+  // the reel is carried on at a picture a cell.
+  const n = all.length;
+  const at = (k) => (k < 0 ? all[0] + k * d : k < n ? all[k] : outDur + (k - n) * d);
+  let first = 0;
+  for (let lo = 0, hi = n; lo < hi; ) {
+    const m = (lo + hi) >> 1;
+    if (all[m] <= o + 1e-9) first = lo = m + 1;
+    else hi = m;
+  }
+  first -= 1;
   // Out from the cell the playhead stands in until the reel covers `reach`
   // either side. By time rather than by a count of cells, because a count is
   // not what the reel has to reach: the cells are as wide as the stretches
@@ -3906,35 +3884,65 @@ function gopCells(o, span, d, reach, min) {
   // that stopped at the playhead would have nothing under the left half of
   // the window and nowhere to slide.
   const cap = MAX_CELLS >> 1;
-  const first = opens(o);
-  const after = [];
-  for (let t = first; t < o + reach && after.length < cap; ) {
-    t = opensAfter(t);
-    after.push(t);
-  }
-  const before = [];
-  for (let t = first; t > o - reach && before.length < cap; ) {
-    t = opensBefore(t);
-    before.push(t);
-  }
-  const starts = [...before.reverse(), first, ...after];
+  let to = first;
+  while (at(to) < o + reach && to - first < cap) to++;
+  let from = first;
+  while (at(from) > o - reach && first - from < cap) from--;
 
   const cells = [];
-  for (let k = 0; k < starts.length; k++) {
-    const a = starts[k];
-    // A cell runs to where the next one begins, so that the reel tiles the
-    // recording without a gap or an overlap.
-    const b = k + 1 < starts.length ? starts[k + 1] : opensAfter(a);
+  for (let k = from; k <= to; k++) {
+    const a = at(k);
     const j = gopUnder(a);
     cells.push({
       at: a,
       a,
-      b: Math.max(b, a + 1e-3),
+      // A cell runs to where the next one begins, so that the reel tiles the
+      // recording without a gap or an overlap.
+      b: Math.max(at(k + 1), a + 1e-3),
       cut: j >= 0 && Math.abs(gops[j] - a) < 1e-6,
       live: a >= -1e-9 && a < outDur - 1e-9,
     });
   }
   return cells;
+}
+
+/// Where the cells of the whole timeline begin, for [`gopCells`]. Kept until
+/// the cuts or the scale change: a redraw reads a window's worth of it.
+///
+/// **A join always opens a cell**, and only another join closer than `min`
+/// after it is taken into that cell. The access points between two joins are
+/// thinned from the first of them on, `min` apart at the least, and one too
+/// near the second gives way to it. What is then longer than a third of the
+/// window is divided evenly.
+let startsKept = null;
+function cellStarts(span, d, min) {
+  const c = startsKept;
+  if (c && c.gops === gops && c.seams === seams && c.span === span && c.d === d && c.min === min) return c.starts;
+  // The start of the timeline opens the first cell, however near a join is.
+  const fixed = [gops[0]];
+  let last = -Infinity;
+  for (const j of seams) {
+    if (j < last + min - 1e-9) continue;
+    last = j;
+    if (j > gops[0] + 1e-9) fixed.push(j);
+  }
+  const starts = [];
+  let g = 0;
+  fixed.forEach((a, i) => {
+    const end = i + 1 < fixed.length ? fixed[i + 1] : outDur;
+    const room = i + 1 < fixed.length ? end - min + 1e-9 : end - 1e-9;
+    const own = [a];
+    for (; g < gops.length && gops[g] < end - 1e-9; g++) {
+      if (gops[g] >= own[own.length - 1] + min - 1e-9 && gops[g] <= room) own.push(gops[g]);
+    }
+    own.forEach((t, m) => {
+      const len = (m + 1 < own.length ? own[m + 1] : end) - t;
+      const k = len > span / 3 ? Math.max(2, Math.round(len / d)) : 1;
+      for (let x = 0; x < k; x++) starts.push(t + (x * len) / k);
+    });
+  });
+  startsKept = { gops, seams, span, d, min, starts };
+  return starts;
 }
 
 /// The reel cut on an even grid, for a recording whose GOP boundaries are not
@@ -4232,7 +4240,10 @@ async function refreshStrip(at) {
   // material the points are a twentieth of a pixel apart -- the second limit
   // is what answers that -- and at `6 秒` they are 110 px apart, where
   // neither bites and every point gets its own cell.
-  const min = Math.max(MIN_CELL_PX / scale, (2 * reach) / MAX_CELLS);
+  //
+  // For the reel at its widest (`overscan`), playing or not: two answers were
+  // two sets of cells, and starting and stopping swapped them.
+  const min = Math.max(MIN_CELL_PX / scale, (2 * (view.span + d)) / MAX_CELLS);
   // Before the walk there are no access points to divide the reel on, so it
   // is cut on an even grid instead. Asked here rather than inside `gopCells`,
   // which cannot tell the difference: `gops` carries the start of every
@@ -4421,13 +4432,15 @@ async function refreshFrameStrip(o) {
   // the side it is heading for
   const half = Math.ceil((vis * overscan()) / 2);
   const lead = playing ? Math.ceil(FRAME_LEAD / sp) : 0;
-  const put = (shots, i) =>
+  // `early`: how far in front of a join a cell already shows what comes after
+  // it. See `renderStrip`.
+  const put = (shots, i, early = sp / 4) =>
     renderStrip(
       shots
         .slice(i - half, i + half + lead + 1)
         .map((s) => ({ ...s, a: s.at - sp / 2, b: s.at + sp / 2, px })),
       sp,
-      { rest: shots[i].at, byNearest: true }
+      { rest: shots[i].at, byNearest: true, early }
     );
   if (stripCache) {
     // by nearest picture rather than by index arithmetic: the playhead sits
@@ -4480,7 +4493,8 @@ async function refreshFrameStrip(o) {
         time: stand[i] === null ? null : outToSrc(t),
         at: t,
       })),
-      half
+      half,
+      2e-9
     );
     // `stripCache` is left alone: it holds real pictures, and the reel it was
     // built for is the one to go back to when the playhead stops.
@@ -4541,13 +4555,31 @@ function renderStrip(shots, unit, win) {
     fig.style.width = `${s.px.toFixed(2)}px`;
     cells.push({ fig, at: s.at, a: s.a, b: s.b, x, px: s.px, live: !!s.url });
     x += s.px;
+    // A join the cuts closed up falls in this cell: it opens on one, or, on
+    // the grids that take no notice of joins, holds one. On a reel of frames
+    // it is the first cell that shows what comes after the join: the picture
+    // nearest its instant, a tick in front of the join or not, or, on the
+    // reel of a moving playhead, whose cells stand between two pictures, the
+    // one its instant is after (`early`). By the first rule there, the line
+    // stood a cell ahead of the pictures for some of a playback. Asked of the
+    // joins, not of how far the clock jumps from the cell before, which by
+    // that cell's width drew the line of a short cut or did not. The head of
+    // the timeline has no cell before it to be cut from.
+    const [ja, jb] = win.byNearest ? [s.at + win.early - unit, s.at + win.early] : [s.a, s.b];
+    const seam = seams.some((j) => j > 1e-9 && j > ja - 1e-9 && j < jb - 1e-9);
+    if (seam) {
+      fig.classList.add("seam");
+      fig.append(Object.assign(document.createElement("i"), { className: "cutline" }));
+    }
     if (!s.url) {
-      fig.className = "blank";
+      fig.classList.add("blank");
       reel.append(fig);
       return;
     }
     const classes = [];
-    if (!selGone && s.at >= selA && s.at < selB) classes.push("inside");
+    // IN on the first picture after a join can be stored a tick after the
+    // join its cell opens on (59.94, a millisecond clock): the same picture.
+    if (!selGone && s.at >= selA - endHalf() / 2 && s.at < selB) classes.push("inside");
     // Worth flagging only in frame mode, or on a reel whose cells are not
     // all access points: every cell of a GOP-divided strip is one, so marking
     // them all says nothing.
@@ -4558,12 +4590,7 @@ function renderStrip(shots, unit, win) {
     const len = s.b - s.a;
     if (nearScene(s.time, len / 2)) classes.push("scene");
     if (keyframes.some((t) => Math.abs(t - s.time) < len / 2)) classes.push("mark");
-    // a join the cuts closed up sits between this cell and the one before it
-    const prev = shots[i - 1];
-    if (prev && prev.time !== null && s.time - prev.time > (prev.b - prev.a) * 2.5 + 0.5) {
-      classes.push("seam");
-    }
-    fig.className = classes.join(" ");
+    fig.classList.add(...classes);
     const img = document.createElement("img");
     img.src = s.url;
     const cap = document.createElement("figcaption");
@@ -4651,8 +4678,10 @@ async function paintSharp(t) {
     if (token !== previewToken) return;
     el("preview").src = shot.url;
     shownTime = shot.time;
+    stageTold = token;
   } catch {
     /* the next tick will try again */
+    if (token === previewToken) stageTold = token;
   }
 }
 
@@ -4847,6 +4876,20 @@ let scrubIdle = [];
 const scrubSettled = () =>
   scrubBusy ? new Promise((r) => scrubIdle.push(r)) : Promise.resolve();
 
+/// `scrubSettled`, and the picture up is the one last asked for. The walk
+/// landing asks again for the playhead where it stands, and a step on its way
+/// just then went unanswered: the picture still up read as a hole, and ← took
+/// three pictures.
+///
+/// Not past the row it was asked on: a step left waiting there kept the
+/// arrows on the next row from doing anything until that one's stage answered.
+async function stageSettled() {
+  const was = src;
+  await scrubSettled();
+  const until = Date.now() + 5000;
+  while (stageTold !== previewToken && !playing && src === was && Date.now() < until) await after(20);
+}
+
 /// A frame on or back: what the arrow keys, a notch of the wheel and ◀ ▶ do.
 ///
 /// A step of `frame()` is a picture only where the pictures keep to the
@@ -4878,8 +4921,11 @@ function stepFrame(dir, from = playOut()) {
     // answered for the → came back to the picture up all along, which was
     // read as a hole, and ← went on to the second picture before it.
     const pic = Math.abs(shownTime - playhead) < 1e-6 ? shownTime : null;
+    const at = playhead;
     scrubTo(from + dir * (src.variable ? frame() : rateStep()));
-    if (pic !== null && walked() && !src.pulldown && !stillsOnGrid()) stepOverHole(dir, pic);
+    // Held at either end of the timeline: no hole, and a → pressed while one
+    // was looked for past the first picture did nothing.
+    if (pic !== null && Math.abs(playhead - at) > 1e-6 && walked() && !src.pulldown && !stillsOnGrid()) stepOverHole(dir, pic);
     return;
   }
   pictureStepping = true;
@@ -4897,7 +4943,7 @@ function stepFrame(dir, from = playOut()) {
 async function stepOverHole(dir, pic) {
   const was = src;
   const moves = playheadMoves;
-  await scrubSettled();
+  await stageSettled();
   if (src !== was || playing || pictureStepping || playheadMoves !== moves) return;
   if (Math.abs(shownTime - pic) > 1e-6) return;
   pictureStepping = true;
@@ -4908,15 +4954,38 @@ async function stepOverHole(dir, pic) {
   }
 }
 
+/// A step pressed and waiting for the stage (`stageSettled`), or null: `at` is
+/// what `playheadMoves` stood at when it was pressed, `moves` what it stands at
+/// while nothing pressed after it has moved the playhead. See `movedTo` and
+/// `landed`.
+let stepDue = null;
 async function stepPicture(dir, least = 0) {
   const was = src;
-  await scrubSettled();
+  // A move by hand like any other, once, and from the press on: its asks
+  // below are not counted (`stepAsking`), and a step pressed while a ✂ waited
+  // on the stage was undone when the cut landed -- on the one kind of
+  // recording that waits.
+  const due = { at: ++playheadMoves, moves: playheadMoves };
+  stepDue = due;
+  try {
+    await stageSettled();
+  } finally {
+    stepDue = null;
+  }
   if (src !== was || playing) return;
+  // Moved by something pressed since: End pressed after a ← still waiting is
+  // where the playhead is wanted, not the picture before it, and so is where
+  // a ✂ or a 取消 leaves it. One pressed before the step and landing under it
+  // moves the playhead too, and the step is taken from there (`landed`).
+  if (playheadMoves !== due.moves) return;
   const from = playOut();
   const pic = shownTime;
   // Under half the closest two pictures can come, where that is finer still
   // (a 240-a-second capture): see `least_gap`.
   const first = least || Math.min(frame(), PICTURE_ASK, src.least_gap > 0 ? src.least_gap / 2 : PICTURE_ASK);
+  // Nothing on that side: asked all the same, the stage's answer held up a →
+  // pressed after a ← on the first picture, which did nothing.
+  if (dir < 0 ? from < first - 1e-9 : from > lastStop() - 1e-9) return;
   // Not past a join in one ask: the picture after it is the next one, however
   // far the hole before it had taken the step. Nor back past one, where the
   // range after it opens in a hole: the picture just before it.
@@ -4925,10 +4994,6 @@ async function stepPicture(dir, least = 0) {
   const short = before - (src.variable ? first : 0.75 * rateStep());
   const me = {};
   stepOwner = me;
-  // A move by hand like any other, once: its asks below are not counted
-  // (`stepAsking`), and a step pressed while a ✂ waited on the stage was
-  // undone when the cut landed -- on the one kind of recording that waits.
-  playheadMoves++;
   for (let s = first, i = 0; i < 16; s *= 2, i++) {
     const want = Math.max(Math.min(clamp(from + dir * s, 0, lastStop()), join), short);
     stepAsking = true;
@@ -4937,7 +5002,7 @@ async function stepPicture(dir, least = 0) {
     } finally {
       stepAsking = false;
     }
-    await scrubSettled();
+    await stageSettled();
     // Another recording, playback, or a hand that moved the playhead
     // meanwhile (its picture is the one up now, or it is the same one: End on
     // the picture the step began on): this step is over.
@@ -5358,7 +5423,10 @@ function startPlay() {
   // has left: the one took the playhead back when it came, the other is a
   // hand on the playhead to `showFrame` and stopped the run. The stop asks
   // for a picture of its own.
-  previewToken++;
+  // Settled as far as `stageSettled` goes: nothing asked for is on its way.
+  // Left owing, a notch of the wheel over a playing phone clip, which stops
+  // the run without a picture, did nothing for the 5 s waited there.
+  stageTold = ++previewToken;
   scrubPending = null;
   setPlaying(true);
   // Redraw before the first picture arrives: the reel standing there was
@@ -6064,6 +6132,17 @@ function sameEnd(put, o, other, moving) {
   return Math.abs(o - other) < near && other - put < near && put - other < near * (moving ? 0.75 : 1);
 }
 
+/// Whether an end put down at `x` is where it stands already, `y`: to within
+/// the cutter's slack for a key (`mark`), as the place counted for a picture
+/// and its own stamp are a tick apart -- on a variable rate, the time typed
+/// for it and its stamp. O pressed twice on one picture was otherwise a step
+/// 取消 took back to the same timeline.
+function sameSpot(x, y, mark) {
+  if (x === y || !mark) return x === y;
+  const slack = src.variable ? Math.min(0.002, pictureFloor() / 4 || 0.002) : Math.max(2 * coarseTick(), frame() * 1e-3);
+  return Math.abs(x - y) <= slack;
+}
+
 // Marking one end leaves the other where it was: IN..OUT is a range you build
 // up by putting down one end and then the other, and moving one of them is no
 // reason to lose the other. Only when the two cross does the end just set
@@ -6078,7 +6157,7 @@ function sameEnd(put, o, other, moving) {
 /// putting IN on it, stepping about and putting it somewhere better is the
 /// work this window is for -- with 取消 saying nothing about any of it, the
 /// only way back to the mark you had was to remember the frame number.
-function setIn(o, mark = true) {
+function setIn(o, mark = true, hand = null) {
   const moving = mark && onRawPlayhead(o);
   const put = o;
   o = onCounted(o);
@@ -6093,8 +6172,8 @@ function setIn(o, mark = true) {
   // With nothing selected -- the last ✂ took it -- the other end is the
   // edge of the timeline, not the join the old one collapsed onto.
   const b = same ? a : selGone || selB < a ? outDur : selB;
-  if (a === selA && b === selB && !selGone) return;
-  if (mark) remember();
+  if (sameSpot(a, selA, mark) && sameSpot(b, selB, mark) && !selGone) return;
+  if (mark) remember(undefined, hand);
   selGone = false;
   selA = a;
   selB = b;
@@ -6686,7 +6765,7 @@ function pointNext(o, at, floor) {
   return k - at;
 }
 
-function setOut(o, mark = true) {
+function setOut(o, mark = true, hand = null) {
   const moving = mark && onRawPlayhead(o);
   const put = o;
   o = onCounted(o);
@@ -6695,8 +6774,8 @@ function setOut(o, mark = true) {
   if (same && moving) b = selA;
   const raw = moving && b < outDur;
   const a = same ? b : selGone || b < selA ? 0 : selA;
-  if (a === selA && b === selB && !selGone) return;
-  if (mark) remember();
+  if (sameSpot(a, selA, mark) && sameSpot(b, selB, mark) && !selGone) return;
+  if (mark) remember(undefined, hand);
   selGone = false;
   selA = a;
   selB = b;
@@ -6714,9 +6793,11 @@ function setOut(o, mark = true) {
   if (mark) lookForHole();
 }
 
-/// Where OUT's picture is the last before a stretch with no pictures on a
-/// recording that keeps to a rate (a broadcast's dropout), and the picture
-/// after it: `{ src, at, next }`, in the recording's seconds.
+/// Where OUT's picture is the last before a dropout on a recording that keeps
+/// to a rate, and the picture after it: `{ src, at, next }`, in the
+/// recording's seconds. A dropout is no pictures for 0.2 s or less, or for
+/// longer with the sound gone as well; a still with its sound whole is none,
+/// and a cut in one ends where OUT is, sound and all.
 ///
 /// ✂ ended a frame past OUT there, inside the stretch, and the cutter puts
 /// what is on screen where a range opens: OUT's picture, just cut away, stood
@@ -6733,21 +6814,19 @@ async function lookForHole() {
   const at = outToSrc(selB);
   const from = outToSrc(selA);
   const step = rateStep();
-  // Not off another recording's pictures, an answer of its own included: the
-  // next row's walk can be back in the wait (`engineOn`).
-  const here = () => src === was && (engineOn === null || engineOn === was.path);
-  const shown = async (time) => (await invoke("preview", { time, width: 64 })).time;
   try {
-    let next = await shown(at + step);
-    if (!here()) return;
-    if (next <= at + step / 2) next = await pictureAfter(next);
-    // A picture with a repeated field is up for a frame and a half. One
-    // missing picture is a stretch too: the instant asked about is then as
-    // near the one after it, and either may answer.
-    if (next === null || !here() || next - at <= 1.6 * step) return;
-    let up = Infinity;
-    for (let s = 0; up > at + step / 2 && at - s > headTime(); s = s ? s * 2 : step) up = await shown(at - s);
-    if (here() && up >= from - step / 2 && Math.abs(outToSrc(selB) - at) < 1e-6) holeAfter = { src: was, at, next };
+    // The engine's own rule, the one a run and the command line go by
+    // (`cuts_over_holes` in plan.rs): it hears whether the sound stopped too.
+    // Half a frame ahead of IN, which on a counted grid can be past its picture.
+    const [[, next]] = await invoke("cuts_over_holes", {
+      path: was.path,
+      cuts: [[from - step / 2, at + step]],
+      opened: true,
+    });
+    // Not off another recording's pictures: the next row's walk can be back
+    // in the wait (`engineOn`).
+    if (src !== was || (engineOn !== null && engineOn !== was.path)) return;
+    if (next > at + step + 1e-9 && Math.abs(outToSrc(selB) - at) < 1e-6) holeAfter = { src: was, at, next };
   } catch (e) {
     jlog(`lookForHole: ${e}`);
   }
@@ -7078,6 +7157,13 @@ async function saveMarks(kind, ask) {
   // row being left's. Ctrl+H then wrote the last recording's marks over the
   // new one's `.keyframe`, which its own open read back a moment later.
   if (!src || swapping) return;
+  // After a ✂ still asking the stage: Ctrl+Shift+H straight after a Del on a
+  // phone recording wrote the Trim line without that cut.
+  if (cutAsking()) {
+    const left = visitLeft();
+    await cutsLanded();
+    if (left()) return;
+  }
   // Nor before a first visit has read the files beside the recording: the
   // file about to be written is the one still owed to the timeline, and the
   // timeline does not hold its marks yet.
@@ -8214,7 +8300,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     // must not wait for its answer, as where a row switch gives up on one
     // (the `editor-open` handler).
     if (cutting) {
-      cutting = null;
+      letCutGo();
       cutSaid();
     }
     src = outline;
@@ -8971,7 +9057,9 @@ track.addEventListener("mousedown", (ev) => {
   const x = ev.offsetX;
   // No tabs are drawn for a selection a cut took away, so none can be taken
   // hold of: a press on the join is a seek like anywhere else.
-  const near = (t) => !selGone && Math.abs(timeToX(t, w) - x) < 8;
+  // Nor for one a ✂ is about to take, still asking the stage: moved under
+  // it, the ✂ dropped itself (`exactEnd`).
+  const near = (t) => !selGone && !cutAsking() && Math.abs(timeToX(t, w) - x) < 8;
   dragging = near(selA) ? "in" : near(selB) ? "out" : "seek";
   // Where the selection stood before the hand closed on the tab, so that the
   // whole drag is one step in the history rather than one per pointer event.
@@ -8983,7 +9071,9 @@ window.addEventListener("mousemove", (ev) => {
   if (!dragging || !src) return;
   const rect = track.getBoundingClientRect();
   const o = xToTime(ev.clientX - rect.left, rect.width);
-  if (dragging === "in") setIn(o, false);
+  // Not past the last picture: at the very end the selection is empty, and a
+  // Del before the stage had answered for the tab did nothing.
+  if (dragging === "in") setIn(Math.min(o, lastStop()), false);
   else if (dragging === "out") setOut(o, false);
   else {
     // Held to the last frame there is, as the keys and the wheel are: past it
@@ -9115,14 +9205,11 @@ el("prev-kf").addEventListener("click", () => showFrame(stepPoint(-1)));
 el("next-kf").addEventListener("click", () => showFrame(stepPoint(1)));
 el("goto-in").addEventListener("click", () => seekOut(selA));
 el("goto-out").addEventListener("click", () => seekOut(selB));
-el("set-in").addEventListener("click", () => setIn(playOut()));
-el("set-out").addEventListener("click", () => setOut(playOut()));
+el("set-in").addEventListener("click", () => putEnd(setIn));
+el("set-out").addEventListener("click", () => putEnd(setOut));
 el("prev-scene").addEventListener("click", () => toScene(-1));
 el("next-scene").addEventListener("click", () => toScene(1));
-el("add-key").addEventListener("click", () => {
-  const at = markSpot();
-  addKeyframes([at], at);
-});
+el("add-key").addEventListener("click", () => putMark(markSpot()));
 el("strip-step").addEventListener("change", (ev) => {
   // Hand the keyboard back, or the arrow keys would go on changing the
   // spacing instead of stepping through frames.
@@ -9132,6 +9219,11 @@ el("strip-step").addEventListener("change", (ev) => {
 });
 
 el("snap").addEventListener("click", () => {
+  const hand = byHand();
+  if (cutAsking()) behindCut(() => snapEnds(hand));
+  else snapEnds(hand);
+});
+function snapEnds(hand) {
   // Nothing selected is nothing to put on a point.
   if (!src || outDur <= 0 || selGone) return;
   // Access points are places in the recording, so the round trip through
@@ -9166,13 +9258,13 @@ el("snap").addEventListener("click", () => {
   if (from === selA && to === selB) return;
   // A step like any other press that moves IN or OUT: this one moves both,
   // and a button that cannot be undone is a button nobody presses twice.
-  remember();
+  remember(undefined, hand);
   selA = from;
   selB = to;
   updateReadouts();
   draw();
   scheduleStrip();
-});
+}
 
 /// One ✂ or 範囲外を削除 at a time while `selEndExact` asks the stage, and
 /// none at all if the selection or the cuts moved meanwhile.
@@ -9218,7 +9310,9 @@ async function exactEnd() {
 /// and a Del during a settle was taken for the recording's own marks: no undo
 /// step, and counted as what the row arrived with (`remember`). Handed in
 /// where the ✂ itself was queued (`askCut`).
-async function cutSelection(inner, hand = byHand()) {
+///
+/// `pressed` is `playheadMoves` when the ✂ was pressed, for `landed`.
+async function cutSelection(inner, hand = byHand(), pressed = playheadMoves) {
   // A second Del straight after the first. The selection went with the
   // material; what IN and OUT were collapsed onto is the join, and taking
   // that would take the frames after it, which nobody chose.
@@ -9230,14 +9324,14 @@ async function cutSelection(inner, hand = byHand()) {
   // here -- a second Ctrl+Del took the picture after the join as well.
   const had = cuts;
   if (src.variable && (!(await endsLanded(inner)) || selGone || cuts !== had)) return;
-  const a = inner ? selA + onePicture(selA) : atFirstPicture(selA) ? 0 : selA;
+  const a = inner ? onJoin(selA + onePicture(selA), true) : atFirstPicture(selA) ? 0 : onJoin(selA, true);
   const b = inner
-    ? Math.min(selB, Math.max(0, Math.min(outDur - frame(), lastOut())))
+    ? Math.min(onJoin(selB), Math.max(0, Math.min(outDur - frame(), lastOut())))
     : atLastPicture(selB)
       ? outDur
       : src.variable
         ? await exactEnd()
-        : selEndOver();
+        : onJoin(selEndOver());
   if (b === undefined) return;
   // A selection with nothing inside it -- two frames, or one. Taking the
   // inside out of that is taking nothing out.
@@ -9259,16 +9353,46 @@ async function cutSelection(inner, hand = byHand()) {
   selA = at;
   selB = clamp(at + frame(), 0, outDur);
   selGone = true;
-  seekOut(keptAt(put, at));
+  landed(pressed, () => seekOut(keptAt(put, at)));
   if (walked() && rawEdges.length) whileCutting(edgesLanded(), true);
+}
+
+/// An end of a ✂ beside a join (`srcToOut`), as the join. The picture after
+/// a cut is stored up to a tick from where the cut ends (59.94, 23.976, a
+/// millisecond clock), so a ✂ from the join on left those microseconds
+/// standing between the two cuts: a second join and a second mark on the
+/// same picture, and with OUT on the end a timeline with no picture on it
+/// where the ✂ is refused (`editor.cutAll`).
+///
+/// Within the cutter's slack for a key, or two of the clock's ticks: a fine
+/// one's can be the longer (59.94 on 1/15360, 119.88 on 90 kHz). Where a
+/// stretch begins to be taken (`opens`), up to a quarter of a picture past
+/// the join: no picture begins there but the one the join is on.
+function onJoin(o, opens = false) {
+  if (!src || src.variable) return o;
+  const slack = Math.max(2 * Math.min(src.time_base || 0, frame() / 12), frame() * 1e-3);
+  const past = opens ? Math.max(slack, frame() / 4) : slack;
+  const k = keeps.find((r) => o - r.at <= past && r.at - o <= slack);
+  return k ? k.at : o;
 }
 
 /// Where a hand put the playhead while a ✂ waited on the stage
 /// (`exactEnd`), in the recording's seconds, or null where none moved it:
 /// that is where the playhead stays once the cut lands, not on the join
-/// (or the head) the cut leaves it on. See `playheadMoves`.
+/// (or the head) the cut leaves it on. See `playheadMoves`. A step pressed and
+/// not taken yet (`stepDue`) has moved it too: it is taken from there.
 function movedTo(moves, from) {
-  return playheadMoves !== moves && Math.abs(playhead - from) > 1e-6 ? playhead : null;
+  return playheadMoves !== moves && (stepDue || Math.abs(playhead - from) > 1e-6) ? playhead : null;
+}
+
+/// `go`, which moves the playhead for a ✂, 取消 or やり直し pressed when
+/// `playheadMoves` stood at `pressed`. A step pressed after it and still
+/// waiting (`stepDue`) is not put down by that move, unless something else
+/// has moved the playhead since the step.
+function landed(pressed, go) {
+  const due = stepDue && pressed < stepDue.at && playheadMoves === stepDue.moves ? stepDue : null;
+  go();
+  if (due) due.moves = playheadMoves;
 }
 
 /// `put` (see `movedTo`) on the edited timeline, or `fallback` where there
@@ -9430,38 +9554,54 @@ async function cutsLanded() {
 /// Whether an input event is what is running now.
 const byHand = () => !!(window.event && window.event.isTrusted);
 
-/// How many 取消 / やり直し are queued behind a ✂ (`historyStep`).
+/// How many 取消 / やり直し, I and O are queued behind a ✂ (`behindCut`).
 let stepsQueued = 0;
+/// Counts the times `letCutGo` was called, so that what was queued before one
+/// does not count itself off after it.
+let cutsLeft = 0;
 
-/// ✂ or 範囲外を削除 (`run`). At once, except behind a 取消 or やり直し that is
-/// itself waiting on a ✂ (`historyStep`): then after it, on the selection it
-/// puts back. Taken at once there, it found the first ✂ still asking and
-/// did nothing (`exactEnd`): Del, Ctrl+Z, Del and OK on a phone recording
-/// closed without the cut.
+/// Wait no longer for a ✂ the stage has not answered for: its row is left.
+/// What was queued behind it goes with it; still counted, it put every ✂ on
+/// the rows after behind whatever was landing there.
+function letCutGo() {
+  cutting = null;
+  stepsQueued = 0;
+  cutsLeft += 1;
+}
+
+/// ✂ or 範囲外を削除 (`run`). At once, except behind a 取消, やり直し, I or O
+/// that is itself waiting on a ✂ (`behindCut`): then after it, on the
+/// selection it leaves. Taken at once there, it found the first ✂ still
+/// asking and did nothing (`exactEnd`): Del, Ctrl+Z, Del and OK on a phone
+/// recording closed without the cut. And behind a ✂ still asking: Ctrl+Del,
+/// which has nothing to ask, went ahead of the Del before it, and the Del
+/// dropped itself.
 function askCut(run) {
   const hand = byHand();
-  if (!stepsQueued || !cutting) {
-    whileCutting(run(hand));
+  const pressed = playheadMoves;
+  if (!cutting || (!stepsQueued && !cutAsking())) {
+    whileCutting(run(hand, pressed));
     return;
   }
   const was = src;
-  whileCutting(cutting.catch(() => {}).then(() => (src === was && !leaving ? run(hand) : undefined)));
+  whileCutting(cutting.catch(() => {}).then(() => (src === was && !leaving ? run(hand, pressed) : undefined)));
 }
 
-el("cut-range").addEventListener("click", () => askCut((hand) => cutSelection(false, hand)));
-el("cut-outside").addEventListener("click", () => askCut((hand) => cutOutside(hand)));
-async function cutOutside(hand = byHand()) {
+el("cut-range").addEventListener("click", () => askCut((hand, pressed) => cutSelection(false, hand, pressed)));
+el("cut-outside").addEventListener("click", () => askCut((hand, pressed) => cutOutside(hand, pressed)));
+async function cutOutside(hand = byHand(), pressed = playheadMoves) {
   if (!src || selB < selA || selGone) return;
   const moves = playheadMoves;
   const from = playhead;
   // As in `cutSelection`: a ✂ waiting on the same answer goes first.
   const had = cuts;
   if (src.variable && (!(await endsLanded(false)) || selGone || cuts !== had)) return;
-  const end = src.variable ? await exactEnd() : selEnd();
+  const end = src.variable ? await exactEnd() : onJoin(selEnd(), true);
   if (end === undefined) return;
+  const a = onJoin(selA);
   const put = movedTo(moves, from);
   const keep = outRangeToSrc(selA, selB);
-  const next = cuts.concat(outRangeToSrc(0, selA)).concat(outRangeToSrc(end, outDur));
+  const next = cuts.concat(outRangeToSrc(0, a)).concat(outRangeToSrc(end, outDur));
   // The whole recording selected: nothing lies outside it. Taken as a cut,
   // that was a step 取消 took back to the same timeline, and it emptied the
   // redo list -- as 全削除 with nothing to clear did.
@@ -9473,7 +9613,7 @@ async function cutOutside(hand = byHand()) {
   selA = 0;
   selB = outDur;
   selGone = true;
-  seekOut(keptAt(put, 0));
+  landed(pressed, () => seekOut(keptAt(put, 0)));
   if (walked() && rawEdges.length) whileCutting(edgesLanded(), true);
   jlog(`cut outside, kept ${JSON.stringify(keep)}`);
 }
@@ -9491,23 +9631,69 @@ async function cutOutside(hand = byHand()) {
 /// the step was the edit before the cut all the same -- three presses took
 /// back the cut before it -- and the ✂ then dropped itself.
 function historyStep(back) {
-  const go = () => (back ? stepHistory(past, undone) : stepHistory(undone, past));
-  if (!cutting) {
-    go();
+  const pressed = playheadMoves;
+  const go = () => landed(pressed, () => (back ? stepHistory(past, undone) : stepHistory(undone, past)));
+  if (cutting) behindCut(go);
+  else go();
+}
+
+/// Whether a ✂ made on a variable-rate recording has yet to land: only there
+/// does one wait on the stage (`exactEnd`).
+const cutAsking = () => cutting !== null && !!src && src.variable;
+
+/// I and O: `set` is `setIn` or `setOut`. Behind a ✂ that has yet to land,
+/// on the picture the playhead is on now. Put down at once, the end moved the
+/// selection the ✂ was asking about, and the ✂ dropped itself without a word:
+/// O, Del and I on the next place within the second a held picture or a 4K
+/// clip takes to answer left the cut unmade.
+function putEnd(set) {
+  if (!cutAsking()) {
+    set(playOut());
     return;
   }
+  const at = playhead;
+  // Whose it is, as `remember` asks: after the wait nothing says so.
+  const hand = byHand();
+  behindCut(() => set(Math.min(srcToOutSeam(at), lastStop()), true, hand));
+}
+
+/// `go` once every ✂ and step waiting now is over, unless the row has changed
+/// by then.
+function behindCut(go) {
   const was = src;
+  const left = cutsLeft;
   stepsQueued += 1;
   whileCutting(
     cutting.catch(() => {}).then(() => {
-      stepsQueued -= 1;
+      if (left === cutsLeft) stepsQueued -= 1;
       if (src === was && !leaving) go();
     }),
   );
 }
 el("undo-cut").addEventListener("click", () => historyStep(true));
 el("redo-cut").addEventListener("click", () => historyStep(false));
+// Behind a ✂ still asking the stage and what waits on it (`behindCut`), as
+// they were pressed first: at once, the ✂ then found nothing selected and was
+// neither made nor a step 取消 could go back to, and a 取消 waiting took the
+// clearing back.
 el("clear-all").addEventListener("click", () => {
+  const hand = byHand();
+  if (!cutAsking()) {
+    clearAll(hand);
+    return;
+  }
+  const due = { src };
+  clearDue = due;
+  behindCut(() => {
+    if (clearDue === due) clearDue = null;
+    clearAll(hand);
+  });
+});
+/// The last 全消去 waiting on a ✂ and the recording it is on, or null: a mark
+/// put down meanwhile goes behind it (`putMark`).
+let clearDue = null;
+const clearWaits = () => clearDue !== null && clearDue.src === src && cutAsking();
+function clearAll(hand) {
   if (!src) return;
   // Nothing to clear is not a step: taken as one, it emptied the redo list
   // and left 取消 with a press that did nothing.
@@ -9518,7 +9704,7 @@ el("clear-all").addEventListener("click", () => {
   if (playing) stopPlay();
   // The one button in the row that used to be a one-way door: it emptied the
   // history along with everything else. It is a step like any other now.
-  remember();
+  remember(undefined, hand);
   cuts = [];
   keyframes = [];
   activeKey = null;
@@ -9534,7 +9720,7 @@ el("clear-all").addEventListener("click", () => {
   stripCache = null;
   scheduleStrip();
   schedulePlan();
-});
+}
 
 /// Whether a held arrow key's repeat is worth acting on.
 ///
@@ -9751,7 +9937,7 @@ window.addEventListener("keydown", (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key === "Delete") {
     ev.preventDefault();
     if (playing) stopPlay();
-    askCut((hand) => cutSelection(true, hand));
+    askCut((hand, pressed) => cutSelection(true, hand, pressed));
     return;
   }
   // The mark files: H writes one, L reads one, and the modifier picks which
@@ -9889,7 +10075,7 @@ window.addEventListener("keydown", (ev) => {
   }
   if (ev.key === "Delete") {
     ev.preventDefault();
-    askCut((hand) => cutSelection(false, hand));
+    askCut((hand, pressed) => cutSelection(false, hand, pressed));
     return;
   }
   if (ev.key === "Insert") {
@@ -9907,16 +10093,13 @@ window.addEventListener("keydown", (ev) => {
   // Two spellings of each end of the selection: I and O are the reference
   // tool's, [ and ] are the pair the brackets are drawn as on the buttons and
   // the keys the hand finds without looking.
-  if (key === "i" || key === "[") setIn(playOut());
-  if (key === "o" || key === "]") setOut(playOut());
+  if (key === "i" || key === "[") putEnd(setIn);
+  if (key === "o" || key === "]") putEnd(setOut);
   if (key === "k") {
     // Beside a mark already on this picture, that mark rather than another.
-    const on = markOnPlayhead();
+    const on = clearWaits() ? undefined : markOnPlayhead();
     if (on !== undefined && Math.abs(on - playhead) >= endHalf()) addKeyframes([], on);
-    else {
-      const at = markSpot();
-      addKeyframes([at], at);
-    }
+    else putMark(markSpot());
   }
   // Shift+P saves the frame as a picture file; P alone makes it the cover.
   if (key === "p" && src) {
@@ -11444,7 +11627,7 @@ if (listen) {
       // on the row coming up (`exactEnd`). Still waited on, OK on that row
       // did nothing until it came and the cross waited its 10 s again.
       // OK pressed on the row being left holds on to it by itself.
-      cutting = null;
+      letCutGo();
       cutSaid();
       // The row on screen itself, asked for again while another's open hung
       // (`showingLeft`): what the list sent with it is from before that ✂,
@@ -11504,7 +11687,7 @@ if (listen) {
       // the same 10 s: let go of as a ✂ is above, or the row coming up
       // waited for them once more.
       if (cutting) {
-        cutting = null;
+        letCutGo();
         cutSaid();
       }
     }

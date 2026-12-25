@@ -441,13 +441,19 @@ fn writable(dir: &Path) -> Result<(), String> {
 /// the same update as ready at every start. Asked by making something in it.
 ///
 /// Nor can one that is a mount point of its own be renamed, by anybody, nor
-/// an image that is one be replaced: offered and refused the same way.
+/// an image that is one be replaced: offered and refused the same way. And
+/// not one with something mounted inside it (the user's disk or share on a
+/// folder kept there): that goes along with the folder put aside and cannot
+/// be moved back out of it.
 fn swappable(k: &Kind) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if let Kind::LinuxTar { root: at } | Kind::AppImage { image: at } = k {
         const EBUSY: i32 = 16;
         if mounted_on(at) {
             return Err(unwritable(at, &std::io::Error::from_raw_os_error(EBUSY)));
+        }
+        if let Some(inner) = mounted_in(at) {
+            return Err(unwritable(&inner, &std::io::Error::from_raw_os_error(EBUSY)));
         }
     }
     match k {
@@ -475,6 +481,37 @@ fn mounted_on(at: &Path) -> bool {
         (Some(own), Some(above)) => own != above,
         _ => false,
     }
+}
+
+/// What is mounted inside `root`, where anything is.
+#[cfg(target_os = "linux")]
+fn mounted_in(root: &Path) -> Option<PathBuf> {
+    inside(&std::fs::read("/proc/self/mountinfo").ok()?, root)
+}
+
+/// The first mount point inside `root` that `mountinfo` lists: the fifth
+/// field of a line, a space, tab, newline or backslash in it written as three
+/// octal digits.
+#[cfg(target_os = "linux")]
+fn inside(mountinfo: &[u8], root: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    mountinfo.split(|b| *b == b'\n').find_map(|line| {
+        let field = line.split(|b| *b == b' ').nth(4)?;
+        let mut name = Vec::with_capacity(field.len());
+        let mut at = 0;
+        while at < field.len() {
+            let octal = field.get(at + 1..at + 4).filter(|o| field[at] == b'\\' && o.iter().all(|c| (b'0'..=b'7').contains(c)));
+            if let Some(o) = octal {
+                name.push(o.iter().fold(0u8, |n, c| n.wrapping_mul(8).wrapping_add(c - b'0')));
+                at += 4;
+            } else {
+                name.push(field[at]);
+                at += 1;
+            }
+        }
+        let point = PathBuf::from(std::ffi::OsString::from_vec(name));
+        (point != root && point.starts_with(root)).then_some(point)
+    })
 }
 
 /// Whether `path` was last written more than `secs` ago: a fetch or an
@@ -1092,6 +1129,9 @@ pub fn on_exit() {
             // cleared `new` since it was made.
             let left = if tree_in_use(root) {
                 Some("another SmartCut runs out of the folder; left for later".to_string())
+            } else if let Err(e) = swappable(kind()) {
+                // As it is now: a disk may have been mounted in it since.
+                Some(e)
             } else if !is_tree(kind(), &staged.path) {
                 Some(format!("{} is not a whole SmartCut; not put in place", staged.path.display()))
             } else {
@@ -1735,7 +1775,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-upd-p-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!mounted_on(&dir) && !mounted_on(&dir.join("gone")));
+        assert!(mounted_in(&dir).is_none());
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_inside_the_folder_is_seen() {
+        let list = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+                    40 22 8:17 / /home/a/Smart\\040Cut/out\\134x rw shared:5 - ext4 /dev/sdb1 rw\n\
+                    41 22 8:18 / /home/a/日本 rw - ext4 /dev/sdc1 rw\n";
+        let of = |root: &str| inside(list.as_bytes(), Path::new(root));
+        assert_eq!(of("/home/a/Smart Cut"), Some(PathBuf::from("/home/a/Smart Cut/out\\x")));
+        // The folder's own mount is `mounted_on`'s, and a longer name is not inside.
+        assert_eq!(of("/home/a/日本"), None);
+        assert_eq!(of("/home/a/Smart"), None);
+        assert!(inside(b"", Path::new("/")).is_none());
     }
 
     #[test]

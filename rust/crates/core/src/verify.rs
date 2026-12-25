@@ -894,7 +894,27 @@ pub fn check_placed(
         .iter()
         .map(|s| ictx.stream(s.0).is_some_and(|st| st.parameters().id() == ff::codec::Id::ALAC))
         .collect();
+    // **And linear PCM in a `.mov` or `.mp4`, which cannot hold a hole**: its
+    // samples are of one length each, end to end, whatever their packets
+    // said. What the track lacks is silence there, or everything after it is
+    // early: a clip of 6 s with 5.4 s of sound joined to itself played its
+    // second half 0.6 s early, and was called OK as short by those 0.6 s.
+    let unbroken: Vec<bool> = sounds
+        .iter()
+        .map(|s| mp4_out && ictx.stream(s.0).is_some_and(|st| st.parameters().id().name().starts_with("pcm_")))
+        .collect();
     let avi_out = crate::input::is_avi(&ictx);
+    // **VC-1 in a `.mkv` keeps decoding times only.** What libavformat makes
+    // of them as presentation times is missing or behind for all but the B
+    // pictures, so nothing can put this output's pictures in the order they
+    // are shown over a hole, and ones only behind read as a hole: right cuts
+    // of a disc's film with none in it were "3 of 113 copied frames differ"
+    // MISMATCH. So they are taken as the decoder hands them, and the source's
+    // too where the cut copied them; what it re-encoded it wrote in order.
+    let decoding_times = ictx.format().name().contains("matroska")
+        && video
+            .and_then(|i| ictx.stream(i))
+            .is_some_and(|s| s.parameters().id() == ff::codec::Id::VC1);
     let v_tb = video.and_then(|i| ictx.stream(i)).map(|s| f64::from(s.time_base())).unwrap_or(0.0);
     // A frame of the output, by its own rate.
     let a_frame = 1.0 / frame_rate(&ictx, video, fps);
@@ -1146,7 +1166,13 @@ pub fn check_placed(
                         };
                         tx.send(seen).is_ok()
                     };
-                    crate::preview::pictures_in(src, *a, to, *head, mended, |t, frame| {
+                    // A range with no plan is all copy, as far as is known.
+                    let planned = head.is_some() || !copies.is_empty();
+                    let as_decoded = |t: f64| {
+                        decoding_times
+                            && (!planned || copies.iter().any(|&(s, e)| t >= s - 1e-4 && t < e - 1e-4))
+                    };
+                    crate::preview::pictures_in(src, *a, to, *head, mended, as_decoded, |t, frame| {
                         let (handed, going) = stops.push(t, || frame.clone());
                         for (t, kept) in handed {
                             if !hand(t, kept.as_ref().unwrap_or(frame)) {
@@ -1162,6 +1188,13 @@ pub fn check_placed(
                                 gone = true;
                                 break;
                             }
+                        }
+                    }
+                    // And the one picture an edit list hides at the very end,
+                    // which a copy to the end of the file writes.
+                    if *to_the_end && !gone {
+                        if let Some((t, frame)) = hidden_last(src) {
+                            gone = !hand(t, &frame);
                         }
                     }
                     if gone || stop.load(Ordering::Relaxed) {
@@ -1525,6 +1558,16 @@ pub fn check_placed(
             }
         };
 
+        // The output's pictures in the order they are shown over a hole it
+        // was given with the recording, as the source side has them. By the
+        // recordings' own frame: the output's average is stretched by the
+        // hole itself, and beside a hole of four seconds a second one of a
+        // few pictures was put right on the source side alone.
+        let codec = video.and_then(|i| ictx.stream(i)).map_or(ff::codec::Id::None, |s| s.parameters().id());
+        let frame_of = |p: &Piece| p.src.video.frame_duration();
+        let least = pieces.iter().map(frame_of).filter(|f| f.is_finite() && *f > 0.0).fold(a_frame, f64::min);
+        let codec = if decoding_times { ff::codec::Id::None } else { codec };
+        let mut order = crate::preview::ShownOrder::new(codec, least);
         let mut packets = match &untimed {
             Some(u) => u.paired(ictx.read_packets(), video.unwrap_or(usize::MAX)),
             None => crate::cut::poc_seam::Paired::new(ictx.read_packets(), usize::MAX, false),
@@ -1562,7 +1605,14 @@ pub fn check_placed(
                 }
                 while dec.receive_frame(&mut frame).is_ok() {
                     let from_still = still && frame.pts() == packet.pts();
-                    on_picture(&frame, &mut report, from_still);
+                    let mut take = |_: f64, frame: &ff::frame::Video| {
+                        on_picture(frame, &mut report, from_still);
+                        true
+                    };
+                    match frame.pts().or_else(|| frame.timestamp()) {
+                        Some(p) => order.push(p as f64 * v_tb, &frame, &mut take),
+                        None => order.finish(&mut take) && take(0.0, &frame),
+                    };
                 }
             } else if let Some(k) = sounds.iter().position(|s| s.0 == i) {
                 let s = &mut sounds[k];
@@ -1636,9 +1686,17 @@ pub fn check_placed(
         drop(packets);
         if let Some(dec) = decoder.as_mut() {
             let _ = dec.send_eof();
+            let mut take = |_: f64, frame: &ff::frame::Video| {
+                on_picture(frame, &mut report, false);
+                true
+            };
             while dec.receive_frame(&mut frame).is_ok() {
-                on_picture(&frame, &mut report, false);
+                match frame.pts().or_else(|| frame.timestamp()) {
+                    Some(p) => order.push(p as f64 * v_tb, &frame, &mut take),
+                    None => order.finish(&mut take) && take(0.0, &frame),
+                };
             }
+            order.finish(&mut take);
         }
         for s in sounds.iter_mut() {
             let Some(dec) = s.1.as_mut() else { continue };
@@ -1974,6 +2032,7 @@ pub fn check_placed(
                         .max(longest.get(k).copied().unwrap_or(0.0) * if opus.get(k) == Some(&true) { 1.5 } else { 1.0 })
                         .max(grain);
                     let short = (pictures - sound - late).max(0.0);
+                    let elsewhere = if unbroken.get(k) == Some(&true) { 0.0 } else { short };
                     let timed = rising.get(k).is_some_and(|r| r.0);
                     let head = heard.first().zip(held.first()).filter(|(p, _)| timed && own(p)).and_then(|(_, h)| {
                         let (lo, hi) = h.head.get(at).copied().flatten()?;
@@ -1999,6 +2058,7 @@ pub fn check_placed(
                     let tail = || {
                         let (_, h) = heard.last().zip(held.last()).filter(|(p, _)| timed && own(p) && !varies)?;
                         let e = h.tail.get(at).copied().flatten()?;
+                        let elsewhere = before_the_end(elsewhere, e);
                         pictures_begin?;
                         let lag = s.4? - pictures_end?;
                         // **Late by as much as the recording holds its last
@@ -2013,8 +2073,8 @@ pub fn check_placed(
                         let up = e + h.last_held;
                         if lag > up + slack + half {
                             Some(lag - up)
-                        } else if lag < e - short - h.rest - slack {
-                            Some(lag - e + short + h.rest)
+                        } else if lag < e - elsewhere - h.rest - slack {
+                            Some(lag - e + elsewhere + h.rest)
                         } else {
                             None
                         }
@@ -2229,6 +2289,15 @@ fn rest_of_the_last(last_at: f64, last_end: f64, b: f64, end: f64, least: f64) -
     } else {
         0.0
     }
+}
+
+/// What a track lacks other than at its end: of `short` seconds in all, less
+/// where it stops in front of the last picture's end (`tail`, below nought),
+/// which its own end is held to already. Allowed twice, a right cut of an
+/// `ffmpeg -t -c copy` file, whose sound stops 0.17 s before its last picture
+/// does, was still OK with the last 0.2 s of that sound taken off.
+fn before_the_end(short: f64, tail: f64) -> f64 {
+    (short + tail.min(0.0)).max(0.0)
 }
 
 /// Whether an output `seconds` long, of recordings whose pictures run
@@ -2584,6 +2653,59 @@ fn decoded_after(src: &Source, t: f64, before: f64) -> Option<Vec<f64>> {
     met.then_some(after)
 }
 
+/// The recording's last picture where its edit list hides that one and no
+/// other at the end: left out of [`Source::edits`], it is copied with the
+/// rest of the file, and the decoder drops it here for the mark its packet
+/// carries. An `.mp4` whose list ended 1 ms short of its last picture read
+/// "203 written, 202 expected" MISMATCH on every right cut that ran to its
+/// end. `None` for every other recording.
+fn hidden_last(src: &Source) -> Option<(f64, ff::frame::Video)> {
+    use ff::packet::Mut;
+    if !src.edits.is_empty() || !src.joins.is_empty() {
+        return None;
+    }
+    let video = src.video.stream_index;
+    let mut ictx = crate::input::demux(&src.input.url).ok()?;
+    let name = ictx.format().name().to_string();
+    if !(name.contains("mp4") || name.contains("mov")) {
+        return None;
+    }
+    crate::input::keep_only(&mut ictx, &[video]);
+    let stream = ictx.stream(video)?;
+    let (tb, params) = (f64::from(stream.time_base()), stream.parameters());
+    let target = ((src.points.last()?.time + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64;
+    ictx.seek(target, ..target).ok()?;
+    let (mut last, mut hidden) = (i64::MIN, false);
+    for (_, packet) in ictx.read_packets().filter(|(s, _)| s.index() == video) {
+        if let Some(pts) = packet.pts().filter(|&q| q > last) {
+            (last, hidden) = (pts, crate::hidden_by_edit(&packet));
+        }
+    }
+    if !hidden {
+        return None;
+    }
+    ictx.seek(target, ..target).ok()?;
+    let mut decoder = crate::video_decoder(params).ok()?;
+    let mut frame = ff::frame::Video::empty();
+    let mut found = None;
+    let mut take = |decoder: &mut ff::decoder::Video| {
+        while decoder.receive_frame(&mut frame).is_ok() {
+            if frame.pts() == Some(last) {
+                found = Some(frame.clone());
+            }
+        }
+    };
+    for (_, mut packet) in ictx.read_packets().filter(|(s, _)| s.index() == video) {
+        // SAFETY: the packet is this loop's own.
+        unsafe { (*packet.as_mut_ptr()).flags &= !ff::ffi::AV_PKT_FLAG_DISCARD };
+        let _ = decoder.send_packet(&packet);
+        take(&mut decoder);
+    }
+    let _ = decoder.send_eof();
+    take(&mut decoder);
+    found.map(|f| (last as f64 * tb - src.start_time, f))
+}
+
 /// Time with no picture in it among pictures starting at `times`, sorted:
 /// what each gap is longer than two and a half frames by more than a frame.
 /// A picture shown for three fields comes a frame and a half after the one
@@ -2681,6 +2803,18 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) || !planned(a, b) {
             continue;
         }
+        // **Past the stated end where the cut copies to the end of the
+        // file**: an `ffmpeg -t -c copy` file ends on a P picture whose B
+        // pictures were left behind, and its length counts pictures, not
+        // where that one is shown. A range that ends at the length is copied
+        // with it, so it is held to it, as `--keep 4.77-100` always was:
+        // `--cut 2.13-4.77`, the same bytes, was "(0.428s ahead of the
+        // pictures)" OFF.
+        let b = if copied_to_the_end(src.duration, fd, p.plans, b) {
+            b + 100.0
+        } else {
+            run_on(src.duration, fd, p.plans, b)
+        };
         // From the head as it was opened, which loses nothing ahead of the
         // first key picture; elsewhere from a second before the access
         // point before the range. A seek goes by decode time, and on a B
@@ -2754,8 +2888,10 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // correct cut of an `.mp4` whose AAC paused for 2 s was called
         // "14.002s against 16.000s OFF". A sample of a track whose frame is
         // stated holds that one frame -- TrueHD's hold several, and stay as
-        // they say -- so one stated past four frames is held to one: a hole
-        // shorter than that is under any slack below.
+        // they say -- so one stated past one and a half is held to one, by
+        // the cut's own rule ([`crate::cut::Stated`]): past four alone, two or
+        // three frames of 128 ms lost where a range opens were sound the
+        // recording has, and a right cut was "0.234s behind the pictures" OFF.
         let mp4 = {
             let format = ictx.format();
             let name = format.name();
@@ -2768,10 +2904,11 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
             .map(|(a, &f)| {
                 mp4 && f > 0.0
                     && ictx.stream(a.stream_index).is_some_and(|s| {
-                        !matches!(s.parameters().id(), ff::codec::Id::TRUEHD | ff::codec::Id::MLP)
+                        !matches!(s.parameters().id(), ff::codec::Id::TRUEHD | ff::codec::Id::MLP | ff::codec::Id::VORBIS)
                     })
             })
             .collect();
+        let mut stated = vec![crate::cut::Stated::default(); tracks.len()];
         // **Nor where the frame is not stated, of a codec whose packets
         // state their own**: Opus, FLAC and ALAC in an `.mp4` state none, and
         // a correct cut of one whose sound paused for 2 s was called "13.993s
@@ -2913,7 +3050,12 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // range, which let a loss that size pass.
                 let d = packet.duration();
                 let length = (if d > 0 { d as f64 * tb } else { 0.0 }).max(frame[k]);
-                let length = if one_frame[k] && length > 4.0 * frame[k] { frame[k] } else { length };
+                let before = stated[k];
+                stated[k].saw(length);
+                let length = match before.frame_before_a_hole(length, frame[k]) {
+                    Some(one) if one_frame[k] => one,
+                    _ => length,
+                };
                 let length = match unstated[k].as_mut().and_then(|l| l.own(&packet)) {
                     Some(own) if length > own + 1.5 * tb => own,
                     _ => length,
@@ -3366,10 +3508,7 @@ fn opened_by_sets_in_force(
     let mut ictx = crate::input::demux(&src.input.url).ok()?;
     crate::input::keep_only(&mut ictx, &[video]);
     let record = crate::cut::record_sets_of(&ictx.stream(video)?.parameters());
-    // Stream index -1 with AVSEEK_FLAG_BYTE: the timestamp is a byte.
-    let seek = |ictx: &mut crate::input::Demux, to: u64| unsafe {
-        ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, to as i64, ff::ffi::AVSEEK_FLAG_BYTE) >= 0
-    };
+    let seek = |ictx: &mut crate::input::Demux, to: u64| crate::index::seek_byte(ictx, to as i64);
     if !seek(&mut ictx, at) {
         return None;
     }
@@ -3444,6 +3583,33 @@ fn opened_by_sets_in_force(
     let mut lent = src.clone();
     lent.points.retain(|p| p.time <= t0 || p.time > t1);
     Some(lent)
+}
+
+/// Whether the cut's range that ends at `b`, the end of the recording as its
+/// container states it, was copied to the end of the file, and so took every
+/// picture past `b` with it.
+fn copied_to_the_end(duration: f64, fd: f64, plans: &[crate::RangePlan], b: f64) -> bool {
+    duration > 0.0
+        && b >= duration - fd
+        && plans.iter().any(|q| {
+            q.t_out >= duration - fd
+                && q.segments
+                    .last()
+                    .is_some_and(|s| s.kind == crate::plan::SegmentKind::Copy && s.copy_until.is_none())
+        })
+}
+
+/// Where the range that ends at `b` is written to, where the planner ran its
+/// re-encoded tail on past the length the container states, to the end of the
+/// last picture (`past_the_stated_end` in [`crate::plan`]); `b` for any other.
+/// That far and no further, so that sound past the last picture is still
+/// told: held to the length, the right cut of an `ffmpeg -t -c copy` file read
+/// "ahead of the pictures" OFF.
+fn run_on(duration: f64, fd: f64, plans: &[crate::RangePlan], b: f64) -> f64 {
+    if duration <= 0.0 || b < duration - fd {
+        return b;
+    }
+    plans.iter().map(|q| q.t_out).filter(|&t| t > duration + 1e-6).fold(b, f64::max)
 }
 
 /// A piece's ranges as the cut writes them: less [`Source::unwritten`], the
@@ -3861,9 +4027,7 @@ fn seam_holes(
         .iter()
         .rfind(|p| p.pos >= 0 && (p.pos as u64) < j.at && p.time <= want);
     let placed = match landing {
-        Some(p) if src.byte_seekable => unsafe {
-            ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, p.pos, ff::ffi::AVSEEK_FLAG_BYTE) >= 0
-        },
+        Some(p) if src.byte_seekable => crate::index::seek_byte(&mut ictx, p.pos),
         _ => false,
     };
     if !placed {
@@ -4068,7 +4232,7 @@ fn frame_rate(ictx: &crate::input::Demux, video: Option<usize>, fallback: f64) -
 #[cfg(test)]
 mod tests {
     use super::{
-        closest, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, rest_of_the_last, silence_holds,
+        before_the_end, closest, copied_to_the_end, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, rest_of_the_last, run_on, silence_holds,
         unstated_length, Held, Kept, Report, Sound, Stops,
     };
 
@@ -4473,6 +4637,38 @@ mod tests {
         (held.outlasted, held.tail) = (4.0, vec![Some(4.0)]);
         held.hold_on();
         assert_eq!((held.pictures, held.sound[0], held.over[0], held.tail[0]), (14.0, 13.5, 0.0, Some(0.0)));
+    }
+
+    /// Only a range at the end of the recording, and only where its last
+    /// stretch is copied with no picture to stop at.
+    #[test]
+    fn a_copy_to_the_end_of_the_file_takes_what_lies_past_its_length() {
+        use crate::plan::{RangePlan, Segment, SegmentKind::*};
+        let ending = |t_out: f64, kind, copy_until| RangePlan {
+            t_in: 4.77,
+            t_out,
+            segments: vec![Segment { kind, start: 4.77, end: t_out, frames: 125, copy_until, seek_from: 0.0, retouch: None }],
+        };
+        let to_the_end = |plan: RangePlan, b: f64| copied_to_the_end(9.821, 0.04, &[plan], b);
+        assert!(to_the_end(ending(9.821, Copy, None), 9.821));
+        assert!(!to_the_end(ending(9.821, Copy, None), 9.0));
+        assert!(!to_the_end(ending(9.821, Copy, Some(9.6)), 9.821));
+        assert!(!to_the_end(ending(9.821, Reencode, None), 9.821));
+        assert!(!copied_to_the_end(9.821, 0.04, &[], 9.821));
+        // A re-encoded tail run on to the last picture: to there.
+        let ran = |t_out: f64, b: f64| run_on(9.821, 0.04, &[ending(t_out, Reencode, None)], b);
+        assert_eq!(ran(9.941, 9.821), 9.941);
+        assert_eq!(ran(9.941, 9.0), 9.0);
+        assert_eq!(ran(9.821, 9.821), 9.821);
+    }
+
+    /// Sound that stops before the last picture does is allowed for once.
+    #[test]
+    fn what_a_track_lacks_at_its_end_is_not_lacking_elsewhere() {
+        assert_eq!(before_the_end(0.172, -0.172), 0.0);
+        assert_eq!(before_the_end(0.5, -0.125), 0.375);
+        assert_eq!(before_the_end(0.5, 0.25), 0.5);
+        assert_eq!(before_the_end(0.0, -0.125), 0.0);
     }
 
     /// Time with no picture is what a gap runs past a frame, and only past

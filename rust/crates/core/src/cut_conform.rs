@@ -300,6 +300,7 @@ fn pictures_afresh(
         ctx.signalling
     };
 
+    let codec = params.id();
     let mut decoder = crate::video_decoder(params)?;
     // Which masters lay a reel's pictures at their own instants; see below.
     let own_instants = own_instants(into.video) && retouch.is_none();
@@ -657,13 +658,15 @@ fn pictures_afresh(
         }};
     }
 
-    macro_rules! feed {
-        () => {
-            let mut frame = ff::frame::Video::empty();
-            while decoder.receive_frame(&mut frame).is_ok() {
-                shown_any = true;
-                let Some(pts) = frame.pts() else { continue };
-                let t = pts as f64 * in_tb - src.start_time;
+    // Over a hole in the reel the last picture before it comes after the
+    // first B pictures past it: taken as it came, it was missing from the
+    // hole, which the picture before it stood over, and was shown past it in
+    // their place. As the cut's own re-encode: [`crate::preview::ShownOrder`].
+    let mut shown_order = crate::preview::ShownOrder::new(codec, src.video.frame_duration());
+
+    macro_rules! take_shown {
+        ($ready:expr) => {
+            for (t, frame) in $ready {
                 if t >= until {
                     past_end = true;
                     break;
@@ -685,6 +688,19 @@ fn pictures_afresh(
                 }
                 held = Some(shaped);
                 held_at = t;
+            }
+        };
+    }
+
+    macro_rules! feed {
+        () => {
+            let mut frame = ff::frame::Video::empty();
+            while !past_end && decoder.receive_frame(&mut frame).is_ok() {
+                shown_any = true;
+                let Some(pts) = frame.pts() else { continue };
+                let t = pts as f64 * in_tb - src.start_time;
+                let own = std::mem::replace(&mut frame, ff::frame::Video::empty());
+                take_shown!(shown_order.ready(t, own));
             }
         };
     }
@@ -898,6 +914,9 @@ fn pictures_afresh(
         // the macro sets here goes nowhere, and saying so keeps the macro
         // one macro rather than two.
         feed!();
+        if !past_end {
+            take_shown!(shown_order.rest());
+        }
         let _ = (past_end, shown_any);
     }
     // And the last picture stands until the range's own end.
@@ -1286,6 +1305,10 @@ struct FarSide<'s> {
     /// the pictures' times read before it (the last first), and the last
     /// one's decode time.
     queue: std::collections::VecDeque<ff::Packet>,
+    /// The picture before a hole goes before the ones past it, as in
+    /// [`pictures_afresh`]; and the pictures so put in order, still to go on.
+    shown_order: crate::preview::ShownOrder,
+    ready: std::collections::VecDeque<(f64, ff::frame::Video)>,
     recent: std::collections::VecDeque<f64>,
     last_dts: Option<f64>,
 }
@@ -1304,6 +1327,7 @@ impl<'s> FarSide<'s> {
         // [`crate::preview::Untimed::knowing`].
         let untimed = crate::preview::Untimed::knowing(&src.video, &params);
         let leading_b = crate::cut::Mpeg4LeadingB::new(&params);
+        let shown_order = crate::preview::ShownOrder::new(params.id(), src.video.frame_duration());
         let decoder = crate::video_decoder(params)?;
         // Back a little, because the picture wanted at the crossing's first
         // instant is the one standing there, and it may have been coded
@@ -1340,6 +1364,8 @@ impl<'s> FarSide<'s> {
             shown: false,
             leading_b,
             queue: Default::default(),
+            shown_order,
+            ready: Default::default(),
             recent: Default::default(),
             last_dts: None,
         })
@@ -1426,11 +1452,16 @@ impl<'s> FarSide<'s> {
     fn pull(&mut self, into: &Shaped) -> Result<Option<(f64, ff::frame::Video)>> {
         let mut frame = ff::frame::Video::empty();
         loop {
+            if let Some((t, frame)) = self.ready.pop_front() {
+                return Ok(Some((t, reshape(&frame, self.src, into, &mut self.rescale)?)));
+            }
             if self.decoder.receive_frame(&mut frame).is_ok() {
                 self.shown = true;
                 let Some(pts) = frame.pts() else { continue };
                 let t = pts as f64 * self.in_tb - self.start_time;
-                return Ok(Some((t, reshape(&frame, self.src, into, &mut self.rescale)?)));
+                let own = std::mem::replace(&mut frame, ff::frame::Video::empty());
+                self.ready.extend(self.shown_order.ready(t, own));
+                continue;
             }
             let (read, ended) = match self.queue.pop_front() {
                 Some(packet) => (Some((self.ist, packet)), Ok(())),
@@ -1462,7 +1493,11 @@ impl<'s> FarSide<'s> {
                     self.decoder.send_eof()?;
                     continue;
                 }
-                return Ok(None);
+                self.ready.extend(self.shown_order.rest());
+                if self.ready.is_empty() {
+                    return Ok(None);
+                }
+                continue;
             };
             self.in_force.see(&packet);
             // As in [`pictures_afresh`].

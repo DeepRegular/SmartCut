@@ -1090,6 +1090,10 @@ const CATALOG = {
     "out.summaryUnread": "　読み込みが終わっていない {n} 本（{names}）は出力していません",
     "out.unread":
       "まだ読み込みが終わっていないクリップは、今回の出力に入りません: {names}。入れるには、読み込みが終わってから、もう一度出力してください",
+    // Rows whose recording would not open as the list read it.
+    "out.unopened":
+      "読み込めなかったクリップは、今回の出力に入りません: {names}。ファイルが元の場所にあれば、一覧でダブルクリックすると読み込み直せます",
+    "out.summaryUnopened": "　読み込めなかった {n} 本（{names}）は出力していません",
     "out.summaryFailed": "　失敗 {n} 本",
     "out.summaryAborted": "　（中止されました）",
     "notify.outTitle": "SmartCut: 出力が終わりました",
@@ -1600,7 +1604,7 @@ const CATALOG = {
     // .aac / .dts): the gaps where packets were lost are closed up, so the
     // sound after each comes early. A .mka or a re-encode keeps them.
     "engine.gapsClosed":
-      "注意: {path} には音声の途切れ（パケットが欠けた箇所）を無音のまま残す仕組みがないため、範囲内の途切れ（合計 {secs} 秒）を詰めて書き出しました。" +
+      "注意: {path} には音声の途切れを無音のまま残す仕組みがないため、範囲内の途切れ（合計 {secs} 秒）を詰めて書き出しました。" +
       "途切れより後ろの音声は、その分だけ早く鳴ります。.mka で出力するか、音声を再エンコードすれば、途切れは無音として残ります。",
     // A clip of a sound-only join that carries no sound.
     "engine.noSoundJoined": "注意: {path} には音声がないので、結合した音声ファイルには入っていません",
@@ -1618,10 +1622,72 @@ const CATALOG = {
     "engine.sys.denied": "アクセスする権限がありません",
     "engine.sys.io": "読み書き中にエラーが起きました",
     "engine.sys.invalid": "壊れているか、対応していない形式です",
+    "engine.sys.tooLarge": "このドライブに書き込める 1 ファイルの大きさの上限を超えました。FAT32 の上限は 4 GB です",
+    "engine.sys.readOnly": "読み取り専用のドライブです",
+    "engine.sys.nameLong": "名前が長すぎます",
+    "engine.sys.isDir": "同じ名前のフォルダーがあります",
+    "engine.sys.notDir": "フォルダーがあるはずの場所に、ファイルがあります",
+    "engine.sys.exists": "同じ名前のファイルかフォルダーがあります",
+    "engine.sys.notAllowed": "許可されていない操作です",
+    "engine.sys.quota": "使用できるディスク容量の上限に達しました",
+    "engine.sys.away": "ドライブかネットワークの共有につながりません",
+    "engine.sys.memory": "メモリが足りません",
+    "engine.sys.busy": "ほかのプログラムが使用中です",
+    "engine.fileFailed": "{path}: {e}",
+    // The reason after a sentence that can come without one.
+    "engine.cause": "（{e}）",
+    "engine.making": "フォルダー {path} を作成できません{because}",
+    "engine.writing": "{path} に書き込めません{because}",
+    "engine.reading": "{path} を読み込めません{because}",
+    "engine.removing": "{path} を削除できません{because}",
+    "engine.openingBare": "{path} を開けません",
+    // A division refused.
+    "engine.divide.nothing": "カット後に残る部分がほとんどないので、分割できません",
+    "engine.divide.least": "2 本以上に分割してください",
+    "engine.divide.most": "分割できるのは {n} 本までです",
+    "engine.divide.frame": "{n} 本に分割すると、1 本が 1 フレームより短くなります",
+    "engine.divide.second": "1 本の長さは 1 秒以上にしてください",
+    "engine.divide.lengthMany": "その長さでは {n} 本を超えてしまいます。もっと長くしてください",
+    "engine.divide.weight": "録画のビットレートが分からないので、サイズでは分割できません",
+    "engine.divide.sizeSmall": "そのサイズでは 1 本が 1 秒より短くなります。もっと大きくしてください",
+    "engine.divide.sizeMany": "そのサイズでは {n} 本を超えてしまいます。もっと大きくしてください",
+    // The disc of recordings, and the image made of it.
+    "engine.bdav.notIndexed":
+      "録画 {clip} の管理情報を作成できなかったので、この録画とその後の録画をディスクから取り除きました{because}",
+    "engine.bdav.reserving": "ディスクに録画 {clip} の場所を用意できません{because}",
+    "engine.bdav.full": "{path} には、録画に付ける番号が残っていません",
+    "engine.bdav.fast":
+      "ビットレートが高すぎて、Blu-ray の録画（48 Mbit/s まで）として書き込めません",
+    "engine.bdav.kept": "{path} は削除せずに残しました。{why}",
+    "engine.bdav.keptOpen": "録画 {clip} に管理情報がまだありません。ほかの出力が書き込み中かもしれません",
+    "engine.bdav.keptOut": "イメージに入っていないファイルが {n} 個あります（{file} など）",
+    "engine.bdav.keptUnread": "イメージを読み込めませんでした{because}",
+    "engine.bdav.keptChanged":
+      "{file} が、イメージ {image} に今の内容で入っていません。イメージの作成中に、ほかの出力がディスクに書き込んだのかもしれません",
+    "engine.image.inside": "{path}: イメージの保存先が、元になるフォルダー {from} の中になっています",
+    "engine.image.there":
+      "{path} がすでにあり、{why}。上書きすると元のファイルが失われるので、別の場所に移すか、出力先のフォルダーを変えてください",
+    "engine.image.unread": "読み込めません（{e}）",
+    "engine.image.other": "録画ディスクのイメージではありません",
+    "engine.image.holds": "中の {file} が、今のディスク {dir} の内容と一致しません",
+    "engine.image.another": "{path}: ほかの出力がこのディスクのイメージを作成しています。終わってからもう一度作成してください",
+    "engine.image.nothing": "{path} には、ディスクに入れるものがありません",
+    "engine.image.tooBig": "2 層の BD-RE に収まらない大きさなので、書き換えできるディスクのイメージにはできません",
     "engine.cannotOpen": "{path}: 開けません（{e}）",
     "engine.noEncoder": "映像のエンコーダーを使えないので、再エンコードできません（{e}）",
     "engine.noAudioEncoder": "音声のエンコーダーを使えないので、再エンコードできません（{e}）",
     "engine.noAudioOut": "音声を再生するデバイスを開けません（{e}）",
+    "engine.noAudioDevice": "音声を再生するデバイスがありません",
+    "engine.audioStopped": "音声を再生するデバイスが使えなくなりました（{e}）",
+    "engine.stillKind": "フレームは .png・.jpg・.bmp のどれかで保存してください（{path}）",
+    "engine.noPictureAt": "{at} 秒にはピクチャがありません",
+    "engine.anotherOpened": "その間に別の録画が開かれました",
+    "engine.queueBusy": "ほかの SmartCut がバッチの一覧を使用中です。もう一度試してください",
+    "engine.listEmpty": "一覧が空なので、書き出すものがありません",
+    "engine.tsPrivate":
+      "{path} には {codec} の音声を入れられません（TS に入れると、どのプレーヤーでも再生できません）。拡張子を音声コーデックに合わせるか、.wav か .mka にしてください",
+    "engine.truehdAlone": "{path}: TrueHD の音声だけを書き出すときは、.mka か .thd にしてください",
+    "engine.aiffBig": "{path} は 4 GB を超えるので、AIFF では書き出せません。.wav か .caf にしてください",
     "engine.noEncoderFor": "再エンコードに必要な {codec} のエンコーダーが、この SmartCut に入っていません",
     "engine.writeFailed": "ファイルへの書き込みに失敗しました（{e}）",
     "engine.readFailed": "録画を最後まで読み取れませんでした（{e}）",
@@ -2739,6 +2805,10 @@ const CATALOG = {
     "out.summaryUnread": "   {n} not written, not read to the end yet ({names})",
     "out.unread":
       "Still being read, so not in this run: {names}. To have them in it, export again once they have been read",
+    // Rows whose recording would not open as the list read it.
+    "out.unopened":
+      "Could not be read, so not in this run: {names}. If the file is back in its place, double-click the clip in the list to read it again",
+    "out.summaryUnopened": "   {n} not written, could not be read ({names})",
     "out.summaryFailed": "   {n} failed",
     "out.openLog": "Open run log",
     "out.verifying": "Checking \"{name}\" against the recording, frame by frame…",
@@ -3232,7 +3302,7 @@ const CATALOG = {
     "engine.picturesSpanSoundOnly": "keeps no pictures of its own, only sound {c}-{d}",
     "engine.restampLeft": "note: the arrival times in {path} were left as written: {why}",
     "engine.gapsClosed":
-      "note: {path} cannot keep the gaps in the sound where packets of it are missing, so {secs}s of gaps inside the " +
+      "note: {path} cannot keep the gaps in the sound, so {secs}s of gaps inside the " +
       "ranges were closed up and the sound after each runs that much early. Written as .mka, or with the sound " +
       "re-encoded, the file keeps them.",
     "engine.noSoundJoined": "note: {path} has no sound, so its part of the join is left out of the audio file",
@@ -3249,10 +3319,74 @@ const CATALOG = {
     "engine.sys.denied": "Permission denied",
     "engine.sys.io": "Input/output error",
     "engine.sys.invalid": "Invalid data found when processing input",
+    "engine.sys.tooLarge": "File too large for this drive (FAT32 holds files up to 4 GB)",
+    "engine.sys.readOnly": "Read-only file system",
+    "engine.sys.nameLong": "File name too long",
+    "engine.sys.isDir": "Is a directory",
+    "engine.sys.notDir": "Not a directory",
+    "engine.sys.exists": "File exists",
+    "engine.sys.notAllowed": "Operation not permitted",
+    "engine.sys.quota": "Disk quota exceeded",
+    "engine.sys.away": "the drive or the network share does not answer",
+    "engine.sys.memory": "Cannot allocate memory",
+    "engine.sys.busy": "in use by another program",
+    "engine.fileFailed": "{path}: {e}",
+    // The reason after a sentence that can come without one.
+    "engine.cause": ": {e}",
+    "engine.making": "cannot make the folder {path}{because}",
+    "engine.writing": "cannot write {path}{because}",
+    "engine.reading": "cannot read {path}{because}",
+    "engine.removing": "cannot remove {path}{because}",
+    "engine.openingBare": "cannot open {path}",
+    // A division refused.
+    "engine.divide.nothing": "there is nothing left to divide",
+    "engine.divide.least": "divide into at least two parts",
+    "engine.divide.most": "divide into at most {n} parts",
+    "engine.divide.frame": "{n} parts would be less than a frame each",
+    "engine.divide.second": "a part must be at least a second long",
+    "engine.divide.lengthMany": "parts of that length would be more than {n}",
+    "engine.divide.weight": "how much the recording weighs is not known",
+    "engine.divide.sizeSmall": "a part of that size would be less than a second long",
+    "engine.divide.sizeMany": "parts of that size would be more than {n}",
+    // The disc of recordings, and the image made of it.
+    "engine.bdav.notIndexed":
+      "recording {clip} could not be indexed; it and any after it were taken off the disc{because}",
+    "engine.bdav.reserving": "cannot make room on the disc for recording {clip}{because}",
+    "engine.bdav.full": "{path} has no recording numbers left",
+    "engine.bdav.fast":
+      "the bit rate is too high to be written as a Blu-ray recording (48 Mbit/s at most)",
+    "engine.bdav.kept": "{path} is kept: {why}",
+    "engine.bdav.keptOpen": "recording {clip} in it has no index yet -- another run may still be writing it",
+    "engine.bdav.keptOut": "{n} file(s) in it are not in the image, {file} among them",
+    "engine.bdav.keptUnread": "its image could not be read{because}",
+    "engine.bdav.keptChanged":
+      "{file} in it is not in {image} as it is now -- another run may have written to the disc while the image was being made",
+    "engine.image.inside": "{path}: the image would be inside {from}, the folder it is made of",
+    "engine.image.there":
+      "{path} is already there and {why}: written over, it would be lost. Move it away, or write the disc into another folder",
+    "engine.image.unread": "cannot be read ({e})",
+    "engine.image.other": "is not an image of a disc of recordings",
+    "engine.image.holds": "holds {file}, which the disc in {dir} does not have as it is now",
+    "engine.image.another":
+      "{path}: another run is making an image of this disc there; make the image again once it has finished",
+    "engine.image.nothing": "{path}: there is nothing here to put on a disc",
+    "engine.image.tooBig":
+      "this is more than a dual-layer BD-RE holds, so it cannot be written as an overwritable disc",
     "engine.cannotOpen": "cannot open {path}: {e}",
     "engine.noEncoder": "cannot open encoder: {e}",
     "engine.noAudioEncoder": "cannot open the audio encoder: {e}",
     "engine.noAudioOut": "cannot open an audio device to play through: {e}",
+    "engine.noAudioDevice": "there is no audio device to play through",
+    "engine.audioStopped": "the audio output stopped: {e}",
+    "engine.stillKind": "a frame is saved as .png, .jpg or .bmp, not {path}",
+    "engine.noPictureAt": "no picture at {at}s",
+    "engine.anotherOpened": "another recording was opened in the meantime",
+    "engine.queueBusy": "another SmartCut is using the batch queue; try again",
+    "engine.listEmpty": "nothing to write: the list is empty",
+    "engine.tsPrivate":
+      "{path} cannot carry {codec} sound: no player reads it in a transport stream. Name the file for the codec, or .wav or .mka",
+    "engine.truehdAlone": "{path}: TrueHD sound on its own goes into a .mka or a .thd",
+    "engine.aiffBig": "{path} would be over 4 GB, which an AIFF file cannot state. Name it .wav or .caf instead",
     "engine.noEncoderFor": "no encoder for {codec}",
     "engine.writeFailed": "the file could not be written: {e}",
     "engine.readFailed": "the recording could not be read to the end ({e})",
@@ -3556,6 +3690,34 @@ function unlikeSaid(why) {
     .join(t("sep"));
 }
 
+/// What the system answers with, and libav, which hands its words on. Windows
+/// says these in its own language already.
+const SYS_SAID = {
+  noSpace: "No space left on device",
+  noFile: "No such file or directory",
+  denied: "Permission denied",
+  io: "Input/output error",
+  invalid: "Invalid data found when processing input",
+  tooLarge: "File too large",
+  readOnly: "Read-only file system",
+  nameLong: "File name too long",
+  isDir: "Is a directory",
+  notDir: "Not a directory",
+  exists: "File exists",
+  notAllowed: "Operation not permitted",
+  quota: "Disk quota exceeded",
+  away:
+    "Connection timed out|Host is down|No route to host|Network is unreachable|Stale file handle|" +
+    "Transport endpoint is not connected|No such device(?: or address)?",
+  memory: "Cannot allocate memory",
+  busy: "Device or resource busy|Text file busy",
+};
+const OS_ERROR = "(?: \\(os error \\d+\\))?";
+
+/// The reason a sentence of the backend's ends with, where it gave one: some
+/// of its calls hand over the outermost line alone.
+const cause = (e) => (e ? t("engine.cause", { e }) : "");
+
 /// The engine's refusals to open a recording, which are written in English
 /// on that side (`smartcut_core`), as the command line prints them, and
 /// reach a window as the text of an error: the row's line, or the `{e}` of a
@@ -3679,7 +3841,7 @@ const ENGINE = [
     (m) => ({ path: m[1], why: engineSays(m[2]) }),
   ],
   [
-    /^note: ([\s\S]*) cannot keep the gaps in the sound where packets of it are missing, so (\d+\.\d+)s of gaps inside the ranges were closed up and the sound after each runs that much early\. Written as \.mka, or with the sound re-encoded, the file keeps them\.$/,
+    /^note: ([\s\S]*) cannot keep the gaps in the sound, so (\d+\.\d+)s of gaps inside the ranges were closed up and the sound after each runs that much early\. Written as \.mka, or with the sound re-encoded, the file keeps them\.$/,
     "engine.gapsClosed",
     (m) => ({ path: m[1], secs: m[2] }),
   ],
@@ -3814,17 +3976,20 @@ const ENGINE = [
     }),
   ],
   // What the system or libav answers with, bare or inside another line's {e}.
-  [/^No space left on device(?: \(os error \d+\))?$/, "engine.sys.noSpace", () => ({})],
-  [/^No such file or directory(?: \(os error \d+\))?$/, "engine.sys.noFile", () => ({})],
-  [/^Permission denied(?: \(os error \d+\))?$/, "engine.sys.denied", () => ({})],
-  [/^Input\/output error(?: \(os error \d+\))?$/, "engine.sys.io", () => ({})],
-  [/^Invalid data found when processing input$/, "engine.sys.invalid", () => ({})],
+  ...Object.entries(SYS_SAID).map(([key, words]) => [
+    new RegExp(`^(?:${words})${OS_ERROR}$`),
+    `engine.sys.${key}`,
+    () => ({}),
+  ]),
   // The encoders and the sound device first: the last would take them for a
   // file's name.
   [/^(?:[\s\S]*: )?cannot open encoder: ([\s\S]*)$/, "engine.noEncoder", (m) => ({ e: m[1] })],
   [/^(?:[\s\S]*: )?no encoder for (\w+)$/, "engine.noEncoderFor", (m) => ({ codec: codecSaid(m[1]) })],
   [/^(?:[\s\S]*: )?cannot open audio encoder: ([\s\S]*)$/, "engine.noAudioEncoder", (m) => ({ e: m[1] })],
   [/^cannot open audio output for [^:]*: ([\s\S]*)$/, "engine.noAudioOut", (m) => ({ e: m[1] })],
+  [/^cannot start audio output: ([\s\S]*)$/, "engine.noAudioOut", (m) => ({ e: m[1] })],
+  [/^no audio output device$/, "engine.noAudioDevice", () => ({})],
+  [/^the audio output stopped: ([\s\S]*)$/, "engine.audioStopped", (m) => ({ e: m[1] })],
   [/^cannot open ([\s\S]*): ([^:]*)$/, "engine.cannotOpen", (m) => ({ path: m[1], e: m[2] })],
   // Handed over with its causes (`{e:#}`): what was being written, then why.
   [
@@ -3943,6 +4108,127 @@ const ENGINE = [
   [/^[\s\S]*: no playable playlist on this disc$/, "engine.disc.noPlaylist", () => ({})],
   [/^[\s\S]*: no playable title on this disc$/, "engine.disc.noTitle", () => ({})],
   [/^none of this disc's titles is laid out in one piece [\s\S]*$/, "engine.disc.notOnePiece", () => ({})],
+  // A division refused (divide.rs), in the box it was asked for in.
+  [/^there is nothing left to divide$/, "engine.divide.nothing", () => ({})],
+  [/^divide into at least two parts$/, "engine.divide.least", () => ({})],
+  [/^divide into at most (\d+) parts$/, "engine.divide.most", (m) => ({ n: m[1] })],
+  [/^(\d+) parts would be less than a frame each$/, "engine.divide.frame", (m) => ({ n: m[1] })],
+  [/^a part must be at least a second long$/, "engine.divide.second", () => ({})],
+  [/^parts of that length would be more than (\d+)$/, "engine.divide.lengthMany", (m) => ({ n: m[1] })],
+  [/^how much the recording weighs is not known$/, "engine.divide.weight", () => ({})],
+  [/^a part of that size would be less than a second long$/, "engine.divide.sizeSmall", () => ({})],
+  [/^parts of that size would be more than (\d+)$/, "engine.divide.sizeMany", (m) => ({ n: m[1] })],
+  // The disc of recordings (bdav.rs) and its image (udfw.rs).
+  [
+    /^recording (\d+) could not be indexed; it and any after it were taken off the disc(?:: ([\s\S]*))?$/,
+    "engine.bdav.notIndexed",
+    (m) => ({ clip: m[1], because: cause(m[2]) }),
+  ],
+  [
+    /^reserving recording (\d+)(?:: ([\s\S]*))?$/,
+    "engine.bdav.reserving",
+    (m) => ({ clip: m[1], because: cause(m[2]) }),
+  ],
+  [/^([\s\S]*) has no recording numbers left$/, "engine.bdav.full", (m) => ({ path: m[1] })],
+  [
+    /^(?:[\s\S]*: )?the stream is faster than a Blu-ray recording is written \(48 Mbit\/s\): [\s\S]* to fit$/,
+    "engine.bdav.fast",
+    () => ({}),
+  ],
+  [
+    /^([\s\S]*) is kept: recording (\d+) in it has no index yet -- another run may still be writing it$/,
+    "engine.bdav.kept",
+    (m) => ({ path: m[1], why: t("engine.bdav.keptOpen", { clip: m[2] }) }),
+  ],
+  [
+    /^([\s\S]*) is kept: (\d+) file\(s\) in it are not in the image, ([\s\S]*) among them$/,
+    "engine.bdav.kept",
+    (m) => ({ path: m[1], why: t("engine.bdav.keptOut", { n: m[2], file: m[3] }) }),
+  ],
+  [
+    /^([\s\S]*) is kept: its image could not be read(?:: ([\s\S]*))?$/,
+    "engine.bdav.kept",
+    (m) => ({ path: m[1], why: t("engine.bdav.keptUnread", { because: cause(m[2]) }) }),
+  ],
+  [
+    /^([\s\S]*) is kept: ([\s\S]*) in it is not in ([\s\S]*) as it is now -- another run may have written to the disc while the image was being made$/,
+    "engine.bdav.kept",
+    (m) => ({ path: m[1], why: t("engine.bdav.keptChanged", { file: m[2], image: m[3] }) }),
+  ],
+  [
+    /^([\s\S]*): the image would be inside ([\s\S]*), the folder it is made of$/,
+    "engine.image.inside",
+    (m) => ({ path: m[1], from: m[2] }),
+  ],
+  [
+    /^([\s\S]*) is already there and (?:cannot be read \(([\s\S]*)\)|(is not an image of a disc of recordings)|holds ([\s\S]*), which the disc in ([\s\S]*) does not have as it is now): written over, it would be lost\. Move it away, or write the disc into another folder$/,
+    "engine.image.there",
+    (m) => ({
+      path: m[1],
+      why: m[3]
+        ? t("engine.image.other")
+        : m[4]
+          ? t("engine.image.holds", { file: m[4], dir: m[5] })
+          : t("engine.image.unread", { e: m[2] }),
+    }),
+  ],
+  [
+    /^([\s\S]*): another run (?:made an image of this disc there while|is writing an image of this disc there now;) [\s\S]* once it has finished$/,
+    "engine.image.another",
+    (m) => ({ path: m[1] }),
+  ],
+  [
+    /^([\s\S]*): there is (?:nothing|no BDAV folder) here to put on a disc$/,
+    "engine.image.nothing",
+    (m) => ({ path: m[1] }),
+  ],
+  [
+    /^this is more than a dual-layer BD-RE holds, so it cannot be written as an overwritable disc$/,
+    "engine.image.tooBig",
+    () => ({}),
+  ],
+  [
+    /^a frame is saved as \.png, \.jpg or \.bmp, not ([\s\S]*)$/,
+    "engine.stillKind",
+    (m) => ({ path: m[1] }),
+  ],
+  [/^no picture at (-?[\d.]+)s$/, "engine.noPictureAt", (m) => ({ at: m[1] })],
+  [/^another recording was opened in the meantime$/, "engine.anotherOpened", () => ({})],
+  [/^the batch queue is busy; try again$/, "engine.queueBusy", () => ({})],
+  [/^nothing to write: the list is empty$/, "engine.listEmpty", () => ({})],
+  // Sound written on its own under a name typed by hand (sound.rs).
+  [
+    /^([\s\S]*) cannot carry (\w+) sound: a transport stream would declare it as private data, [\s\S]*$/,
+    "engine.tsPrivate",
+    (m) => ({ path: m[1], codec: codecSaid(m[2]) }),
+  ],
+  [/^([\s\S]*): TrueHD sound on its own goes into a \.mka [\s\S]*$/, "engine.truehdAlone", (m) => ({ path: m[1] })],
+  [
+    /^([\s\S]*) would be over 4 GB, which an AIFF file cannot state\. [\s\S]*$/,
+    "engine.aiffBig",
+    (m) => ({ path: m[1] }),
+  ],
+  // What was being done to which file, with the system's reason or without.
+  // Last of all, so that a sentence with more to say has said it. A reason is
+  // one that ends as the system's do: a name may hold a colon too.
+  [/^making ([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/, "engine.making", (m) => ({ path: m[1], because: cause(m[2]) })],
+  [
+    /^(?:cannot write|writing(?! (?:picture \d|a repeated picture|sound |the last of the sound|what was held back))) (?:the (?:index|playlist|arrival times) of )?([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/,
+    "engine.writing",
+    (m) => ({ path: m[1], because: cause(m[2]) }),
+  ],
+  [
+    /^(?:cannot read|reading|opening) (\/[\s\S]+?|[A-Za-z]:[\s\S]+?|\\\\[\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/,
+    "engine.reading",
+    (m) => ({ path: m[1], because: cause(m[2]) }),
+  ],
+  [/^removing ([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/, "engine.removing", (m) => ({ path: m[1], because: cause(m[2]) })],
+  [/^cannot open (\/[\s\S]*|[A-Za-z]:[\s\S]*|\\\\[\s\S]*)$/, "engine.openingBare", (m) => ({ path: m[1] })],
+  [
+    new RegExp(`^([\\s\\S]+): ((?:${Object.values(SYS_SAID).join("|")})${OS_ERROR})$`),
+    "engine.fileFailed",
+    (m) => ({ path: m[1], e: m[2] }),
+  ],
 ];
 
 /// Why the disc at `path` would not open, for the brackets after its name:

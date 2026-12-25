@@ -2990,6 +2990,9 @@ struct Decoded {
     /// have left out in front of `pcm`. See [`whole_head`], which holds it to
     /// the frame's length.
     skipped: usize,
+    /// How many samples at its end its packet says are not to be played,
+    /// which the decoder left out of `pcm`. See [`whole_tail`].
+    dropped: usize,
     /// First sample, on the source's own sample clock.
     first: i64,
     /// How many bytes that packet was. What a constant-rate codec spends on
@@ -3049,14 +3052,35 @@ fn whole_head(frames: &mut [Decoded]) {
     f.skipped = 0;
 }
 
-/// The samples at its head a packet says are not to be played: the first of
-/// the two counts in its `AV_PKT_DATA_SKIP_SAMPLES`.
-fn skipped_by(packet: &ff::Packet) -> usize {
+/// **And its last one, for a fade-out that ends on it.** A Matroska file's
+/// Opus or MP3 says how much of the last frame is only there to fill it, and
+/// the decoder hands the frame over that much short: `--join-fade-out` was
+/// left off at the end of every such recording. Silence stands in for it.
+fn whole_tail(frames: &mut [Decoded]) {
+    let [.., before, f] = frames else { return };
+    if f.dropped == 0 || f.len() + f.dropped != before.len() {
+        return;
+    }
+    let size = before.len();
+    for ch in f.pcm.iter_mut() {
+        ch.resize(size, 0.0);
+    }
+    for ch in f.wide.iter_mut().flatten() {
+        ch.resize(size, 0);
+    }
+    f.dropped = 0;
+}
+
+/// The samples at its head and at its end a packet says are not to be
+/// played: the two counts in its `AV_PKT_DATA_SKIP_SAMPLES`.
+fn skipped_by(packet: &ff::Packet) -> (usize, usize) {
+    let count = |d: &[u8], at: usize| {
+        d.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
     packet
         .side_data()
         .find(|d| d.kind() == ff::packet::side_data::Type::SkipSamples)
-        .and_then(|d| d.data().get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize))
-        .unwrap_or(0)
+        .map_or((0, 0), |d| (count(d.data(), 0), count(d.data(), 4)))
 }
 
 /// What a track's frames really are, past the head of the recording.
@@ -3449,6 +3473,44 @@ pub fn boundary_patches(
             // first and the work is skipped after.
             let mut frames =
                 decode_around(&mut ictx, &params, src, audio, at, fade_reach, is_head)?;
+            // **A fade-out ends where the sound does.** Where the track stops
+            // before the range does -- a recording joined on whole, its sound
+            // ending a little before its pictures -- the fade is aimed at the
+            // last sample there is (`ends`, below), and the frames it runs
+            // over are counted back from there too. Counted back from the
+            // range's own end they were the last of them only: a half second
+            // fade over sound stopping 0.3 s short came down from full level
+            // to a third between two frames.
+            //
+            // Looked for further back where nothing at all is in hand, its
+            // sound ending more than a second or so before the range does:
+            // the fade was left off there.
+            for back in [4, 16, 60].map(|s| s * i64::from(audio.sample_rate)) {
+                if is_head || fade_reach == 0 || !frames.is_empty() || edge - w0 <= back / 4 {
+                    break;
+                }
+                frames = decode_around(&mut ictx, &params, src, audio, at, fade_reach + back, false)?;
+            }
+            let stop = frames.last().map(|f| f.first + f.len() as i64);
+            let edge = match stop.filter(|&stop| !is_head && fade_reach > 0 && w0 < stop && stop < edge) {
+                Some(mut stop) => {
+                    let size = frames.last().map_or(0, |f| f.len() as i64);
+                    if frames[0].first > stop - fade_reach - 3 * size {
+                        let further =
+                            decode_around(&mut ictx, &params, src, audio, stop as f64 / rate, fade_reach, false)?;
+                        // The same end, or it is not the same sound. To within
+                        // the milliseconds Matroska stamps a frame in, which a
+                        // read begun elsewhere counts on from.
+                        let end = further.last().map(|f| f.first + f.len() as i64);
+                        if let Some(end) = end.filter(|end| (end - stop).abs() <= size / 2) {
+                            frames = further;
+                            stop = end;
+                        }
+                    }
+                    stop
+                }
+                None => edge,
+            };
             // Whether this edge opens on a frame that is not the track's
             // shape, which is what says whether the run of them is worth
             // looking for. Asked of the frame the edge is in rather than
@@ -3563,6 +3625,21 @@ pub fn boundary_patches(
             if is_head && fades.head > 0 {
                 whole_head(&mut frames);
             }
+            // Where the fade should land. A range that runs to the end of a
+            // recording has a tail the sound does not reach: a broadcast's
+            // audio stops a little before its pictures do, and the range was
+            // cut to the pictures. A ramp aimed at the range's own end would
+            // still be a fifth of the way up when the sound ran out -- the
+            // fade-out at the end of a clip would stop dead at a quarter
+            // level. Aimed at the last sample there is, it arrives at
+            // silence. Anywhere else this is the range's own end: the frames
+            // in hand reach past it, and the smaller of the two is it.
+            let ends = frames
+                .last()
+                .map_or(w1, |f| w1.min(f.first + f.len() as i64));
+            if !is_head && fades.tail > 0 {
+                whole_tail(&mut frames);
+            }
             let Some(emit) = run_range(&frames, edge, is_head, reach) else {
                 continue;
             };
@@ -3639,18 +3716,14 @@ pub fn boundary_patches(
             {
                 continue;
             }
-            // Where the fade should land. A range that runs to the end of a
-            // recording has a tail the sound does not reach: a broadcast's
-            // audio stops a little before its pictures do, and the range was
-            // cut to the pictures. A ramp aimed at the range's own end would
-            // still be a fifth of the way up when the sound ran out -- the
-            // fade-out at the end of a clip would stop dead at a quarter
-            // level. Aimed at the last sample there is, it arrives at
-            // silence. Anywhere else this is the range's own end: the frames
-            // in hand reach past it, and the smaller of the two is it.
-            let ends = frames
-                .last()
-                .map_or(w1, |f| w1.min(f.first + f.len() as i64));
+            // Where the sound stops before the range and both fades are on it,
+            // the two can meet (they are held to half the *range* each), and
+            // the frames written for the head took the fade-out for one that
+            // ends with the range: 0.6 s of sound at the end of a one second
+            // range came up to full level and fell to a fifth of it between
+            // two frames. The tail's frames have both right, and stand in.
+            let mut written = HashMap::new();
+            let moved = edge < w1;
             patch_run(
                 &frames,
                 emit,
@@ -3662,8 +3735,9 @@ pub fn boundary_patches(
                 audio,
                 bit_rate,
                 framing.as_ref(),
-                &mut out,
+                if moved && !is_head { &mut written } else { &mut out },
             )?;
+            out.extend(written);
         }
     }
     // The encoder opened and still wrote nothing that could go in: its
@@ -3911,6 +3985,36 @@ fn opens_bare(ictx: &mut ff::format::context::Input, src: &Source, audio: &Audio
     false
 }
 
+/// The track's parameters with an Opus header's output gain left at nothing.
+///
+/// A decoder applies that gain to what it hands back, and the frames written
+/// from it go in among the recording's own under the recording's own header,
+/// whose gain the player applies to them all. Decoded with it, a frame had it
+/// twice: under a -8 dB header a fade dropped 8 dB where it began and came
+/// back up where it ended, and the frame or two at every seam were as far out.
+///
+/// Only for frames that go back under that header. A track encoded whole gets
+/// a header of its own, with no gain in it, and needs it in the samples.
+fn ungained(params: &ff::codec::Parameters) -> ff::codec::Parameters {
+    let mut params = params.clone();
+    if params.id() == ff::codec::Id::OPUS {
+        // SAFETY: the clone's own extradata, written within its size.
+        let head = unsafe {
+            let p = params.as_mut_ptr();
+            match (*p).extradata.is_null() {
+                true => &mut [][..],
+                false => std::slice::from_raw_parts_mut((*p).extradata, (*p).extradata_size.max(0) as usize),
+            }
+        };
+        if head.starts_with(b"OpusHead") {
+            if let Some(gain) = head.get_mut(16..18) {
+                gain.fill(0);
+            }
+        }
+    }
+    params
+}
+
 /// The frames around `at`, decoded from wherever `ictx` stands. See
 /// [`decode_around`].
 fn decode_on(
@@ -3928,7 +4032,7 @@ fn decode_on(
     /// track before it is taken to have stopped.
     const GIVE_UP: f64 = 10.0;
 
-    let mut decoder = ff::codec::context::Context::from_parameters(params.clone())?
+    let mut decoder = ff::codec::context::Context::from_parameters(ungained(params))?
         .decoder()
         .audio()?;
     let channels = audio.channels as usize;
@@ -3963,6 +4067,7 @@ fn decode_on(
     // SAFETY: a valid codec parameters struct, read.
     let mut own_skip = unsafe { usize::try_from((*params.as_ptr()).initial_padding).unwrap_or(0) };
     let mut skipped = 0usize;
+    let mut dropped = 0usize;
     // The track's frames as the writers take them: a frame of a program
     // stream stamped with the next one's time is put back where it belongs
     // ([`crate::input::LateFrames`]), so a patch is keyed on the stamp the
@@ -4012,7 +4117,9 @@ fn decode_on(
                 let pre = std::mem::take(&mut own_skip);
                 // Kept until a frame comes out: a count longer than a frame
                 // takes the first ones whole.
-                skipped += Some(skipped_by(&packet)).filter(|&n| n > 0).unwrap_or(pre);
+                let (head, tail) = skipped_by(&packet);
+                skipped += if head > 0 { head } else { pre };
+                dropped = tail;
                 let header = packet.data().and_then(crate::adts::AdtsFormat::parse);
                 last_names = packet.data().and_then(crate::adts::pce_of).is_some();
                 last_bare = header.is_some_and(|h| h.channel_config == 0) && !last_names;
@@ -4086,6 +4193,7 @@ fn decode_on(
             frames.push(Decoded {
                 pts,
                 skipped: std::mem::take(&mut skipped),
+                dropped: std::mem::take(&mut dropped),
                 first,
                 bytes,
                 shape,
@@ -4366,13 +4474,10 @@ fn patch_run(
         && emit_first == 0
         && frames
             .first()
-            // Or just past zero, which is a read from the track's beginning
-            // still: a file's zero is its earliest track's, another track's
-            // delay is shorter or longer, and a frame skipped whole never
-            // came out at all.
-            .is_some_and(|f| {
-                f.first >= window.0 || (f.first < i64::from(audio.sample_rate / 10) && fades.head > 0)
-            });
+            // And wherever else a fade in opens on the first frame in hand:
+            // the first of a track that starts late, or after a dropout. What
+            // the frame before would have held is silenced either way.
+            .is_some_and(|f| f.first >= window.0 || fades.head > 0);
     let lead = match emit_first.checked_sub(1) {
         Some(lead) => lead,
         None if starts_track && fades.any() => 0,
@@ -4386,9 +4491,15 @@ fn patch_run(
     // tail of a range that runs to the end of a recording, which is where a
     // fade at the end of a clip lands -- and where it was doing nothing at
     // all until this, the run being dropped on the floor here.
+    //
+    // **Or that ends inside that last frame**, where a fade runs out of it: a
+    // recording joined on whole, whose last frame of sound runs a few
+    // milliseconds past its last picture (most files an encoder writes).
+    // `--join-fade-out` was left off there. The frame is silence past the
+    // range's end and the fade has reached silence before it.
     let ends_track = !is_head
         && trail >= frames.len()
-        && frames.last().is_some_and(|f| f.first + f.len() as i64 <= window.1);
+        && (fades.tail > 0 || frames.last().is_some_and(|f| f.first + f.len() as i64 <= window.1));
     if trail >= frames.len() && !ends_track {
         // Not enough of the recording either side to prime the encoder with;
         // the frame stays the recording's own, boundary and all.
@@ -4409,7 +4520,11 @@ fn patch_run(
 
     let run = &frames[lead..=trail.min(frames.len() - 1)];
     let size = run[0].len();
-    if run.iter().any(|f| f.len() != size) {
+    // The track's last frame may be short of the rest, where a fade runs out
+    // at it and the codec writes such a frame itself (below).
+    let (last, whole) = run.split_last().expect("the run holds the edge's frame");
+    let short_last = last.len() < size && !last.pcm[0].is_empty() && !is_head && fades.tail > 0 && trail + 1 >= frames.len();
+    if whole.iter().any(|f| f.len() != size) || (last.len() != size && !short_last) {
         return Ok(());
     }
     // A frame at another rate than the track's -- the programme before this
@@ -4461,6 +4576,18 @@ fn patch_run(
     if fixed != 0 && fixed != size {
         // The encoder frames the audio differently from the recording, so a
         // frame it produces cannot stand in for one of the recording's.
+        return Ok(());
+    }
+    // LPCM's, FLAC's and ALAC's do: whatever is left is a frame.
+    // SAFETY: the encoder is open; its context is read, not kept.
+    let any_last = fixed == 0
+        || unsafe {
+            let codec = (*encoder.as_ptr()).codec;
+            matches!(params.id(), ff::codec::Id::FLAC | ff::codec::Id::ALAC)
+                && !codec.is_null()
+                && (*codec).capabilities & ff::ffi::AV_CODEC_CAP_SMALL_LAST_FRAME as i32 != 0
+        };
+    if short_last && !any_last {
         return Ok(());
     }
     // And it has to *begin* where that frame began. See [`lead_in`]: an
@@ -4926,6 +5053,7 @@ mod tests {
         Decoded {
             pts: first,
             skipped: 0,
+            dropped: 0,
             first,
             bytes: 0,
             shape,
@@ -4956,6 +5084,102 @@ mod tests {
         let mut short = vec![decoded(-256, 1280), decoded(1280, 1536)];
         whole_head(&mut short);
         assert_eq!(short[0].len(), 1280);
+    }
+
+    /// An Opus header's gain is the player's to apply, once: not in the
+    /// samples of a frame written back under it, and still in the header.
+    #[test]
+    fn an_opus_headers_gain_is_not_decoded_into_a_patch() {
+        let mut head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00".to_vec();
+        head.extend((-2048i16).to_le_bytes());
+        head.push(0);
+        let with = |id, head: &[u8]| {
+            let mut params = ff::codec::Parameters::new();
+            // SAFETY: the parameters are this test's own; libav frees the
+            // buffer, which is padded as it asks.
+            unsafe {
+                let p = &mut *params.as_mut_ptr();
+                p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                p.codec_id = id;
+                p.extradata = ff::ffi::av_mallocz(head.len() + 64).cast();
+                std::ptr::copy_nonoverlapping(head.as_ptr(), p.extradata, head.len());
+                p.extradata_size = head.len() as i32;
+            }
+            params
+        };
+        // SAFETY: read within its size.
+        let read = |p: &ff::codec::Parameters| unsafe {
+            let p = &*p.as_ptr();
+            std::slice::from_raw_parts(p.extradata, p.extradata_size as usize).to_vec()
+        };
+        let theirs = with(ff::ffi::AVCodecID::AV_CODEC_ID_OPUS, &head);
+        let mut none = head.clone();
+        none[16..18].fill(0);
+        assert_eq!(read(&ungained(&theirs)), none);
+        assert_eq!(read(&theirs), head);
+        // A header cut short, and another codec's bytes, are left as they are.
+        let short = with(ff::ffi::AVCodecID::AV_CODEC_ID_OPUS, &head[..17]);
+        assert_eq!(read(&ungained(&short)), head[..17]);
+        let other = with(ff::ffi::AVCodecID::AV_CODEC_ID_AAC, &head);
+        assert_eq!(read(&ungained(&other)), head);
+    }
+
+    /// A last frame the file says to stop inside is whole again too.
+    #[test]
+    fn a_trimmed_last_frame_is_whole_again() {
+        let mut frames = vec![decoded(0, 960), decoded(960, 312)];
+        whole_tail(&mut frames);
+        assert_eq!(frames[1].len(), 312);
+        frames[1].dropped = 648;
+        whole_tail(&mut frames);
+        assert_eq!((frames[1].first, frames[1].len()), (960, 960));
+        assert!(frames[1].pcm[0][311] == 1.0 && frames[1].pcm[0][312..].iter().all(|&s| s == 0.0));
+    }
+
+    /// A fade-out at the end of a recording whose last frame of sound runs
+    /// past the range, and one whose last frame of LPCM is a short one.
+    #[test]
+    fn a_fade_out_at_a_recordings_last_frame_is_written() {
+        const SIZE: usize = 1024;
+        for (codec, name, last, end) in [
+            (ff::ffi::AVCodecID::AV_CODEC_ID_AAC, "aac", SIZE, 8 * SIZE as i64 - 200),
+            (ff::ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE, "pcm_s16le", 300, 7 * SIZE as i64 + 300),
+        ] {
+            let mut params = ff::codec::Parameters::new();
+            // SAFETY: the parameters are this test's own.
+            unsafe {
+                let p = &mut *params.as_mut_ptr();
+                p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                p.codec_id = codec;
+                p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 as i32;
+                p.sample_rate = 48000;
+                ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+            }
+            let audio = AudioInfo {
+                stream_index: 0,
+                pid: 0,
+                language: None,
+                codec: name.into(),
+                sample_rate: 48000,
+                channels: 1,
+                bits: 16,
+                time_base: 1.0 / 48000.0,
+                bit_rate: None,
+                said: None,
+            };
+            let mut frames: Vec<Decoded> = (0..7).map(|i| decoded(i * SIZE as i64, SIZE)).collect();
+            frames.push(decoded(7 * SIZE as i64, last));
+            let fades = Fades { head: 0, tail: 3 * SIZE as i64 };
+            let run = run_range(&frames, end, false, fades.tail).expect("a fade to ride");
+            let mut out = HashMap::new();
+            patch_run(&frames, run, false, (0, end), fades, false, &params, &audio, 96_000, None, &mut out).unwrap();
+            for i in 5..8 {
+                assert!(out.contains_key(&(i * SIZE as i64)), "{name} frame {i}");
+            }
+            if last < SIZE {
+                assert_eq!(out[&(7 * SIZE as i64)].bytes.len(), last * 2);
+            }
+        }
     }
 
     #[test]
@@ -5353,6 +5577,7 @@ mod tests {
         let frame = |bytes| Decoded {
             pts: 0,
             skipped: 0,
+            dropped: 0,
             first: 0,
             bytes,
             shape: (6, 48_000),

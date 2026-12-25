@@ -2897,12 +2897,22 @@ fn run() -> Result<()> {
     // recorder was stopped for, and the start of the programme after. Cut as
     // the window cuts them when it puts the row down (see `unplayed_in`):
     // on the pictures, so that both count them alike.
-    let unplayed: Vec<(f64, f64)> = match &off_a_disc {
+    let mut unplayed: Vec<(f64, f64)> = match &off_a_disc {
         Some(entry) if cuts.is_empty() && keeps.is_empty() => {
             smartcut_core::disc::unplayed_in(&src, &entry.plays)
         }
         _ => Vec::new(),
     };
+    // Run on over a dropout an end lies in, as `--cut`'s are below and as the
+    // window's run has these (`cutsOverHoles`): the last picture cut away was
+    // written again, and held for as long as the dropout lasts. `moved_on`
+    // is each end that moved, with where it went, for the disc's own marks.
+    let asked = std::mem::take(&mut unplayed);
+    unplayed = smartcut_core::plan::cuts_over_holes(&src, &asked);
+    let moved_on: Vec<(f64, f64)> = asked
+        .iter()
+        .filter_map(|&(a, from)| unplayed.iter().find(|c| c.0 == a && c.1 > from).map(|c| (from, c.1)))
+        .collect();
     if std::env::var("SMARTCUT_DEBUG").is_ok() {
         if let Some(entry) = &off_a_disc {
             let rel: Vec<String> = entry
@@ -2941,7 +2951,7 @@ fn run() -> Result<()> {
             smartcut_core::say!(
                 "note: a cut ends where the recording has no pictures, and runs on to the next \
                  one, at {}",
-                fmt_hms(end)
+                fmt_mark(end)
             );
         }
         complement(&mut over, src.duration)
@@ -3221,6 +3231,7 @@ fn run() -> Result<()> {
                     sample_rate: audio_sample_rate,
                     bits: audio_bits,
                     bit_rate: audio_bit_rate,
+                    reencode: audio_mode == smartcut_core::AudioMode::Reencode,
                     dropped: drop_streams.clone(),
                     to_ts,
                 },
@@ -3236,8 +3247,14 @@ fn run() -> Result<()> {
             if going == smartcut_core::fit::Going::File {
                 let whole = smartcut_core::fit::estimate(&src, &[], going);
                 let share = if src.duration > 0.0 { kept / src.duration } else { 1.0 };
+                // Less what the run saves on the sound, by leaving a track
+                // out or writing it smaller: priced with a FLAC track it was
+                // turning into AAC, a cut had its pictures pressed to half
+                // for two thirds of the room it was given.
+                let saved = (smartcut_core::fit::rates(&src).audio - rates.audio).max(0.0) / 8.0 * kept;
                 // The same stretches, as the file carries them.
-                let held = whole.bytes as f64 * share + busier * smartcut_core::fit::TS_FRAMING;
+                let held =
+                    whole.bytes as f64 * share + busier * smartcut_core::fit::TS_FRAMING - saved;
                 estimate.bytes = estimate.bytes.max(held.max(0.0) as u64);
             }
             // A disc already in the --bdav folder is added to, so what this
@@ -3481,6 +3498,7 @@ fn run() -> Result<()> {
                     bits: audio_bits,
                     channels: audio_channels,
                     sample_rate: audio_sample_rate,
+                    joined: !joined.is_empty(),
                 };
                 refused_by_container(out, &src, &drop_streams, &written)?;
             }
@@ -4171,8 +4189,17 @@ fn run() -> Result<()> {
     // disc's index for a recording off a disc, and otherwise the container's
     // own list -- an MP4 or a Matroska file cut again keeps the chapters it
     // had, where they are still in what is kept.
+    //
+    // A disc's mark on the end of a stretch its playlist leaves out goes with
+    // that end where it was carried on over a dropout, from a frame ahead of
+    // it: left behind, the range had no chapter (`markOverHole` in `app.js`).
+    let ahead = src.video.frame_duration();
+    let carried_on = |m: f64| {
+        let s = m - src.start_time;
+        moved_on.iter().find(|&&(from, to)| s >= from - ahead && s < to).map_or(m, |c| c.1 + src.start_time)
+    };
     let came_with: Vec<f64> = match was {
-        Some(e) => e.marks.iter().map(|m| e.start + m).collect(),
+        Some(e) => e.marks.iter().map(|m| carried_on(e.start + m)).collect(),
         None => src.chapters.clone(),
     };
     // Where each kept range begins is where the cuts are: the one place a
@@ -4829,13 +4856,16 @@ struct Written {
     bits: Option<u8>,
     channels: Option<u16>,
     sample_rate: Option<u32>,
+    /// Whether a recording is joined on, which can have the cut write a
+    /// track afresh, or at another rate.
+    joined: bool,
 }
 
 /// The pictures or a kept track of sound the container `out` names cannot
 /// carry, by the table the cut asks before it writes anything
 /// (`carry::holds`), for `--analyze`, which never gets that far. Of a track
 /// written in its own codec or in the one asked for; what only the cut can
-/// tell -- an uncompressed layout, a recording joined on -- is left to it.
+/// tell -- a recording joined on, for one -- is left to it.
 fn refused_by_container(
     out: &str,
     src: &smartcut_core::Source,
@@ -4848,15 +4878,17 @@ fn refused_by_container(
     // asks it: of what the recording states about the track, where its own
     // frames go in.
     let opened = (family == "avi").then(|| smartcut_core::input::demux(&src.input.url).ok()).flatten();
+    let afresh = |a: &smartcut_core::AudioInfo, codec: &str| {
+        want.mode == smartcut_core::AudioMode::Reencode
+            || codec != a.codec
+            || want.channels.is_some_and(|c| c != a.channels)
+            || want.sample_rate.is_some_and(|r| r != a.sample_rate)
+    };
     let mistimed = |a: &smartcut_core::AudioInfo, codec: &str| {
         let channels = want.channels.unwrap_or(a.channels);
-        let afresh = want.mode == smartcut_core::AudioMode::Reencode
-            || codec != a.codec
-            || channels != a.channels
-            || want.sample_rate.is_some_and(|r| r != a.sample_rate);
         let own = opened
             .as_ref()
-            .filter(|_| !afresh)
+            .filter(|_| !afresh(a, codec))
             .and_then(|i| i.stream(a.stream_index))
             .map(|s| s.parameters());
         family == "avi" && carry::avi_mistimes(codec, channels, own.as_ref())
@@ -4871,14 +4903,30 @@ fn refused_by_container(
     if !carry::holds(family, &src.video.codec) {
         return Err(refuse(&src.video.codec, "pictures"));
     }
+    // And those a container of this kind has no name for, whatever the codec.
+    if matches!(family, "avi" | "mov") {
+        if let Some(why) = carry::pictures_refused_at(&src.input.url, family) {
+            bail!("a .{} cannot carry these {} pictures: {why}", carry::extension(out), src.video.codec);
+        }
+    }
     let kept: Vec<_> = src.audios.iter().filter(|a| !drop_streams.contains(&a.stream_index)).collect();
     let refused: Vec<String> = kept
         .iter()
         // At the width asked for: 8-bit sound asked for as 24 goes where its
         // own codec does not.
         .map(|a| (a, written_as(&a.codec, family == "ts", want.bits.unwrap_or(a.bits), want.codec)))
-        // LATM goes out as plain AAC where a whole track is encoded again.
-        .filter(|(a, codec)| codec != "aac_latm" && (!carry::holds(family, codec) || mistimed(a, codec)))
+        .filter(|(a, codec)| {
+            // LATM goes out as plain AAC where a whole track is encoded again.
+            if codec == "aac_latm" && (want.joined || afresh(a, codec)) {
+                return false;
+            }
+            // The one an MP4 refuses by the rate, as the cut does.
+            let too_low = family == "mp4"
+                && codec == "mp3"
+                && !want.joined
+                && want.sample_rate.unwrap_or(a.sample_rate) < 16_000;
+            too_low || !carry::holds(family, codec) || mistimed(a, codec)
+        })
         .map(|(_, codec)| codec)
         .collect();
     // Of a transport stream the cut leaves out a track with no sound in the

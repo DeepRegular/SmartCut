@@ -954,6 +954,7 @@ pub fn differences_near(src: &Source, at: f64, window: f64) -> Result<Vec<(f64, 
     if landed.is_none() && !(head && crate::preview::read_from_the_open(&ictx, src)) {
         let target = front_or(src, entry - src.seek_margin);
         let _ = ictx.seek(target, ..target);
+        crate::index::past_stamp(&mut ictx);
     }
     let landed = landed.and_then(|at| crate::preview::Landed::at(src, at));
     // After the seek, for the reason [`crate::input::keep_only`] gives.
@@ -1276,6 +1277,7 @@ pub fn refine(src: &Source, at: f64) -> Result<f64> {
     if landed.is_none() && !(head && crate::preview::read_from_the_open(&ictx, src)) {
         let target = front_or(src, from - src.seek_margin);
         let _ = ictx.seek(target, ..target);
+        crate::index::past_stamp(&mut ictx);
     }
     let landed = landed.and_then(|at| crate::preview::Landed::at(src, at));
     // After the seek, for the reason [`crate::input::keep_only`] gives.

@@ -143,6 +143,8 @@ pub struct Composition {
 pub const EPOCH_START: u8 = 0x80;
 /// The same subtitle sent again, whole, for a player that joined late.
 pub const ACQUISITION: u8 = 0x40;
+/// The epoch of the clip before carried on into this one. See [`Plane::feed`].
+const EPOCH_CONTINUE: u8 = 0xC0;
 
 impl Composition {
     /// Whether this set can be put up on its own, without whatever came
@@ -200,17 +202,45 @@ pub fn builds_on_another(set: &[Held]) -> bool {
         .is_some_and(|c| c.state != EPOCH_START && c.objects > 0)
 }
 
+/// The object each place of a composition puts up, in order. `None` where the
+/// composition stops short of what it says it holds.
+fn shows(opening: &[u8]) -> Option<Vec<[u8; 2]>> {
+    // Each object's place: its id, its window, whether it is cropped, and
+    // where it goes; eight bytes, and eight more of a crop.
+    let mut at = 11;
+    let mut out = Vec::new();
+    for _ in 0..*opening.get(10)? {
+        let place = opening.get(at..at + 8)?;
+        out.push([place[0], place[1]]);
+        at += if place[3] & 0x80 != 0 { 16 } else { 8 };
+    }
+    Some(out)
+}
+
+/// Whether a set brings the palette and every picture its composition names.
+fn brings_all(set: &[Held], opening: &[u8]) -> bool {
+    let has = |kind: u8, id: &[u8]| {
+        set.iter().flat_map(|h| segments(&h.data)).any(|(k, body)| k == kind && body.starts_with(id))
+    };
+    opening.get(9..10).is_some_and(|palette| has(write::PDS, palette))
+        && shows(opening).is_some_and(|ids| !ids.is_empty() && ids.iter().all(|id| has(write::ODS, id)))
+}
+
 /// A line and the changes made to it since, as one set that puts it up the
-/// way it last stood: the first set's pictures, under the last one's
-/// composition and window and the colours as they ended up.
+/// way it last stood: the last one's composition and window, with the colours
+/// and the pictures as they ended up, at the first one's times.
 ///
 /// A line that fades in is one of these for as long as it stands. Sent again
 /// step by step it faded in again where every range inside it opened, over a
-/// tenth to a third of a second.
+/// tenth to a third of a second, and one a second picture was added to stood
+/// without it for the first picture or two.
 ///
-/// `None` where there is nothing to fold, or where the changes brought
-/// pictures of their own or show one the first set did not bring: those are
-/// sent again as they came.
+/// Every palette and picture the epoch sent is kept, not only those on
+/// screen: what the recording sends next may show one again without sending
+/// it again.
+///
+/// `None` where there is nothing to fold, or where the last composition shows
+/// a picture none of the sets brought: those are sent again as they came.
 fn folded(sets: &[Vec<Held>]) -> Option<Vec<Held>> {
     let (first, changes) = sets.split_first().filter(|(_, changes)| !changes.is_empty())?;
     let of = |set: &'_ [Held], kind: u8| -> Vec<Vec<u8>> {
@@ -220,23 +250,22 @@ fn folded(sets: &[Vec<Held>]) -> Option<Vec<Held>> {
             .map(|(_, body)| body.to_vec())
             .collect()
     };
-    if changes.iter().any(|set| !of(set, write::ODS).is_empty()) {
+    let mut opening = of(changes.last()?, PCS).pop()?;
+    // A picture is one or more segments behind its id, the first of them
+    // marked; sent again it replaces the one before.
+    let mut pictures: Vec<([u8; 2], Vec<Vec<u8>>)> = Vec::new();
+    for body in sets.iter().flat_map(|set| of(set, write::ODS)) {
+        let (id, opens) = ([*body.first()?, *body.get(1)?], body.get(3)? & 0x80 != 0);
+        match pictures.iter_mut().find(|(had, _)| *had == id) {
+            Some((_, parts)) if opens => *parts = vec![body],
+            Some((_, parts)) => parts.push(body),
+            None => pictures.push((id, vec![body])),
+        }
+    }
+    if !shows(&opening)?.iter().all(|id| pictures.iter().any(|(had, _)| had == id)) {
         return None;
     }
-    let mut opening = of(changes.last()?, PCS).pop()?;
-    let brought: Vec<Vec<u8>> =
-        of(first, write::ODS).iter().filter_map(|b| Some(b.get(..2)?.to_vec())).collect();
-    // Each object's place in the composition: its id, its window, whether it
-    // is cropped, and where it goes; eight bytes, and eight more of a crop.
-    let mut at = 11;
-    for _ in 0..*opening.get(10)? {
-        let place = opening.get(at..at + 8)?;
-        if !brought.iter().any(|id| id[..] == place[..2]) {
-            return None;
-        }
-        at += if place[3] & 0x80 != 0 { 16 } else { 8 };
-    }
-    opening[8] = 0x00; // the colours come with it, and not on their own
+    *opening.get_mut(8)? = 0x00; // the colours come with it, and not on their own
     // A palette segment gives some of a palette's 256 colours, five bytes
     // each behind its id and version, and leaves the others as they were.
     type Colours = std::collections::BTreeMap<u8, Vec<u8>>;
@@ -256,31 +285,48 @@ fn folded(sets: &[Vec<Held>]) -> Option<Vec<Held>> {
         }
     }
     let window = sets.iter().rev().find_map(|set| of(set, WDS).pop());
-    let mut palettes = Some(palettes);
-    let mut out = Vec::new();
-    for held in first {
-        let mut data = Vec::with_capacity(held.data.len());
-        for (kind, body) in segments(&held.data) {
-            match kind {
-                PCS => data.extend(packed(PCS, &opening)),
-                WDS => data.extend(packed(WDS, window.as_deref().unwrap_or(body))),
-                // All of them where the first one was.
-                write::PDS => {
-                    for (head, colours) in palettes.take().into_iter().flatten() {
-                        let all: Vec<u8> = head.into_iter().chain(colours.into_values().flatten()).collect();
-                        data.extend(packed(write::PDS, &all));
-                    }
-                }
-                _ => data.extend(packed(kind, body)),
-            }
+    let colours = palettes
+        .into_iter()
+        .map(|(head, colours)| head.into_iter().chain(colours.into_values().flatten()).collect());
+    // One segment to a packet, as a disc has them, each at the time the first
+    // set gave that kind: the nth at its nth, and one more than it had at its
+    // last, or where it had none at the time the segment before is decoded.
+    let mut out: Vec<Held> = Vec::new();
+    let mut put = |kind: u8, bodies: Vec<Vec<u8>>| {
+        let times: Vec<(f64, f64)> = first
+            .iter()
+            .flat_map(|h| segments(&h.data).filter(|(k, _)| *k == kind).map(|_| (h.pts, h.dts)))
+            .collect();
+        for (n, body) in bodies.iter().enumerate() {
+            let at = times.get(n).or(times.last()).copied();
+            let (pts, dts) = at.or(out.last().map(|h| (h.dts, h.dts)))?;
+            out.push(Held { pts, dts, data: packed(kind, body) });
         }
-        // A packet of the first set's second palette has nothing left in it.
-        if !data.is_empty() {
-            out.push(Held { pts: held.pts, dts: held.dts, data });
-        }
+        Some(())
+    };
+    put(PCS, vec![opening])?;
+    put(WDS, window.into_iter().collect())?;
+    put(write::PDS, colours.collect())?;
+    put(write::ODS, pictures.into_iter().flat_map(|(_, parts)| parts).collect())?;
+    put(END, vec![Vec::new()])?;
+    Some(out)
+}
+
+/// A packet that carries several segments, as one packet for each.
+///
+/// A disc gives every segment a PES packet of its own. A Matroska file has a
+/// whole display set in one block, and written on as it came the set went
+/// into a disc or an `.m2ts` as a single PES packet: libavcodec reads on
+/// through it, but a player that takes one segment out of a packet, which is
+/// all the format has it expect, was given a composition and no picture.
+///
+/// One whose bytes are not all segments is damage, and stays as it is.
+fn apart(held: Held) -> Vec<Held> {
+    let parts: Vec<Vec<u8>> = segments(&held.data).map(|(kind, body)| packed(kind, body)).collect();
+    if parts.len() < 2 || parts.iter().map(Vec::len).sum::<usize>() != held.data.len() {
+        return vec![held];
     }
-    // Colours with nowhere to go are colours lost.
-    palettes.is_none().then_some(out)
+    parts.into_iter().map(|data| Held { pts: held.pts, dts: held.dts, data }).collect()
 }
 
 /// One segment wrapped back up as a packet's worth of bytes.
@@ -373,7 +419,7 @@ impl Plane {
             }
         }
         self.building_bytes += held.data.len();
-        self.building.push(held);
+        self.building.extend(apart(held));
         if !ends {
             // A set is a screenful of subtitle: a few megabytes on a UHD disc
             // at the very most. One that has not ended by far more than that
@@ -397,7 +443,15 @@ impl Plane {
         let c = composition(&opening)?;
         self.occupied = c.objects > 0;
         let bytes: usize = set.iter().map(|h| h.data.len()).sum();
-        if c.self_contained() {
+        // The other state that carries everything, at the head of a clip that
+        // plays on from the one before it: opened on its own, that clip has
+        // nothing in front of it for the set to change. Where there is, it is
+        // a change like any other: the epoch goes on, and what it sent before
+        // may be shown again without being sent again.
+        let alone = self.standing.is_empty();
+        let whole = c.self_contained()
+            || (c.state == EPOCH_CONTINUE && alone && brings_all(&set, &opening));
+        if whole {
             self.standing = vec![set.clone()];
             self.standing_bytes = bytes;
         } else if !self.standing.is_empty() {
@@ -447,9 +501,8 @@ impl Plane {
     /// The composition is marked as opening an epoch whatever it was before.
     /// It is: nothing of this stream reached the output before it.
     ///
-    /// The sets that changed it since are folded into it, where they changed
-    /// only its colours and its place (see [`folded`]). Where they did more
-    /// they follow it, each moved the same way to begin just after the one
+    /// The sets that changed it since are folded into it (see [`folded`]).
+    /// Where they cannot be they follow it, each moved the same way to begin just after the one
     /// before it has been shown, so the subtitle is put up as it last stood
     /// within a few hundredths of a second.
     pub fn replay(&self, at: f64) -> Vec<Held> {
@@ -1503,7 +1556,7 @@ mod tests {
     }
 
     /// A line that has faded in is put up again as it stands, in one set and
-    /// not step by step; one whose change brought a picture as it came.
+    /// not step by step; one a picture was added to, with both.
     #[test]
     fn a_line_that_faded_in_is_put_up_as_it_stands() {
         let pcs = |number: u16, state, object: u16, y: u8| {
@@ -1544,12 +1597,62 @@ mod tests {
         let again = plane.replay(50.0);
         let colours = again.iter().flat_map(|h| segments(&h.data)).find(|(k, _)| *k == write::PDS).unwrap();
         assert_eq!((again.len(), colours.1), (5, &[0, 1, 1, 9, 9, 9, 77, 2, 8, 8, 8, 0][..]));
-        // A change that brings a picture of its own.
+        // A change that brings a picture of its own, in one packet as a
+        // Matroska file has it: both pictures, for the one not shown now may
+        // be shown again.
+        plane.feed(held(3.0, [pcs(4, 0, 1, 20), ods(1), one(END, 0)].concat()));
+        let again = plane.replay(50.0);
+        let kinds: Vec<Vec<u8>> =
+            again.iter().map(|h| segments(&h.data).map(|(k, _)| k).collect()).collect();
+        assert_eq!(kinds, [[PCS], [WDS], [write::PDS], [write::ODS], [write::ODS], [END]]);
+        // And one that shows a picture nobody sent: as they came.
         let steps = plane.standing.len();
-        for data in [pcs(4, 0, 1, 20), ods(1), one(END, 0)] {
-            plane.feed(held(3.0, data));
+        for data in [pcs(5, 0, 7, 20), one(END, 0)] {
+            plane.feed(held(4.0, data));
         }
-        assert_eq!(plane.replay(50.0).len(), 5 + 3 * steps);
+        assert!(plane.replay(50.0).len() > 2 * steps);
+    }
+
+    /// A display set in one packet, as a Matroska file has it, is handed on
+    /// a segment to a packet; and the one a clip that plays on opens with
+    /// stands without what came before it.
+    #[test]
+    fn a_set_in_one_packet_is_taken_apart() {
+        let mut opening = pcs(1, EPOCH_CONTINUE, 1);
+        opening[2] += 8;
+        opening.extend([0, 0, 0, 0, 0, 100, 0, 10]);
+        let picture = packed(write::ODS, &[0, 0, 0, 0xC0, 0, 0, 5, 0, 1, 0, 1, 9]);
+        let parts = [opening, one(WDS, 10), one(write::PDS, 7), picture, one(END, 0)];
+        let mut plane = Plane::default();
+        let set = plane.feed(held(1.0, parts.concat())).unwrap();
+        assert_eq!(set.iter().map(|h| &h.data).collect::<Vec<_>>(), parts.iter().collect::<Vec<_>>());
+        assert_eq!(plane.replay(5.0).len(), 5);
+        // With the epoch it continues read, what that sent stays known: the
+        // first picture can be shown again.
+        let picture = |id: u8| packed(write::ODS, &[0, id, 0, 0xC0, 0, 0, 5, 0, 1, 0, 1, 9]);
+        let place = |mut set: Vec<u8>, id: u8| {
+            set[2] += 8;
+            set.extend([0, id, 0, 0, 0, 100, 0, 10]);
+            set
+        };
+        let mut plane = Plane::default();
+        for (n, state, id, sent) in
+            [(1, EPOCH_START, 3, Some(3)), (2, EPOCH_CONTINUE, 0, Some(0)), (3, 0, 3, None)]
+        {
+            let mut set = [place(pcs(n, state, 1), id), one(WDS, 10), one(write::PDS, 7)].concat();
+            set.extend(sent.map(picture).unwrap_or_default());
+            set.extend(one(END, 0));
+            plane.feed(held(f64::from(n), set));
+        }
+        let again: Vec<u8> = plane.replay(5.0).into_iter().flat_map(|h| h.data).collect();
+        assert_eq!(segments(&again).filter(|(k, _)| *k == write::ODS).count(), 2);
+        // Without its picture it does not.
+        let mut plane = Plane::default();
+        plane.feed(held(1.0, [&parts[0][..], &parts[2], &parts[4]].concat()));
+        assert!(plane.replay(5.0).is_empty());
+        // Damage is left as it came.
+        let torn = [&parts[1][..], &[1, 2]].concat();
+        assert_eq!(apart(held(1.0, torn.clone()))[0].data, torn);
     }
 
     /// The clear is the standing composition with its objects taken out, and

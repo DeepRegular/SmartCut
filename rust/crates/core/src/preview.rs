@@ -86,6 +86,18 @@ pub fn shots_at(src: &Source, times: &[f64], width: u32) -> Result<Vec<Option<Sh
         .iter()
         .all(|&t| on_point(&src.points, t, src.video.least_gap() / 2.0));
 
+    // **Except the first point of an MP4 that opens on hidden pictures** (a
+    // clip trimmed with `ffmpeg -ss X -c copy`): it stands where the first
+    // picture is shown, and the key picture behind it is one the edit list
+    // hides, so there is no entry picture to decode there. Asked for with the
+    // others, that cell was given the next entry picture, and the cell that
+    // one belonged to stayed empty. It is a run of its own, walked.
+    let unshown = |t: f64| {
+        src.points.first().is_some_and(|p| {
+            on_hidden_pictures(p) && (p.time - t).abs() <= src.video.least_gap() / 2.0
+        })
+    };
+
     // One pool for the whole request, not one per run. The strip's wider
     // settings ask for a run per cell -- the cells are further apart than a
     // run is walked through -- and a pool costs a decoder per worker to open,
@@ -99,11 +111,14 @@ pub fn shots_at(src: &Source, times: &[f64], width: u32) -> Result<Vec<Option<Sh
     let mut out: Vec<Option<Shot>> = (0..times.len()).map(|_| None).collect();
     let mut start = 0usize;
     for i in 1..=times.len() {
-        let split = i == times.len() || times[i] - times[i - 1] > jump || times[i] < times[i - 1];
+        let split = i == times.len()
+            || times[i] - times[i - 1] > jump
+            || times[i] < times[i - 1]
+            || keys && unshown(times[i - 1]) != unshown(times[i]);
         if !split {
             continue;
         }
-        let decoding = keys.then_some(&mut pool);
+        let decoding = (keys && !unshown(times[start])).then_some(&mut pool);
         for (k, shot) in collect_run(src, &times[start..i], width, fd, decoding)?
             .into_iter()
             .enumerate()
@@ -113,6 +128,21 @@ pub fn shots_at(src: &Source, times: &[f64], width: u32) -> Result<Vec<Option<Sh
         start = i;
     }
     Ok(out)
+}
+
+/// Whether an entry point is where a recording that opens on hidden pictures
+/// shows its first one, rather than a key picture's own time: marked as one no
+/// copy can start at, with nothing presenting before it. See the pre-roll in
+/// [`crate::scan`].
+fn on_hidden_pictures(p: &AccessPoint) -> bool {
+    p.open_gop() && p.lead_start >= p.time
+}
+
+/// `from`'s flags on `to`, all of them: `Packet::flags` knows two, and an MP4's
+/// hidden picture written over without its own was shown.
+fn copy_flags(from: &ff::Packet, to: &mut ff::Packet) {
+    use ff::packet::{Mut, Ref};
+    unsafe { (*to.as_mut_ptr()).flags = (*from.as_ptr()).flags }
 }
 
 /// Is `t` a random access point, to within `tol`?
@@ -1454,6 +1484,7 @@ impl Glancer {
             crate::input::head_seek(ictx)
         };
         let _ = ictx.seek(ts, ..ts);
+        crate::index::past_stamp(ictx);
         in_force.restart();
         untimed.restart();
         vols.restart();
@@ -2159,6 +2190,9 @@ fn place(ictx: &mut crate::input::Demux, src: &Source, from: f64, margin: f64) -
         ((landing + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64
     };
     let _ = ictx.seek(target, ..target);
+    if head {
+        crate::index::past_stamp(ictx);
+    }
     Ok(None)
 }
 
@@ -2940,6 +2974,147 @@ impl<'a> Stretches<'a> {
     }
 }
 
+/// **Pictures in the order they are shown, over a hole in the recording.**
+///
+/// A decoder of MPEG-1, MPEG-2, MPEG-4 Part 2 or VC-1 holds a reference
+/// picture back until the next one comes and hands a B picture over at once.
+/// Where pictures are missing from a broadcast, the first B pictures after
+/// the hole so come out ahead of the last picture before it: 3.70, 7.77,
+/// 7.80, 3.73. Read as they come, a range ending in the hole stopped at the
+/// 7.77 and was held to a picture fewer than the cut rightly wrote ("83
+/// written, 82 expected" MISMATCH, and every copied picture after it "not the
+/// source's").
+///
+/// So B pictures past a gap wait for that reference and the picture after it,
+/// and go behind the reference where the picture after it is past them as
+/// well. Where it is not, the one far ahead has a damaged stamp and all go on
+/// as they came, for [`crate::verify`]'s own rule to judge.
+///
+/// **Behind the reference go only the B pictures shown after it.** Film at
+/// 29.97 steps a frame and a half at every other picture, so the first one
+/// held is often an ordinary one *before* the reference: 14.93, 14.98,
+/// 15.10, 15.15, 15.07. Held to that first one, the reference was in its
+/// place, and a right cut of such a recording read "3 of 26 copied frames
+/// differ" MISMATCH wherever the output's own rate put it right.
+pub(crate) struct ShownOrder {
+    /// Nothing to put right with any other codec, nor held.
+    applies: bool,
+    /// The step past which a B picture is held, in seconds.
+    step: f64,
+    last: Option<f64>,
+    held: Vec<(f64, ff::frame::Video)>,
+    /// Where among `held` its last one belongs, which is the reference held
+    /// back; `None` until that has come.
+    late: Option<usize>,
+}
+
+impl ShownOrder {
+    pub(crate) fn new(codec: ff::codec::Id, frame: f64) -> Self {
+        use ff::codec::Id;
+        let applies = matches!(codec, Id::MPEG1VIDEO | Id::MPEG2VIDEO | Id::MPEG4 | Id::VC1) && frame > 0.0;
+        ShownOrder { applies, step: 1.3 * frame, last: None, held: Vec::new(), late: None }
+    }
+
+    /// The next picture off the decoder: `hand` gets what is to go on, in
+    /// order, and says whether to; so does this.
+    pub(crate) fn push(
+        &mut self,
+        t: f64,
+        frame: &ff::frame::Video,
+        hand: &mut impl FnMut(f64, &ff::frame::Video) -> bool,
+    ) -> bool {
+        if !self.applies {
+            return hand(t, frame);
+        }
+        let b = frame.kind() == ff::picture::Type::B;
+        let Some(&(ahead, _)) = self.held.first() else {
+            if b && self.last.is_some_and(|l| t > l + self.step) {
+                self.held.push((t, frame.clone()));
+                return true;
+            }
+            self.last = Some(t);
+            return hand(t, frame);
+        };
+        // More B pictures after the first, and then the reference.
+        if self.late.is_none() && self.held.len() < 16 {
+            let place = if b { None } else { self.held.iter().position(|h| h.0 > t) };
+            if place.is_some() || b && t > ahead {
+                self.late = place;
+                self.held.push((t, frame.clone()));
+                return true;
+            }
+        }
+        let past = self.late.is_some_and(|k| t > self.held[k].0);
+        // And this one asked as any other: it can be the first past a second
+        // hole, with the reference before that one still to come.
+        self.let_go(past, hand) && self.push(t, frame, hand)
+    }
+
+    /// Whether a picture at `t` can go on as it came, past this: not while
+    /// others are held for the order. Known from then on as the last one.
+    fn passes(&mut self, t: f64) -> bool {
+        let free = self.held.is_empty();
+        if free {
+            self.last = Some(self.last.map_or(t, |l| l.max(t)));
+        }
+        free
+    }
+
+    /// Whatever is still held, once the decoder has nothing more. No picture
+    /// is left to tell a hole from a damaged stamp by: a hole, unless it is
+    /// as long as a stamp is doubted for ([`crate::index::STRAY`]).
+    pub(crate) fn finish(&mut self, hand: &mut impl FnMut(f64, &ff::frame::Video) -> bool) -> bool {
+        let hole = self.late.is_some_and(|k| {
+            let before = if k > 0 { Some(self.held[k - 1].0) } else { self.last };
+            before.is_some_and(|l| self.held[k].0 - l <= crate::index::STRAY)
+        });
+        self.let_go(hole, hand)
+    }
+
+    /// [`Self::push`] for a reader that keeps the pictures: the ones that go
+    /// on, in order. `frame` goes on as it is, and always last; only one that
+    /// was held is a copy.
+    pub(crate) fn ready(&mut self, t: f64, frame: ff::frame::Video) -> Vec<(f64, ff::frame::Video)> {
+        let mut ready = Vec::new();
+        let mut goes = false;
+        self.push(t, &frame, &mut |t, f: &ff::frame::Video| {
+            if unsafe { f.as_ptr() == frame.as_ptr() } {
+                goes = true;
+            } else {
+                ready.push((t, f.clone()));
+            }
+            true
+        });
+        if goes {
+            ready.push((t, frame));
+        }
+        ready
+    }
+
+    /// [`Self::finish`], the same way.
+    pub(crate) fn rest(&mut self) -> Vec<(f64, ff::frame::Video)> {
+        let mut ready = Vec::new();
+        self.finish(&mut |t, f: &ff::frame::Video| {
+            ready.push((t, f.clone()));
+            true
+        });
+        ready
+    }
+
+    fn let_go(&mut self, behind: bool, hand: &mut impl FnMut(f64, &ff::frame::Video) -> bool) -> bool {
+        if let Some(k) = self.late.take().filter(|_| behind) {
+            self.held[k..].rotate_right(1);
+        }
+        for (t, frame) in std::mem::take(&mut self.held) {
+            self.last = Some(t);
+            if !hand(t, &frame) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Every coded picture presented in `[from, to)`, in presentation order.
 ///
 /// For [`crate::verify`], which lines a cut up against what it was cut
@@ -2959,17 +3134,41 @@ impl<'a> Stretches<'a> {
 /// `sets`: the entry picture is given the H.264 sets or the MPEG-4 Part 2
 /// VOL in force where it carries none ([`InForce`], [`VolInForce`]), as the
 /// cut gives its copy.
+///
+/// `as_decoded`: where the pictures go on in the order the decoder hands
+/// them over a hole, and not in the order they are shown ([`ShownOrder`]).
+/// For a cut whose own copied pictures can only be read that way.
 pub(crate) fn pictures_in(
     src: &Source,
     from: f64,
     to: f64,
     head: Option<f64>,
     sets: bool,
+    as_decoded: impl Fn(f64) -> bool,
     mut visit: impl FnMut(f64, &ff::frame::Video) -> bool,
 ) -> Result<()> {
     crate::init()?;
     let fd = src.video.frame_duration();
-    let entry = entry_before(&src.points, from);
+    let codec = match src.video.codec.as_str() {
+        "mpeg1video" => ff::codec::Id::MPEG1VIDEO,
+        "mpeg2video" => ff::codec::Id::MPEG2VIDEO,
+        "mpeg4" => ff::codec::Id::MPEG4,
+        "vc1" => ff::codec::Id::VC1,
+        _ => ff::codec::Id::None,
+    };
+    let entry = {
+        let last = entry_before(&src.points, from);
+        // **From one entry sooner where the range opens past its own.** A
+        // decoder of these holds one picture only at its entry, and drops
+        // the B pictures that come before the next: nothing where the
+        // recording is whole, but where the entry picture is the last one
+        // before a hole they are the first ones past it. The re-encode in
+        // `cut` comes from further back and writes them ("381 written, 379
+        // expected" MISMATCH on a right cut).
+        let sooner = entry_before(&src.points, last - fd / 2.0);
+        let holds_one = codec != ff::codec::Id::None && from > last + fd / 2.0;
+        if holds_one && sooner < last && last - sooner < crate::index::STRAY { sooner } else { last }
+    };
     // The same slack the re-encode in `cut` allows at a range's ends: enough
     // to absorb a timestamp's rounding and no more, because real streams put
     // their pictures at an arbitrary phase rather than on multiples of a
@@ -3047,16 +3246,10 @@ pub(crate) fn pictures_in(
         let mut before: Option<(f64, ff::frame::Video)> = None;
         let mut opened = false;
         let mut going = true;
-        walk(src, entry, margin, false, false, Cores::Steady, true, wall, sets, |t, frame| {
-            if !seen {
-                seen = true;
-                // Only a walk that has not yet handed anything on can be
-                // started again.
-                if attempt == 0 && landed_late(Some(t), entry, fd / 2.0) {
-                    late = true;
-                    return false;
-                }
-            }
+        let mut stopped = false;
+        // Over a hole in the recording: see [`ShownOrder`].
+        let mut order = ShownOrder::new(codec, fd);
+        let mut take = |t: f64, frame: &ff::frame::Video| {
             if t < from - eps {
                 before = Some((t, frame.clone()));
                 return true;
@@ -3075,9 +3268,30 @@ pub(crate) fn pictures_in(
             }
             going = visit(t, frame);
             going
+        };
+        walk(src, entry, margin, false, false, Cores::Steady, true, wall, sets, |t, frame| {
+            if !seen {
+                seen = true;
+                // Only a walk that has not yet handed anything on can be
+                // started again.
+                if attempt == 0 && landed_late(Some(t), entry, fd / 2.0) {
+                    late = true;
+                    return false;
+                }
+            }
+            let on = if as_decoded(t) && order.passes(t) {
+                take(t, frame)
+            } else {
+                order.push(t, frame, &mut take)
+            };
+            stopped = !on;
+            !stopped
         })?;
         if late {
             continue;
+        }
+        if !stopped {
+            order.finish(&mut take);
         }
         // The file ended before anything began in the range.
         if !opened && going {
@@ -3478,7 +3692,7 @@ impl VolInForce {
         out.set_dts(packet.dts());
         out.set_duration(packet.duration());
         out.set_position(packet.position());
-        out.set_flags(packet.flags());
+        copy_flags(packet, &mut out);
         *packet = out;
     }
 }
@@ -3765,7 +3979,7 @@ impl InForce {
         out.set_dts(packet.dts());
         out.set_duration(packet.duration());
         out.set_position(packet.position());
-        out.set_flags(packet.flags());
+        copy_flags(packet, &mut out);
         *packet = out;
         if let Some(given) = self.given.as_mut() {
             for s in &now {
@@ -4322,6 +4536,103 @@ mod tests {
         assert_eq!(entry_start(&join(&[&field_b, &p_pic])), None);
         assert_eq!(entry_start(&[0, 0, 1]), None);
         assert_eq!(entry_start(&[]), None);
+    }
+
+    /// The reference before a hole comes out after the B pictures past it,
+    /// and goes on before them; one B picture stamped ahead stays where it
+    /// came, and so does every other codec's.
+    #[test]
+    fn the_reference_before_a_hole_goes_first() {
+        let run = |codec, given: &[(f64, bool)]| {
+            let mut order = ShownOrder::new(codec, 1.0);
+            let mut out = Vec::new();
+            let mut hand = |t: f64, _: &ff::frame::Video| {
+                out.push(t);
+                true
+            };
+            for &(t, b) in given {
+                let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 16, 16);
+                frame.set_kind(if b { ff::picture::Type::B } else { ff::picture::Type::P });
+                assert!(order.push(t, &frame, &mut hand));
+            }
+            order.finish(&mut hand);
+            out
+        };
+        let mpeg2 = ff::codec::Id::MPEG2VIDEO;
+        let hole = [(1.0, true), (2.0, true), (5.0, true), (6.0, true), (3.0, false), (8.0, true), (7.0, false)];
+        assert_eq!(run(mpeg2, &hole), [1.0, 2.0, 3.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(run(mpeg2, &hole[..5]), [1.0, 2.0, 3.0, 5.0, 6.0]);
+        assert_eq!(run(ff::codec::Id::H264, &hole), hole.map(|x| x.0));
+        let stray = [(1.0, true), (60.0, true), (3.0, false), (4.0, true), (5.0, true), (6.0, false)];
+        assert_eq!(run(mpeg2, &stray), stray.map(|x| x.0));
+        assert_eq!(run(mpeg2, &stray[..3]), [1.0, 60.0, 3.0]);
+        // Shown longer than a frame, with nothing missing.
+        let held = [(1.0, true), (4.0, true), (5.0, true), (6.0, false), (7.0, true)];
+        assert_eq!(run(mpeg2, &held), held.map(|x| x.0));
+        // Film at 29.97: a frame and a half to the first B picture, and the
+        // hole after it. At the end of the read as well, and whole.
+        let film = [(1.0, false), (2.5, true), (6.0, true), (7.5, true), (5.0, false), (10.0, true), (8.5, false)];
+        assert_eq!(run(mpeg2, &film), [1.0, 2.5, 5.0, 6.0, 7.5, 8.5, 10.0]);
+        assert_eq!(run(mpeg2, &film[..5]), [1.0, 2.5, 5.0, 6.0, 7.5]);
+        // A second hole straight after what the first one held.
+        let two = [(1.0, true), (2.0, true), (5.0, true), (6.0, true), (3.0, false), (11.0, true), (9.0, false), (13.0, false)];
+        assert_eq!(run(mpeg2, &two), [1.0, 2.0, 3.0, 5.0, 6.0, 9.0, 11.0, 13.0]);
+        let whole = [(1.0, false), (2.5, true), (3.5, true), (5.0, false), (6.0, true), (7.5, false)];
+        assert_eq!(run(mpeg2, &whole), whole.map(|x| x.0));
+        let stray = [(1.0, false), (2.5, true), (60.0, true), (5.0, false), (6.0, true), (7.0, false)];
+        assert_eq!(run(mpeg2, &stray), stray.map(|x| x.0));
+    }
+
+    /// Over a hole in a copied stretch the pictures go on as they came, and
+    /// over one in the re-encode after it in the order they are shown.
+    #[test]
+    fn a_copied_stretch_can_go_on_as_decoded() {
+        let given = [(1.0, true), (2.0, true), (5.0, true), (6.0, true), (3.0, false), (7.0, false),
+            (8.0, true), (12.0, true), (9.0, false), (14.0, true), (13.0, false)];
+        let run = |until: f64| {
+            let mut order = ShownOrder::new(ff::codec::Id::VC1, 1.0);
+            let mut out = Vec::new();
+            let mut hand = |t: f64, _: &ff::frame::Video| {
+                out.push(t);
+                true
+            };
+            for (t, b) in given {
+                let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 16, 16);
+                frame.set_kind(if b { ff::picture::Type::B } else { ff::picture::Type::P });
+                assert!(if t < until && order.passes(t) { hand(t, &frame) } else { order.push(t, &frame, &mut hand) });
+            }
+            order.finish(&mut hand);
+            out
+        };
+        assert_eq!(run(7.5), [1.0, 2.0, 5.0, 6.0, 3.0, 7.0, 8.0, 9.0, 12.0, 13.0, 14.0]);
+        assert_eq!(run(f64::INFINITY), given.map(|x| x.0));
+        assert_eq!(run(0.0), [1.0, 2.0, 3.0, 5.0, 6.0, 7.0, 8.0, 9.0, 12.0, 13.0, 14.0]);
+    }
+
+    /// A hidden picture stays hidden in a packet written over, and the entry
+    /// point of a recording that opens on hidden pictures is told from an open
+    /// GOP's and from a clean one.
+    #[test]
+    fn hidden_pictures_stay_hidden() {
+        use ff::packet::Mut;
+        let mut hidden = ff::Packet::copy(&[1, 2]);
+        let both = ff::ffi::AV_PKT_FLAG_DISCARD | ff::ffi::AV_PKT_FLAG_KEY;
+        unsafe { (*hidden.as_mut_ptr()).flags = both };
+        let mut out = ff::Packet::copy(&[3]);
+        copy_flags(&hidden, &mut out);
+        assert!(crate::hidden_by_edit(&out) && out.is_key());
+
+        let point = |time: f64, lead_start: f64, leads: usize| AccessPoint {
+            time,
+            lead_start,
+            lead_indices: (1..=leads).collect(),
+            droppable: false,
+            pos: 0,
+            measured: true,
+        };
+        assert!(on_hidden_pictures(&point(0.0, 0.0, 1)));
+        assert!(!on_hidden_pictures(&point(0.5, 0.4, 2)));
+        assert!(!on_hidden_pictures(&point(0.0, 0.0, 0)));
     }
 
     #[test]

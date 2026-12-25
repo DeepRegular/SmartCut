@@ -184,10 +184,12 @@ fn default_table(bytes: &[u8]) -> String {
 /// The high half of ISO 6937, from 0xA0, less the diacritics at 0xC1 to
 /// 0xCF, which are not characters and are handled where they are read.
 ///
+/// 0xA4 is the euro sign, the one cell where DVB's table is not ISO 6937's.
+///
 /// A cell the table assigns nothing to is the geta mark, which is what is
 /// shown everywhere else here for a character there is no drawing.
 const HIGH: [char; 96] = [
-    ' ', '¡', '¢', '£', '$', '¥', '〓', '§', '¤', '‘', '“', '«', '←', '↑', '→', '↓', //
+    ' ', '¡', '¢', '£', '€', '¥', '〓', '§', '¤', '‘', '“', '«', '←', '↑', '→', '↓', //
     '°', '±', '²', '³', '×', 'µ', '¶', '·', '÷', '’', '”', '»', '¼', '½', '¾', '¿', //
     '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓', '〓',
     '〓', //
@@ -325,6 +327,7 @@ mod tests {
     fn the_high_half_of_the_default_table_is_symbols() {
         assert_eq!(decode(b"\xd3 2026", Written::Dvb), "© 2026");
         assert_eq!(decode(b"\xa2", Written::Dvb), "¢");
+        assert_eq!(decode(b"\xa4", Written::Dvb), "€");
     }
 
     /// The tables named by a selector, each read as the selector said.

@@ -38180,11 +38180,7 @@ def arrow_over_hole_77(cfg, t):
     """(77th pass, mainjs.) → and ← over a stretch with no pictures: a 29.97
     .ts with 0.9 s of pictures gone (a dropout) and held_twice_77's clip.
     Want: each press the next picture, or the one before, hole or not."""
-    ts = os.path.join(_p76_dir(cfg), "hole77.ts")
-    if not os.path.exists(ts):
-        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _p76_make(cfg, "n30.mkv"), "-vf",
-                        "setpts=N*1001/30000/TB,select='not(between(n,101,127))'", "-fps_mode", "passthrough",
-                        "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2", "-c:a", "copy", ts], check=True)
+    ts = _holed77(cfg, 101, 127, "drop77.ts")
     for v in (ts, _held77(cfg)):
         kind, whole, at = os.path.basename(v), _numbers(v), _h58_times(v)
         k = whole.index(100)
@@ -38371,7 +38367,7 @@ def row_says_77(cfg, t):
     dropped on the list, says why in Japanese."""
     a = cfg.a
     d = os.path.dirname(a) + "/"
-    says = [(f"{a}.scix: Permission denied", f"{os.path.basename(a)}.scix: Permission denied"),
+    says = [(f"{a}.scix: gone", f"{os.path.basename(a)}.scix: gone"),
             (f"cannot find /media{d}x.ts: gone", f"cannot find /media{d}x.ts: gone"),
             (f"{a}: the picture ended", "the picture ended"),
             (f"cannot find {d}x.ts: gone", "cannot find x.ts: gone")]
@@ -40204,11 +40200,7 @@ def join_in_hole_77(cfg, t):
     after it, so that what is left ends in one. The join gone to, crossed with
     → and back with ←, and (t) a place inside the hole typed. Want: only
     pictures the cut kept on the stage, each of them once either way."""
-    ts = os.path.join(_p76_dir(cfg), "hole77.ts")
-    if not os.path.exists(ts):
-        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _p76_make(cfg, "n30.mkv"), "-vf",
-                        "setpts=N*1001/30000/TB,select='not(between(n,101,127))'", "-fps_mode", "passthrough",
-                        "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2", "-c:a", "copy", ts], check=True)
+    ts = _holed77(cfg, 101, 127, "drop77.ts")
     for v in (ts, _held77(cfg)):
         kind, whole, at = os.path.basename(v), _numbers(v), _h58_times(v)
         k = whole.index(100)
@@ -40269,11 +40261,7 @@ def saved_cut_in_hole_921(cfg, t):
     inside it, and (p) the first two as a divided row's own end; then (j) two
     of them joined. Want: no picture the cut took out in the file, but (i)
     and (p) opening on the one on screen; the row's cuts left as they were."""
-    v = os.path.join(_p76_dir(cfg), "hole77.ts")
-    if not os.path.exists(v):
-        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _p76_make(cfg, "n30.mkv"), "-vf",
-                        "setpts=N*1001/30000/TB,select='not(between(n,101,127))'", "-fps_mode", "passthrough",
-                        "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2", "-c:a", "copy", v], check=True)
+    v = _holed77(cfg, 101, 127, "drop77.ts")
     whole, at = _numbers(v), _h58_times(v)
     k = whole.index(100)
     cut = lambda a, b: {"cuts": [{"a": a, "b": b}], "keyframes": [at[k + 20]]}
@@ -40494,14 +40482,16 @@ SCENARIOS.append(owed_beside_77)
 # -- end of p3main 77 --
 
 # -- p4main 77 --
-def _holed77(cfg, first, last, name):
-    """29.97 with the pictures `first`..`last` missing, the sound whole."""
+def _holed77(cfg, first, last, name, sound=False):
+    """29.97 with the pictures `first`..`last` missing, and the sound sent
+    with them, 0.3 s of it before; with `sound`, the sound is whole."""
+    off = f"between(pts*tb,{first / 29.97 - 0.3:.3f},{(last + 1) / 29.97 - 0.3:.3f})" if not sound else "0"
     v = os.path.join(_p76_dir(cfg), name)
     if not os.path.exists(v):
         subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _p76_make(cfg, "n30.mkv"), "-vf",
                         f"setpts=N*1001/30000/TB,select='not(between(n,{first},{last}))'", "-fps_mode", "passthrough",
                         "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-bf", "2", "-c:a", "copy",
-                        v + ".part.ts"], check=True)
+                        "-bsf:a", f"noise=amount=0:drop='{off}'", v + ".part.ts"], check=True)
         os.replace(v + ".part.ts", v)
     return v
 
@@ -40513,7 +40503,7 @@ def holes_77(cfg, t):
     a hole of 27 and left there; (u) the cut undone and made again; (c) a cut
     0.9.20 saved, which ends a frame past OUT: left as it is. Want: OUT's
     picture is not in the file, and nothing after the hole is lost."""
-    one, wide = _holed77(cfg, 101, 101, "hole1_77.ts"), _holed77(cfg, 101, 127, "hole27_77.ts")
+    one, wide = _holed77(cfg, 101, 101, "drop1_77.ts"), _holed77(cfg, 101, 127, "drop77.ts")
     f = 1001 / 30000
     for tag in os.environ.get("TAGS77", "1sduc"):
         v = one if tag == "1" else wide
@@ -40871,6 +40861,2541 @@ def batch_press_77(cfg, t):
 
 SCENARIOS.append(batch_press_77)
 # -- end of p3app 77 --
+
+
+# -- appjs 78 --
+def _hole78(cfg):
+    """`drop77.ts` (`saved_cut_in_hole_921`), its picture numbers and times,
+    and the place of picture 100, the last before the stretch with none."""
+    v = _holed77(cfg, 101, 127, "drop77.ts")
+    whole = _numbers(v)
+    return v, whole, _h58_times(v), whole.index(100)
+
+
+def hole_marks_78(cfg, t):
+    """(78th pass, appjs.) A saved cut that ends inside a stretch with no
+    pictures, a mark on each end of it and one 19 pictures on, written with
+    its `.keyframe`. Want the join's mark in the list, as the row's own."""
+    v, whole, at, k = _hole78(cfg)
+    end = at[k] + 0.5
+    edit = {"cuts": [{"a": at[k - 10], "b": end}], "keyframes": [at[k - 10], end, at[k + 20]]}
+    with App(cfg, "hole_marks_78", [{"path": v, "edit": edit}], {"keyframes": True}) as app:
+        files = app.export()
+        side = [f for f in files if f.endswith(".keyframe")]
+        got = open(side[0]).read().split() if side else []
+        shown = [n for n, m in zip(*(lambda g: (g, [None] + g))(_numbers([f for f in files if f.endswith(".ts")][0]))) if n != m]
+        _w74_drop(files)
+    want = [str(k - 10), str(k - 10 + 19)]
+    t.check("78hm a mark on the end of a cut run over a stretch with no pictures is in the .keyframe",
+            [x for x in got if x.isdigit()] == want and shown == whole[:k - 10] + whole[k + 1:], f"{got}, want {want}")
+
+
+SCENARIOS.append(hole_marks_78)
+
+
+def hole_wait_78(cfg, t):
+    """(78th pass, appjs.) A run asking where a row's saved cut ends (held 6 s,
+    a slow share), and a ✂ made in that wait: (s) in the same row, on screen
+    since before the run; (j) in the phone recording joined after it, its ✂
+    then waiting on the stage for OUT's picture (8 s) when the answer comes. Want both cuts in
+    the file, and in (s) the saved one still run over the stretch."""
+    v, whole, at, k = _hole78(cfg)
+    edit = {"cuts": [{"a": at[k - 10], "b": at[k] + 0.5}], "keyframes": []}
+    hold = _hold_mp4(cfg)
+    for tag in os.environ.get("TAGS78", "sj"):
+        rows = [{"path": v, "edit": edit}] + ([{"path": hold}] if tag == "j" else [])
+        with App(cfg, f"hole_wait_78{tag}", rows, {"joinAll": True} if tag == "j" else {}) as app:
+            wait_for("the reads", lambda: all(_walked(app, n + 1) for n in range(len(rows))), 120, 0.3)
+            app.open_row(len(rows), os.path.basename(rows[-1]["path"]), wait=tag == "s")
+            app.to_editor()  # hold.mp4 is variable: no picture count to wait for
+            wait_for("the row", lambda: os.path.basename(rows[-1]["path"]) in (app.state() or {}).get("title", ""), 60, 0.3)
+            _walk_landed(app)
+            time.sleep(2.0)
+            if tag == "j":
+                _jump_text(app, "0:00:00.50")
+                app.s.keys("i")
+                _jump_text(app, "0:00:01.00")
+                time.sleep(1.5)
+                _slow52(app, "preview", 8000)
+            app.to_list()
+            _slow52(app, "cuts_over_holes", 6000)
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            wait_for("the question held", lambda: _held52(app), 60, 0.1)
+            app.to_editor()
+            if tag == "s":
+                app.cut(20, 29)
+            else:
+                app.s.keys("o", "Delete")
+            time.sleep(0.5)
+            app.to_list()
+            wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+            files = [os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log")]
+            raw = _numbers(files[0]) if tag == "s" else pictures(files[0])
+            _w74_drop(files)
+            cuts = cuts_of(app.save(), len(rows))
+            if tag == "j":  # what the same rows come to with nothing waiting
+                again = app.export()
+                want = pictures(again[0])
+                _w74_drop(again)
+        if tag == "s":
+            got = [n for n, m in zip(raw, [None] + raw) if n != m]
+            want = whole[:20] + whole[30:k - 10] + whole[k + 1:]
+        else:
+            got = raw
+        t.check(f"78hw{tag} a cut made while the run asks where a saved one ends is in the file",
+                bool(cuts) and got == want,
+                f"cuts {cuts}; " + (f"extra {sorted(set(got) - set(want))[:5]} lost {sorted(set(want) - set(got))[:5]}"
+                                    if tag == "s" else f"{got} pictures, want {want}"))
+
+
+SCENARIOS.append(hole_wait_78)
+
+
+def dead_prepare_78(cfg, t):
+    """(78th pass, appjs.) A disc's run stopped while the numbers it asks for
+    (`bdav_prepare`) are never handed out; then they are. Want: 中止 ends the
+    run, the numbers handed out after it given back (no empty stream left on
+    the disc), and the next run writes both recordings from 00001 on."""
+    with App(cfg, "dead_prepare_78", clips(cfg), {"mode": "bdav"}) as app:
+        app.to_list()
+        wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        app.s.click('button.tab[data-screen="out"]')
+        time.sleep(1.0)
+        label = _said78(app)["button"]
+        _gate76(app, "bdav_prepare", True)
+        app.s.click("#run-export")
+        wait_for("the numbers asked for", lambda: _gate76(app, "bdav_prepare", True), 30, 0.2)
+        time.sleep(2.0)
+        app.s.click("#run-export")
+        info = {"ended": _ended78(app, label, 10)}
+        _gate76(app, "bdav_prepare", False, True)
+        time.sleep(2.0)
+
+        def streams():
+            return sorted((f, os.path.getsize(os.path.join(r, f)) > 0)
+                          for r, _, fs in os.walk(app.out) for f in fs if f.endswith(".m2ts"))
+        info["left"] = streams()
+        app.export()
+        info["next"] = streams()
+    t.check("78np a disc's numbers handed out after 出力中止 are given back",
+            info["ended"] and not info["left"] and info["next"] == [("00001.m2ts", True), ("00002.m2ts", True)], f"{info}")
+
+
+SCENARIOS.append(dead_prepare_78)
+
+
+def fit_replaced_78(cfg, t):
+    """(78th pass, appjs.) Two rows of one shape joined, then the second's file
+    replaced in place by a recording of another size and read again by a visit.
+    Want 出力設定 to say so of the join, as it does of the same rows added
+    afresh."""
+    home = os.path.join(cfg.work, "a78")
+    os.makedirs(home, exist_ok=True)
+    x, small = os.path.join(home, "x.ts"), os.path.join(home, "small.ts")
+    shutil.copy(cfg.a, x)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", cfg.a, "-t", "10", "-vf", "scale=320:180",
+                    "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy", small], check=True)
+
+    def said(app):
+        app.to_list()
+        app.s.click('button.tab[data-screen="outset"]')
+        time.sleep(3.0)
+        return app.s.js("return [document.getElementById('master-note').innerText,"
+                        " document.getElementById('master-why').innerText]")
+    with App(cfg, "fit_replaced_78", [{"path": cfg.a}, {"path": x}], {"joinAll": True}) as app:
+        app.to_list()
+        wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        info = {"one shape": said(app)}
+        os.replace(small, x)
+        app.s.click('button.tab[data-screen="input"]')
+        app.open_row(2, "x.ts")
+        _walk_landed(app)
+        time.sleep(1.0)
+        app.ok()
+        app.gone()
+        time.sleep(5.0)
+        info["replaced"] = said(app)
+        rows = app.save()["clips"]
+    with App(cfg, "fit_replaced_78b", rows, {"joinAll": True}) as app:
+        app.to_list()
+        wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        info["afresh"] = said(app)
+    t.check("78fr the join's fit follows a recording replaced in place",
+            info["afresh"][1] and info["replaced"] == info["afresh"] and info["one shape"] != info["afresh"], f"{info}")
+
+
+SCENARIOS.append(fit_replaced_78)
+
+
+def error_join_78(cfg, t):
+    """(78th pass, appjs.) `error_turn_78` for a join: 出力開始 on two rows
+    joined, the run's log held 15 s, so that the join has not begun; row 2's
+    file away as the row is double-clicked, back, opened again and left by OK.
+    Want the joined file written with both rows whole."""
+    x, body, head, whole = _sn71_make(cfg, "ej78", "rec")
+    _sn71_grow(x, body, len(body))
+    y = os.path.join(os.path.dirname(x), "one.ts")
+    shutil.copy(x, y)
+    info = {}
+    try:
+        with App(cfg, "error_join_78", [{"path": y}, {"path": x}], {"joinAll": True}) as app:
+            app.to_list()
+            wait_for("the reads", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.5)
+            _slow52(app, "run_log_open", 15000)
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            wait_for("the log held", lambda: _held52(app), 30, 0.1)
+            app.s.click('button.tab[data-screen="input"]')
+            _sn78_blink(app, x, 2, None)
+            info["away"] = "エラー" in (_sn71_row_text(app, 2) or "")
+            app.open_row(2, "rec")
+            _walk_landed(app, 300)
+            app.ok()
+            app.gone(60)
+            app.to_list()
+            info["held still"] = _held52(app)
+            app.s.click('button.tab[data-screen="out"]')
+            wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+            info["said"] = _said78(app)
+            fs = [f for f in os.listdir(app.out) if not f.endswith(".log")]
+            info["pictures"] = [pictures(os.path.join(app.out, f)) for f in fs]
+        t.check("78ej a row in error for a moment before its join began is in it",
+                info["away"] and info["held still"] and info["pictures"] == [2 * len(whole)], f"{info}")
+    finally:
+        shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+SCENARIOS.append(error_join_78)
+
+
+def pick_alike_78(cfg, t):
+    """(78th pass, appjs.) ジョブ追加 (the picker's answer made up) with two
+    projects of one name in two folders, then the first of them again. Want
+    two jobs, and the second helping refused -- also with the queue read back
+    from its file by a tool opened afresh."""
+    with App(cfg, "pick_alike_78", clips(cfg)) as a:
+        a.to_list()
+        wait_for("the reads", lambda: all(_walked(a, k) for k in (1, 2)), 120, 0.5)
+        doc = a.save()
+    picks = []
+    for d in ("one", "two"):
+        os.makedirs(os.path.join(a.dir, d), exist_ok=True)
+        picks.append(os.path.join(a.dir, d, "same.scproj"))
+        with open(picks[-1], "w") as f_:
+            json.dump(doc, f_)
+
+    def pick(tool, path):
+        tool.s.js("window.__pick78 = arguments[0]; if (!window.__was78) { window.__was78 = window.fetch;"
+                  " window.fetch = function (u, o) { return /plugin(%3A|:)dialog(%7C|[|])open/.test(String(u))"
+                  "  ? Promise.resolve(new Response(JSON.stringify([window.__pick78]), { status: 200,"
+                  "    headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'ok' } }))"
+                  "  : window.__was78.call(window, u, o); }; }", path)
+        tool.s.click("#batch-add")
+        time.sleep(3.0)
+        return len(_w64_queue(tool)["jobs"]), _said78(tool)["list"] or tool.s.js(
+            "return document.getElementById('batch-note').innerText")
+    info = {}
+    with _W64Batch(cfg, "pick_alike_78_tool", a) as tool:
+        info["first"] = pick(tool, picks[0])
+        info["alike"] = pick(tool, picks[1])
+        info["again"] = pick(tool, picks[0])
+    with _W64Batch(cfg, "pick_alike_78_tool2", a) as tool:
+        time.sleep(3.0)
+        info["again, opened afresh"] = pick(tool, picks[1])
+    t.check("78pa two projects of one name are two jobs, and one twice is one",
+            [v[0] for v in info.values()] == [1, 2, 2, 2] and info["again"][1], f"{info}")
+
+
+SCENARIOS.append(pick_alike_78)
+# -- end of appjs 78 --
+
+
+def cut_then_end_78(cfg, t):
+    """(78th pass, mainjs.) O and Del on a variable-rate recording and, a quarter
+    of a second later while the stage has yet to answer, the next thing: (i) End
+    and I, (t) IN's tab dragged, (n) 無劣化 IN / OUT, (k) Ctrl+Del. Want: the
+    ✂ made on what was selected when Del was pressed. (i) goes on to a second
+    Del, which takes the last picture from the IN put down in the wait."""
+    v = _p76_make(cfg, "vfr.mp4")
+    whole, at = _numbers(v), _h58_times(v)
+    long = at[-1] + 1 / 30
+    out = 90
+    for tag in "itnk":
+        with App(cfg, f"cut_then_end_78{tag}", [{"path": v}]) as app:
+            app.open_row(1, "vfr", wait=False)
+            app.to_editor()
+            wait_for("the editor", lambda: "vfr" in app.state()["title"], 60, 0.3)
+            _walk_landed(app)
+            time.sleep(2.0)
+            for key, k in (("i", 40), ("o", out)):
+                _jump_text(app, f"0:00:0{at[k]:.3f}")
+                _h58_settle(app, 0.8)
+                if key == "o":
+                    _slow52(app, "preview", 1500)
+                app.s.keys(key)
+                time.sleep(0.4)
+            app.s.keys("Delete")
+            time.sleep(0.25)
+            if tag == "i":
+                app.s.keys("End")
+                time.sleep(0.25)
+                app.s.keys("i")
+            elif tag == "t":
+                _p76_move(app, _p76_x(app, at[40] / long), _p76_x(app, at[60] / long))
+            elif tag == "n":
+                app.s.click("#snap")
+            else:
+                app.s.keys("Control+Delete")
+            time.sleep(9.0)
+            _slow52(app, "preview", 0)
+            if tag == "i":
+                app.s.keys("Delete")
+                time.sleep(2.0)
+            cut = cuts_of(app.save(), 1)
+            files = app.export()
+            got = _numbers(files[0]) if files else []
+            _w74_drop(files)
+        gone = [k for k, n in enumerate(whole) if n not in got]
+        want = list(range(40, out + 1)) + ([len(whole) - 1] if tag == "i" else [])
+        t.check(f"78m{tag} a ✂ still asking the stage is made whatever is pressed next", gone == want,
+                f"gone {gone[:2]}..{gone[-3:]}, {len(gone)}, want {len(want)}; cuts {cut}")
+
+
+SCENARIOS.append(cut_then_end_78)
+
+
+def cuts_meet_78(cfg, t):
+    """(78th pass, mainjs.) A constant rate whose stamps are rounded: two
+    pictures cut, then from the join on two more. Want: one stretch gone, not
+    two with some microseconds of the recording standing between them."""
+    for kind in ("n60.ts", "n24.mp4", "n30.mkv"):
+        v = _p76_make(cfg, kind)
+        with App(cfg, f"cuts_meet_78{kind[:3]}", [{"path": v}]) as app:
+            app.open_row(1, kind)
+            _walk_landed(app)
+            time.sleep(1.0)
+            for a, b in ((40, 40), (40, 41), (40, 42)):
+                app.cut(a, b)
+                time.sleep(0.8)
+            cut = cuts_of(app.save(), 1)
+            bits = [round(y[0] - x[1], 7) for x, y in zip(cut, cut[1:])]
+        t.check(f"78mm {kind}: cuts from a join on meet", cut != [] and all(b <= 0 for b in bits), f"{cut}, between {bits}")
+
+
+SCENARIOS.append(cuts_meet_78)
+
+def cut_speed_78(cfg, t):
+    """(78th pass, mainjs; EXTRA, needs OTHER_GUI.) I, five times →, O and Del
+    on the row SPEED_ON names, ten times over, in this version and the
+    other, turn about, twice each: seconds a round, and for the Del alone
+    until the counter has it."""
+    this, other = cfg.gui, os.environ["OTHER_GUI"]
+    v = os.environ.get("SPEED_ON", cfg.a)
+    got = {}
+    try:
+        for _ in range(2):
+            for name, gui in (("this", this), ("other", other)):
+                cfg.gui = gui
+                with App(cfg, "cut_speed_78", [{"path": v}]) as app:
+                    app.open_row(1, os.path.basename(v))
+                    _walk_landed(app, 300)
+                    _h58_settle(app, 3.0)
+                    app.goto(3000)
+                    _h58_settle(app, 1.0)
+                    dels, t0 = [], time.time()
+                    for _ in range(10):
+                        app.s.keys("i")
+                        for _ in range(5):
+                            app.s.keys("Right")
+                        app.s.keys("o")
+                        n = app.state()["frames"]
+                        t1 = time.time()
+                        app.s.keys("Delete")
+                        wait_for("the cut", lambda: app.state()["frames"] < n, 10, 0.01)
+                        dels.append(time.time() - t1)
+                    got.setdefault(name, []).append(
+                        [round((time.time() - t0) / 10, 3), round(sorted(dels)[5], 3), app.state()["frames"]])
+    finally:
+        cfg.gui = this
+    best = {k: [min(r[i] for r in rs) for i in (0, 1)] for k, rs in got.items()}
+    t.check("78ms marking and cutting an ordinary row is no slower than in the other version",
+            all(a <= b * 1.5 + 0.1 for a, b in zip(best["this"], best["other"])), f"[a round, a Del, pictures] {got}")
+
+
+EXTRA.append(cut_speed_78)
+# -- end of mainjs 78 --
+
+
+# -- waits 78 --
+def _said78(app):
+    return app.s.js(
+        "const v = (id) => { const e = document.getElementById(id); return e && !e.hidden ? e.textContent : null; };"
+        "return { state: v('out-state'), note: v('out-note'), list: v('queue-note'),"
+        " button: document.getElementById('run-export').innerText, off: document.getElementById('run-export').disabled,"
+        " rows: [...document.querySelectorAll('#out-list > li')].map((l) => l.innerText.replace(/\\s+/g, ' ')) }")
+
+
+def _ended78(app, label, secs):
+    try:
+        wait_for("the run's end", lambda: _said78(app)["button"] == label, secs, 0.2)
+        return True
+    except Failure:
+        return False
+
+
+def _outs78(app):
+    return sorted(f for f in os.listdir(app.out) if not f.endswith(".log"))
+
+
+def error_row_run_78(cfg, t):
+    """(78th pass, waits; EXTRA.) Three rows of a project, the second's file not
+    there as the list reads it (a share that was away for a moment). (s) a
+    file apiece, (j) one joined file. Want: the run says that the row is not
+    in what it wrote; and the file back, a double-click reads the row again
+    with its cuts, and the next run has it."""
+    home = os.path.join(cfg.work, "w78")
+    os.makedirs(home, exist_ok=True)
+    x, away = os.path.join(home, "away.mkv"), os.path.join(home, "away.off")
+    for tag in os.environ.get("TAGS78", "sj"):
+        shutil.copy(cfg.b, away)
+        if os.path.exists(x):
+            os.remove(x)
+        rows = [{"path": cfg.a}, {"path": x, "edit": {"cuts": [{"a": 1.0, "b": 2.0}], "keyframes": []}}, {"path": cfg.b}]
+        with App(cfg, f"error_row_run_78{tag}", rows, {"joinAll": True} if tag == "j" else {}) as app:
+            app.to_list()
+            wait_for("the reads", lambda: _walked(app, 1) and _walked(app, 3), 120, 0.5)
+            time.sleep(1.0)
+            info = {"row 2": _sn71_row_text(app, 2)}
+            app.s.double_click("#cliplist > li:nth-child(2) .nm")
+            time.sleep(1.5)
+            info["pressed while away"] = [app.editor() is not None, _said78(app)["list"]]
+            app.to_list()
+            files = app.export()
+            time.sleep(0.5)
+            info["said"] = _said78(app)
+            info["files"] = [(os.path.basename(f), pictures(f)) for f in files if not f.endswith(".log")]
+            for f in files:
+                os.remove(f)
+            app.s.click('button.tab[data-screen="input"]')
+            os.replace(away, x)
+            app.s.double_click("#cliplist > li:nth-child(2) .nm")
+            try:
+                wait_for("its read", lambda: _walked(app, 2), 15, 0.5)
+                info["read again"] = True
+            except Failure:
+                info["read again"] = False
+            info["next"] = [pictures(f) for f in app.export() if not f.endswith(".log")]
+            info["saved cuts"] = cuts_of(app.save(), 2)
+        said = " ".join(str(info["said"][k]) for k in ("state", "note"))
+        t.check(f"78e{tag} a row that could not be read is said to be left out of the run", "away" in said, f"{info}")
+        t.check(f"78f{tag} and can be read again with its cuts", info["read again"] and info["saved cuts"] == [(1, 2)]
+                and (len(info["next"]) == 3 if tag == "s" else info["next"] > [n for _, n in info["files"]]), f"{info}")
+
+
+EXTRA.append(error_row_run_78)
+
+
+def dead_hole_stop_78(cfg, t):
+    """(78th pass, waits; EXTRA.) The look at where a row's cuts end
+    (`cuts_over_holes`) never answers. (s) at the first of two rows, (j) in a
+    join, (q) the window's cross in it, キャンセル, then 中止, (e) the cross and
+    終了する. Want: 中止 ends the run, nothing written, the state line about what
+    is waited for, a save taken, and the next run writes everything."""
+    cut = {"cuts": [{"a": 1.0, "b": 2.0}], "keyframes": []}
+    for tag in os.environ.get("TAGS78", "sjqe"):
+        with App(cfg, f"dead_hole_stop_78{tag}", [{"path": cfg.a, "edit": cut}, {"path": cfg.b, "edit": cut}],
+                 {"joinAll": True} if tag == "j" else {}) as app:
+            app.to_list()
+            wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+            app.save()
+            pid, info = app.gui_pid(), {}
+            app.s.click('button.tab[data-screen="out"]')
+            time.sleep(1.0)
+            label = _said78(app)["button"]
+            _gate76(app, "cuts_over_holes", True)
+            app.s.click("#run-export")
+            wait_for("the look asked for", lambda: _gate76(app, "cuts_over_holes", True), 30, 0.2)
+            time.sleep(3.0)
+            info["said"] = _said78(app)
+            if tag in "qe":
+                _cross_main76(app)
+                wait_for("the question", app.dialogs, 6, 0.2)
+                _quit_answer(app, "Escape" if tag == "q" else "Tab Return")
+                time.sleep(1.0)
+            if tag == "e":
+                try:
+                    wait_for("the program to go", lambda: app.gui_pid() != pid, 10, 0.2)
+                    info["gone"] = True
+                except Failure:
+                    info["gone"] = False
+                t.check("78he 終了する in that wait", info["gone"] and not _outs78(app), f"{info}")
+                continue
+            app.to_list()
+            app.s.click("#run-export")
+            info["ended"] = _ended78(app, label, 10)
+            info["after"] = _said78(app)
+            info["files"] = _outs78(app)
+            info["saved"] = len(app.save()["clips"])
+            _gate76(app, "cuts_over_holes", False, True)
+            time.sleep(0.5)
+            info["next"] = [pictures(f) for f in app.export() if not f.endswith(".log")]
+        t.check(f"78h{tag} 出力中止 while the look at a cut's end never answers",
+                info["ended"] and not info["files"] and len(info["next"]) == (1 if tag == "j" else 2), f"{info}")
+
+
+EXTRA.append(dead_hole_stop_78)
+
+
+def dead_turn_stop_78(cfg, t):
+    """(78th pass, waits; EXTRA.) What else a row's turn waits for, never
+    answering as row 2's turn comes (row 1's export held till then): (n) the
+    question whether the name is a recording's (`names_an_input`, a stat of
+    every recording), (p) the plan shown over it (`clip_plan`). 中止, and then
+    the share is back. Want: 中止 ends the run."""
+    cut = {"cuts": [{"a": 1.0, "b": 2.0}], "keyframes": []}
+    for tag in os.environ.get("TAGS78", "np"):
+        cmd = {"n": "names_an_input", "p": "clip_plan"}[tag]
+        with App(cfg, f"dead_turn_stop_78{tag}", [{"path": cfg.a, "edit": cut}, {"path": cfg.b, "edit": cut}]) as app:
+            app.to_list()
+            wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+            label = _begin77(app)
+            _gate76(app, cmd, True)
+            app.s.js("window.__go74 = true")
+            info = {}
+            wait_for("the look asked for", lambda: _gate76(app, cmd, True), 30, 0.2)
+            time.sleep(2.0)
+            app.s.click("#run-export")
+            info["ended"] = _ended78(app, label, 10)
+            info["said"] = _said78(app)
+            info["saved"] = len(app.save()["clips"])
+            app.s.click('button.tab[data-screen="out"]')
+            _gate76(app, cmd, False, True)
+            info["ended once it answered"] = _ended78(app, label, 30)
+            info["files"] = _outs78(app)
+        t.check(f"78t{tag} 出力中止 while {cmd} never answers at a row's turn ends the run", info["ended"], f"{info}")
+
+
+EXTRA.append(dead_turn_stop_78)
+
+
+def holes_cost_78(cfg, t):
+    """(78th pass, waits; EXTRA.) What the look at the cuts' ends costs an
+    ordinary broadcast cut in CUTS78 places: ms and bytes read, beside the
+    plan's. FILE78 names the recording. Prints; fails over 1 s."""
+    v = os.environ.get("FILE78", cfg.a)
+    n = int(os.environ.get("CUTS78", "12"))
+    d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", v],
+                             capture_output=True, text=True).stdout.split()[0])
+    cuts = [[d * (i + 0.3) / n, d * (i + 0.6) / n] for i in range(n)]
+    with App(cfg, "holes_cost_78", [{"path": v}]) as app:
+        app.to_list()
+        wait_for("the read", lambda: _walked(app, 1), 600, 0.5)
+        time.sleep(8.0)
+        pid = app.gui_pid()
+        read = lambda: int(re.search(r"rchar: (\d+)", open(f"/proc/{pid}/io").read()).group(1))  # noqa: E731
+        got = []
+        for _ in range(3):
+            r0 = read()
+            app.s.js("window.__c78 = null; const t0 = performance.now();"
+                     "window.__TAURI__.core.invoke('cuts_over_holes', { path: arguments[0], cuts: arguments[1] })"
+                     ".then((e) => { window.__c78 = [performance.now() - t0, e]; }, (e) => { window.__c78 = [-1, String(e)]; });", v, cuts)
+            ms, ends = wait_for("the answer", lambda: app.s.js("return window.__c78"), 120, 0.05)
+            got.append((round(ms), (read() - r0) >> 20))
+        same = [abs(a[1] - b[1]) < 1e-6 for a, b in zip(ends, cuts)] if ms >= 0 else ends
+        t.check("78c the look at the cuts' ends is quick on an ordinary recording", ms >= 0 and max(g[0] for g in got[1:]) < 1000,
+                f"{os.path.basename(v)} {d:.0f}s {n} cuts: (ms, MiB) {got}; ends unmoved {same}")
+
+
+EXTRA.append(holes_cost_78)
+def gone_look_78(cfg, t):
+    """(78th pass, waits; EXTRA.) A row read and cut, its file away as it is
+    double-clicked (a share that blinked), and back 2 s later. Want: the next
+    double-click opens it. And the project saved then, opened again, has the
+    row read with its cut."""
+    home = os.path.join(cfg.work, "w78")
+    os.makedirs(home, exist_ok=True)
+    x = os.path.join(home, "blink.mkv")
+    shutil.copy(cfg.b, x)
+    rows = [{"path": cfg.a}, {"path": x, "edit": {"cuts": [{"a": 1.0, "b": 2.0}], "keyframes": []}}]
+    with App(cfg, "gone_look_78", rows) as app:
+        app.to_list()
+        wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        time.sleep(2.0)
+        os.replace(x, x + ".off")
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        time.sleep(2.0)
+        info = {"away": [_said78(app)["list"], (_sn71_row_text(app, 2) or "")[:80]]}
+        os.replace(x + ".off", x)
+        time.sleep(0.5)
+        app.to_list()
+        app.s.double_click("#cliplist > li:nth-child(2) .nm")
+        time.sleep(4.0)
+        info["back"] = [app.editor() is not None, _said78(app)["list"], (_sn71_row_text(app, 2) or "")[:80]]
+        saved = app.save()["clips"]
+    with App(cfg, "gone_look_78b", saved) as app:
+        app.to_list()
+        try:
+            wait_for("the reads", lambda: _walked(app, 2), 60, 0.5)
+            info["reopened"] = cuts_of(app.save(), 2)
+        except Failure:
+            info["reopened"] = None
+    t.check("78g a row whose file was away for a moment opens once it is back", info["back"][0], f"{info}")
+    t.check("78g the project opened again has it with its cut", info["reopened"] == [(1, 2)], "")
+
+
+EXTRA.append(gone_look_78)
+def job_stop_reading_78(cfg, t):
+    """(78th pass, waits; EXTRA.) The batch tool, two jobs, the first's list
+    being read for as long as it likes (`index_clip` never answers). (o) the
+    job's own 中止: want the queue on the next job within 10 s; (a) then
+    すべて中止: want the queue over. Nothing written of the first."""
+    with App(cfg, "job_stop_reading_78", clips(cfg)) as a:
+        a.to_list()
+        wait_for("the reads", lambda: all(_walked(a, k) for k in (1, 2)), 120, 0.5)
+        a.save()
+        a.s.js("return window.__TAURI__.core.invoke('batch_beat')")
+        beat = wait_for("batch.beat", lambda: [os.path.join(x, "batch.beat") for x, _, fs in
+                                               os.walk(a.env["XDG_CONFIG_HOME"]) if "batch.beat" in fs], 10)[0]
+        time.sleep(0.5)
+        with open(beat, "w") as f_:
+            f_.write(f"{a.gui_pid()} {int(time.time()) + 3600}")
+        a.s.js("document.getElementById('enlist-export').click()")
+        q = wait_for("one job", lambda: (lambda q: q if len(q["jobs"]) == 1 else None)(_w64_queue(a)), 20, 0.3)
+    job2 = os.path.join(a.dir, "second.scproj")
+    shutil.copy(q["jobs"][0]["path"], job2)
+    qpath = os.path.join(os.path.dirname(beat), "batch.json")
+    body = json.load(open(qpath))
+    body["jobs"].append({"path": job2, "label": "", "state": "waiting", "note": "", "edited": 0, "born": ""})
+    with open(qpath, "w") as f_:
+        json.dump(body, f_)
+    os.remove(beat)
+    rows = lambda: tool.s.js("return [...document.querySelectorAll('#batch-list > li')]"  # noqa: E731
+                             ".map((li) => li.innerText.replace(/\\s+/g, ' ').slice(0, 160))")
+    with _W64Batch(cfg, "job_stop_reading_78_tool", a) as tool:
+        wait_for("two jobs", lambda: len(rows()) == 2, 30, 0.5)
+        _gate76(tool, "index_clip", True)
+        tool.s.click("#batch-go")
+        tool.answer(True, timeout=3)
+        wait_for("the first list's read", lambda: _gate76(tool, "index_clip", True), 60, 0.2)
+        time.sleep(1.0)
+        info = {"reading": rows()}
+        tool.s.js("document.querySelector('#batch-list > li:nth-child(1) [data-stop]').click()")
+        time.sleep(10.0)
+        info["10 s on"] = rows()
+        state = [j["state"] for j in _w64_queue(tool)["jobs"]]
+        tool.s.js("document.getElementById('batch-stop-all').click()")
+        time.sleep(3.0)
+        info["all stopped"] = [rows(), tool.s.js("return document.getElementById('batch-go').disabled")]
+    t.check("78j a job's own 中止 while its list is being read goes on to the next job", state[1] == "running",
+            f"states {state}; {info}")
+    t.check("78j すべて中止 in that wait ends the queue", info["all stopped"][1] is False, "")
+
+
+EXTRA.append(job_stop_reading_78)
+def dead_disc_start_78(cfg, t):
+    """(78th pass, waits; EXTRA.) A disc of recordings started while the look
+    at what a recording says of its programme (`programme`) never answers:
+    出力中止 ends the run, a save is taken, and the next run, the share
+    back, writes the disc."""
+    with App(cfg, "dead_disc_start_78", clips(cfg), {"mode": "bdav"}) as app:
+        _gate76(app, "programme", True)
+        app.to_list()
+        wait_for("the reads", lambda: all(_walked(app, k) for k in (1, 2)), 120, 0.5)
+        app.save()
+        app.s.click('button.tab[data-screen="out"]')
+        time.sleep(1.0)
+        label = _said78(app)["button"]
+        app.s.click("#run-export")
+        time.sleep(4.0)
+        info = {"held": [_gate76(app, "programme", True), _said78(app)]}
+        app.s.click("#run-export")
+        info["ended"] = _ended78(app, label, 10)
+        info["after"] = _said78(app)
+        info["saved"] = len(app.save()["clips"])
+        _gate76(app, "programme", False, True)
+        info["ended once it answered"] = _ended78(app, label, 30)
+    t.check("78k 出力中止 while a recording's programme never answers ends a disc's run", info["ended"], f"{info}")
+
+
+EXTRA.append(dead_disc_start_78)
+# -- end of waits 78 --
+
+
+def refusals_said_78(cfg, t):
+    """(78th pass, shared; EXTRA.) Refusals that stood in English under a
+    Japanese window, each met as a user meets it: an output folder that cannot
+    be made, the same for a disc, and the divide box given a size of which a
+    part would last less than a second."""
+    shut = os.path.join(cfg.media, "shut78")
+    os.makedirs(shut, exist_ok=True)
+    os.chmod(shut, 0o555)
+    seen = {}
+    try:
+        for mode in ("file", "bdav"):
+            settings = {"mode": mode, "dir": os.path.join(shut, "x"), "subfolder": ""}
+            with App(cfg, f"refusals_said_78_{mode}", [{"path": cfg.a}], settings) as app:
+                app.to_list()
+                wait_for("the row's read", lambda: _walked(app, 1), 120, 0.5)
+                if mode == "file":
+                    app.s.click("#cliplist > li:nth-child(1) .nm")
+                    wait_for("分割 to be offered", lambda: app.s.js(
+                        "return !document.getElementById('divide-clip').disabled"), 60)
+                    app.s.click("#divide-clip")
+                    wait_for("the divide box", lambda: app.s.js(
+                        "return !document.getElementById('divide').hidden"), 5)
+                    app.s.js("const f = document.getElementById('divide-rule'); f.value = 'size';"
+                             "f.dispatchEvent(new Event('change'));"
+                             "const v = document.getElementById('divide-value'); v.value = '0.0001';"
+                             "v.dispatchEvent(new Event('input'));")
+                    seen["divide"] = wait_for("the box's answer", lambda: (lambda x: x if "求められ" in x else None)(
+                        app.s.js("return document.getElementById('divide-preview').textContent")), 30, 0.3)
+                    app.s.click("#divide-cancel")
+                app.s.click('button.tab[data-screen="out"]')
+                time.sleep(1.0)
+                app.s.click("#run-export")
+                seen[mode] = wait_for("the refusal", lambda: (lambda x: x if "できませ" in x or "making" in x else None)(
+                    app.s.js("return document.getElementById('out-note').textContent + ' / ' +"
+                             " [...document.querySelectorAll('#out-list > li.error .note')]"
+                             ".map((n) => n.textContent + ' | ' + n.title).join(' / ')")), 30, 0.3)
+    finally:
+        os.chmod(shut, 0o755)
+        shutil.rmtree(shut, ignore_errors=True)
+    t.check("78s a division refused is said in Japanese", "1 秒より短く" in seen.get("divide", ""), f"{seen}")
+    t.check("78s an output folder that cannot be made is said in Japanese",
+            all("作成できません" in seen.get(m, "") and "making" not in seen[m] and "denied" not in seen[m]
+                for m in ("file", "bdav")), f"{seen}")
+
+
+EXTRA.append(refusals_said_78)
+# -- end of shared 78 --
+
+
+def disc_error_says_why_78(cfg, t):
+    """(78th pass, tauri; EXTRA.) A disc of recordings started into a folder
+    that cannot be written to: the refusal gives the system's reason and not
+    only what was being made."""
+    shut = os.path.join(cfg.media, "shutwhy78")
+    os.makedirs(shut, exist_ok=True)
+    os.chmod(shut, 0o555)
+    said = ""
+    try:
+        settings = {"mode": "bdav", "dir": shut, "subfolder": ""}
+        with App(cfg, "disc_error_says_why_78", [{"path": cfg.a}], settings) as app:
+            app.to_list()
+            wait_for("the row's read", lambda: _walked(app, 1), 120, 0.5)
+            app.s.click('button.tab[data-screen="out"]')
+            time.sleep(1.0)
+            app.s.click("#run-export")
+            said = wait_for("the refusal", lambda: (lambda x: x if "できませ" in x or "making" in x else None)(
+                app.s.js("return document.getElementById('out-note').textContent + ' / ' +"
+                         " [...document.querySelectorAll('#out-list > li.error .note')]"
+                         ".map((n) => n.textContent + ' | ' + n.title).join(' / ')")), 30, 0.3)
+    finally:
+        os.chmod(shut, 0o755)
+        shutil.rmtree(shut, ignore_errors=True)
+    t.check("78t a disc that cannot be started says why",
+            "BDAV" in said and ("（許可が" in said or "（アクセスする権限が" in said), said)
+
+
+EXTRA.append(disc_error_says_why_78)
+# -- end of tauri 78 --
+
+
+
+# -- seen 78 --
+def _sn78_blink(app, x, n, body=None):
+    """Row `n` double-clicked while its file is away (エラー), the file put
+    back -- written on to all of `body` meanwhile, where given."""
+    app.to_list()
+    os.replace(x, x + ".off")
+    app.s.double_click(f"#cliplist > li:nth-child({n}) .nm")
+    wait_for("the row in error", lambda: "エラー" in (_sn71_row_text(app, n) or ""), 20, 0.2)
+    if body is not None:
+        _sn71_grow(x + ".off", body, len(body))
+    os.replace(x + ".off", x)
+    time.sleep(0.6)
+
+
+def error_turn_78(cfg, t):
+    """(78th pass, seen; EXTRA.) A run of two rows, the first's `export` held
+    as a long recording holds it. Row 2's file is away for a moment as the row
+    is double-clicked (エラー), and back. (p) nothing more; (o) double-clicked
+    again, which opens it, and OK; (r) and pictures 100-109 cut; (w) the same
+    with the window still up; (g) as r, grown from 2/5 to 5/5 while away. Want:
+    row 2 written by the run, as the window showed it."""
+    for tag in os.environ.get("TAGS78", "porwg"):
+        x, body, head, whole = _sn71_make(cfg, f"et78{tag}", "rec")
+        if tag != "g":
+            _sn71_grow(x, body, len(body))
+        info = {}
+        try:
+            with App(cfg, f"error_turn_78{tag}", [{"path": cfg.a}, {"path": x}]) as app:
+                app.to_list()
+                wait_for("the reads", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.5)
+                if not app.s.js(_W74_GATE):
+                    raise Failure("could not hold the list's export")
+                app.s.click('button.tab[data-screen="out"]')
+                label = wait_for("the start button", lambda: app.s.js(
+                    "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+                app.s.click("#run-export")
+                wait_for("row 1 being written", lambda: app.s.js("return window.__at74") == 1, 60, 0.1)
+                app.s.click('button.tab[data-screen="input"]')
+                _sn78_blink(app, x, 2, body if tag == "g" else None)
+                if tag != "p":
+                    try:
+                        app.open_row(2, "rec")
+                        _walk_landed(app, 300)
+                        time.sleep(1.5)
+                        if tag != "o":
+                            app.cut(100, 109)
+                            time.sleep(0.8)
+                        info["shown"] = app.state()["frames"]
+                        if tag != "w":
+                            app.ok()
+                            app.gone(60)
+                    except Failure as e:
+                        info["not opened"] = str(e)[:120]
+                app.to_list()
+                info["row"] = _sn71_row_text(app, 2)
+                app.s.js("window.__go74 = true")
+                app.s.click('button.tab[data-screen="out"]')
+                wait_for("the end of the run", lambda: app.s.js(
+                    "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+                info["said"] = _said78(app)
+                fs = [f for f in os.listdir(app.out) if "rec" in f and not f.endswith(".log")]
+                got = _numbers(os.path.join(app.out, fs[0])) if fs else []
+                app.s.click('button.tab[data-screen="input"]')
+            want = whole if tag in "po" else whole[:100] + whole[110:]
+            t.check(f"78t{tag} a row in error for a moment during a run, opened again", got == want,
+                    f"{info}; got {len(got)} want {len(want)}")
+        finally:
+            shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(error_turn_78)
+
+
+def error_grown_78(cfg, t):
+    """(78th pass, seen; EXTRA.) A recording still being written, read at 2/5
+    and cut from picture 150 to the end, whose file is away for a moment and
+    comes back whole. (n) out of a project, away as the list reads it; (k)
+    away at a double-click, double-clicked again, OK once the walk landed;
+    (q) OK at once; (x) Escape; (c) pictures 20-29 cut too; (s) saved while
+    in エラー, the project opened again. Want: the cut runs to the end."""
+    for tag in os.environ.get("TAGS78", "nkqxcs"):
+        x, body, head, whole = _sn71_make(cfg, f"eg78{tag}", "rec")
+        info = {}
+        try:
+            with App(cfg, f"error_grown_78{tag}", [{"path": x}]) as app:
+                app.to_list()
+                wait_for("the read", lambda: _walked(app, 1), 300, 0.5)
+                app.open_row(1, "rec")
+                _walk_landed(app, 300)
+                time.sleep(1.0)
+                app.cut(150, app.state()["frames"] - 1)
+                time.sleep(0.5)
+                app.ok()
+                app.gone(60)
+                time.sleep(1.5)
+                if tag == "n":
+                    p = app.save()
+                else:
+                    _sn78_blink(app, x, 1, None if tag == "s" else body)
+                    if tag == "s":
+                        p = app.save()
+                    else:
+                        app.open_row(1, "rec")
+                        if tag != "q":
+                            _walk_landed(app, 300)
+                            time.sleep(1.0)
+                        if tag == "c":
+                            app.cut(20, 29)
+                            time.sleep(0.5)
+                        if tag == "x":
+                            app.escape(expect_dialog=False)
+                        else:
+                            app.ok()
+                        app.gone(60)
+                        app.to_list()
+                        wait_for("the row read", lambda: _walked(app, 1), 120, 0.5)
+                        time.sleep(1.0)
+                        info["row"] = _sn71_row_text(app, 1)
+                        got = _sn71_out(app, ["rec"])["rec"]
+                        info["cuts"] = cuts_of(app.save(), 1)
+            if tag in "ns":
+                info["cutEnd"] = p["clips"][0].get("cutEnd")
+                if tag == "n":
+                    os.replace(x, x + ".off")
+                with App(cfg, f"error_grown_78{tag}2", p["clips"]) as app:
+                    app.to_list()
+                    if tag == "n":
+                        wait_for("the row in error", lambda: "エラー" in (_sn71_row_text(app, 1) or ""), 60, 0.3)
+                        os.replace(x + ".off", x)
+                    _sn71_grow(x, body, len(body))
+                    if tag == "n":
+                        app.s.double_click("#cliplist > li:nth-child(1) .nm")
+                    wait_for("the read", lambda: _walked(app, 1), 300, 0.5)
+                    time.sleep(1.0)
+                    got = _sn71_out(app, ["rec"])["rec"]
+                    info["cuts"] = cuts_of(app.save(), 1)
+            want = [n for n in whole[:150] if tag != "c" or not 20 <= n < 30]
+            t.check(f"78g{tag} a cut to the end of a grown recording whose file was away for a moment", got == want,
+                    f"{info}; got {_sn71_len(got)} want {len(want)}")
+        finally:
+            shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+
+
+EXTRA.append(error_grown_78)
+
+
+def _sn78_hole(cfg):
+    """The numbered 20 s of `_dg64_make` with pictures 230-257 left out, the
+    sound sent with them too (0.3 s before: whole, it is a still), and the
+    byte its 2/5, and the middle of that stretch, end at."""
+    x, _, _, _ = _dg64_make(cfg, "hole78")
+    shutil.rmtree(os.path.dirname(x), ignore_errors=True)
+    d = os.path.join(cfg.work, "divgrow64")
+    v = os.path.join(d, "drop78.ts")
+    if not os.path.exists(v):
+        _m50_ff(["-i", os.path.join(d, "whole.ts"), "-vf", "setpts=N/25/TB,select='not(between(n,230,257))'",
+                 "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "3",
+                 "-sc_threshold", "0", "-c:a", "copy", "-bsf:a", "noise=amount=0:drop='between(pts*tb,8.9,10.02)'",
+                 "-f", "mpegts", v + ".part.ts"])
+        os.replace(v + ".part.ts", v)
+    with open(v, "rb") as f_:
+        body = f_.read()
+    raw = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos",
+                          "-of", "csv=p=0", v], capture_output=True, text=True).stdout
+    pos = [int(p.strip().strip(",")) for p in raw.splitlines() if p.strip().strip(",").isdigit()]
+    return body, _numbers(v), (len(body) * 2 // 5) // 188 * 188, (pos[230] - 188) // 188 * 188
+
+
+def grown_hole_78(cfg, t):
+    """(78th pass, seen; EXTRA.) A recording still being written that has a
+    stretch with no pictures (230-257). (e) read at 2/5, opened whole, 180-229
+    cut, OK; (r) the same during a run, row 1's export held; (w) with the
+    window up; (t) read as it ends inside the stretch, cut from 150 to the
+    end, then whole; (o) and opened again before the run; (f) as t, cut
+    150-159; (s) a project's cut ending half way into the stretch, past the
+    end the list read. Want: just what was cut gone."""
+    body, whole, two, inside = _sn78_hole(cfg)
+    k = whole.index(229) + 1
+    d = os.path.join(cfg.work, "divgrow64", "gh78")
+    for tag in os.environ.get("TAGS78", "erwtofs"):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        x = os.path.join(d, "rec.ts")
+        with open(x, "wb") as o:
+            o.write(body[:inside if tag in "tof" else two])
+        row = {"path": x}
+        if tag == "s":
+            row["edit"] = {"cuts": [{"a": 7.2, "b": 9.7}], "keyframes": []}
+        info = {}
+        with App(cfg, f"grown_hole_78{tag}", [{"path": cfg.a}, row]) as app:
+            app.to_list()
+            wait_for("the reads", lambda: _walked(app, 1) and _walked(app, 2), 300, 0.5)
+            held = tag in "rw"
+            if held:
+                app.s.js(_W74_GATE)
+                app.s.click('button.tab[data-screen="out"]')
+                label = wait_for("the start button", lambda: app.s.js(
+                    "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+                app.s.click("#run-export")
+                wait_for("row 1 being written", lambda: app.s.js("return window.__at74") == 1, 60, 0.1)
+                app.s.click('button.tab[data-screen="input"]')
+            if tag in "erws":
+                _sn71_grow(x, body, len(body))
+            if tag != "s":
+                app.open_row(2, "rec")
+                _walk_landed(app, 300)
+                time.sleep(1.5)
+                n = info["frames"] = app.state()["frames"]
+                a, b = {"t": (150, n - 1), "o": (150, n - 1), "f": (150, 159)}.get(tag, (180, 229))
+                app.cut(a, b)
+                time.sleep(0.8)
+                info["left"] = app.state()["frames"]
+                if tag != "w":
+                    app.ok()
+                    app.gone(60)
+                time.sleep(1.0)
+            if tag in "tof":
+                _sn71_grow(x, body, len(body))
+            if tag == "o":
+                app.open_row(2, "rec")
+                _walk_landed(app, 300)
+                time.sleep(1.0)
+                info["again"] = app.state()["frames"]
+                app.ok()
+                app.gone(60)
+                time.sleep(1.0)
+            if held:
+                app.to_list()
+                app.s.js("window.__go74 = true")
+                app.s.click('button.tab[data-screen="out"]')
+                wait_for("the end of the run", lambda: app.s.js(
+                    "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+                fs = [f for f in os.listdir(app.out) if "rec" in f and not f.endswith(".log")]
+                got = _numbers(os.path.join(app.out, fs[0])) if fs else []
+                app.s.click('button.tab[data-screen="input"]')
+            else:
+                got = _sn71_out(app, ["rec"])["rec"]
+            info["cuts"] = cuts_of(app.save(), 2)
+        want = {"t": whole[:150], "o": whole[:150], "f": whole[:150] + whole[160:]}.get(tag, whole[:180] + whole[k:])
+        # A picture held over the stretch may be written twice.
+        one = [n for n, m in zip(got, [None] + got) if n != m] if isinstance(got, list) else got
+        t.check(f"78h{tag} a growing recording with a stretch of no pictures", one == want,
+                f"{info}; got {_sn71_len(one)} want {len(want)}, extra "
+                f"{sorted(set(one) - set(want))[:5] if isinstance(one, list) else one}, lost "
+                f"{sorted(set(want) - set(one))[:5] if isinstance(one, list) else ''}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(grown_hole_78)
+
+def grown_hole_more_78(cfg, t):
+    """(78th pass, seen; EXTRA.) The recording of grown_hole_78, read as it
+    ends inside the stretch with no pictures and then whole. (2) cut from 150
+    to the end, a run, whole, a second run; (c) that row duplicated before it
+    is whole; (u) that cut taken back with Ctrl+Z and 100-109 cut; (d) divided
+    in two; (b) cut to the end and run from the queue by the batch tool.
+    Want: what was cut gone, no picture lost or written by two parts."""
+    body, whole, two, inside = _sn78_hole(cfg)
+    d = os.path.join(cfg.work, "divgrow64", "gm78")
+
+    def once(got):
+        return [n for n, m in zip(got, [None] + got) if n != m] if isinstance(got, list) else got
+
+    for tag in os.environ.get("TAGS78", "2cudb"):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        x = os.path.join(d, "rec.ts")
+        with open(x, "wb") as o:
+            o.write(body[:inside])
+        info, got, want = {}, None, None
+        a = App(cfg, f"grown_hole_more_78{tag}", [{"path": x}])
+        with a as app:
+            app.to_list()
+            wait_for("the read", lambda: _walked(app, 1), 300, 0.5)
+            if tag == "d":
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                wait_for("分割 to be offered", lambda: app.s.js(
+                    "return !document.getElementById('divide-clip').disabled"), 60)
+                app.s.click("#divide-clip")
+                wait_for("the divide box", lambda: app.s.js(
+                    "return !document.getElementById('divide').hidden"), 5)
+                app.s.js("const f = document.getElementById('divide-rule'); f.value = 'parts';"
+                         "f.dispatchEvent(new Event('change'));"
+                         "const v = document.getElementById('divide-value'); v.value = '2';"
+                         "v.dispatchEvent(new Event('input'));")
+                wait_for("分割 to be pressable", lambda: app.s.js(
+                    "return !document.getElementById('divide-ok').disabled"), 30)
+                app.s.click("#divide-ok")
+                wait_for("two rows", lambda: app.rows() == 2, 10)
+            else:
+                app.open_row(1, "rec")
+                _walk_landed(app, 300)
+                time.sleep(1.5)
+                app.cut(150, app.state()["frames"] - 1)
+                time.sleep(0.8)
+                if tag == "u":
+                    app.s.keys("Control+z")
+                    time.sleep(0.8)
+                    info["back"] = app.state()["frames"]
+                    app.cut(100, 109)
+                    time.sleep(0.8)
+                info["left"] = app.state()["frames"]
+                app.ok()
+                app.gone(60)
+                app.to_list()
+                time.sleep(1.0)
+            if tag == "c":
+                app.s.click("#cliplist > li:nth-child(1) .nm")
+                wait_for("複製", lambda: not app.s.js(
+                    "return document.getElementById('duplicate-clip').disabled"), 15)
+                app.s.click("#duplicate-clip")
+                wait_for("two rows", lambda: app.rows() == 2, 10)
+            if tag == "2":
+                first = app.export()
+                info["first"] = [pictures(f) for f in first if not f.endswith(".log")]
+                for f in first:
+                    os.remove(f)
+                app.s.click('button.tab[data-screen="input"]')
+            if tag == "b":
+                app.s.js("return window.__TAURI__.core.invoke('batch_beat')")
+                beat = wait_for("batch.beat", lambda: [os.path.join(p, "batch.beat") for p, _, fs in
+                                                       os.walk(app.env["XDG_CONFIG_HOME"]) if "batch.beat" in fs], 10)[0]
+                with open(beat, "w") as f_:
+                    f_.write(f"{app.gui_pid()} {int(time.time()) + 3600}")
+                app.s.js("document.getElementById('enlist-export').click()")
+                wait_for("one job", lambda: len(_w64_queue(app)["jobs"]) == 1, 60, 0.3)
+            else:
+                _sn71_grow(x, body, len(body))
+                files = [f for f in app.export() if not f.endswith(".log")]
+                got = sorted((once(_numbers(f)) for f in files), key=lambda n: n[0] if n else -1)
+                info["cuts"] = [cuts_of(app.save(), k + 1) for k in range(app.rows())]
+        if tag == "b":
+            os.remove(beat)
+            _sn71_grow(x, body, len(body))
+            with _W64Batch(cfg, "grown_hole_more_78_tool", a) as tool:
+                wait_for("the job", lambda: tool.s.js(
+                    "return document.querySelectorAll('#batch-list > li').length") == 1, 30, 0.5)
+                tool.s.click("#batch-go")
+                jobs = wait_for("the queue to run", lambda: (lambda js: js if all(
+                    j["state"] in ("done", "error", "skipped") for j in js) else None)(_w64_queue(tool)["jobs"]), 300, 0.5)
+                info["jobs"] = [(j["state"], j.get("note")) for j in jobs]
+            got = [once(_numbers(os.path.join(a.out, f))) for f in os.listdir(a.out) if not f.endswith(".log")]
+        if tag == "d":
+            info["parts"] = [(p[0], p[-1], len(p)) for p in got if p]
+            got, want = [sum(got, [])], [whole]
+        else:
+            want = {"c": [whole[:150]] * 2, "u": [whole[:100] + whole[110:]]}.get(tag, [whole[:150]])
+        t.check(f"78m{tag} a growing recording with a stretch of no pictures, {len(want)} file(s)", got == want,
+                f"{info}; got {[_sn71_len(g) for g in got]} want {[len(w) for w in want]}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+EXTRA.append(grown_hole_more_78)
+# -- end of seen 78 --
+
+
+# -- p2app 78 --
+def late_cut_78(cfg, t):
+    """(78th pass, p2app.) A ✂ made while a run asks whether the row's name is
+    an input's (`names_an_input`, held 6 s: a slow share), after the row was
+    settled for its turn: (v) hold.mp4, its ✂ waiting on the stage (10 s) past
+    that answer; (j) the same, joined after a.ts; (h) `drop77.ts` with a saved
+    cut ending in its dropout, another ✂ landing at once; (u) the same ✂ made
+    before the run and taken back in the wait. Want the file the same row
+    comes to with nothing waiting."""
+    hv, whole, at, k = _hole78(cfg)
+    edit = {"cuts": [{"a": at[k - 10], "b": at[k] + 0.5}], "keyframes": []}
+    hold = _hold_mp4(cfg)
+    for tag in os.environ.get("TAGS78", "vjhu"):
+        rows = {"v": [{"path": hold}], "j": [{"path": cfg.a}, {"path": hold}]}.get(tag, [{"path": hv, "edit": edit}])
+        name = os.path.basename(rows[-1]["path"])
+        with App(cfg, f"late_cut_78{tag}", rows, {"joinAll": True} if tag == "j" else {}) as app:
+            wait_for("the reads", lambda: all(_walked(app, n + 1) for n in range(len(rows))), 120, 0.3)
+            app.open_row(len(rows), name, wait=tag in "hu")
+            app.to_editor()
+            wait_for("the row", lambda: name in (app.state() or {}).get("title", ""), 60, 0.3)
+            _walk_landed(app)
+            time.sleep(2.0)
+            if tag in "vj":
+                _jump_text(app, "0:00:00.50")
+                app.s.keys("i")
+                _jump_text(app, "0:00:01.00")
+                time.sleep(1.5)
+                _slow52(app, "preview", 10000)
+            if tag == "u":
+                app.cut(20, 29)
+                time.sleep(1.0)
+            app.to_list()
+            _slow52(app, "names_an_input", 6000)
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            wait_for("the question held", lambda: _held52(app), 60, 0.1)
+            app.to_editor()
+            if tag == "h":
+                app.cut(20, 29)
+            elif tag == "u":
+                app.s.keys("Control+z")
+            else:
+                app.s.keys("o", "Delete")
+            time.sleep(0.5)
+            app.to_list()
+            wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+            files = [os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log")]
+            got = [_numbers(f) if tag in "hu" else pictures(f) for f in files]
+            _w74_drop(files)
+            cuts = cuts_of(app.save(), len(rows))
+            again = app.export()
+            want = [_numbers(f) if tag in "hu" else pictures(f) for f in again]
+            _w74_drop(again)
+        t.check(f"78lc{tag} a cut made or taken back while the run asks about names is in the file as in the next",
+                bool(cuts) and len(got) == 1 and got == want,
+                f"cuts {cuts}; got {[g if isinstance(g, int) else len(g) for g in got]}"
+                f" want {[g if isinstance(g, int) else len(g) for g in want]}")
+
+
+SCENARIOS.append(late_cut_78)
+
+
+def gauge_fits_78(cfg, t):
+    """(78th pass, p2app.) The gauge and 収める where the pictures are MPEG-2
+    out of (m) an .mkv whose mono AAC states no rate, all the sound encoded
+    again: priced at 96 kbit/s and written at 192; (v) an .mp4 beside a high
+    rate of sound. Want the price at what the list comes to on a disc, and
+    the disc within the size asked."""
+    at = os.path.join(cfg.work, "gauge_fits_78")
+    pct = lambda g: float((re.search(r"[（(]([\d.]+)%[）)]", g["note"]) or [0, "nan"])[1])
+    for tag, ext, sound in (("m", "mkv", ["-ac", "1", "-b:a", "96k"]), ("v", "mp4", ["-ac", "2", "-b:a", "320k"])):
+        shutil.rmtree(at, ignore_errors=True)
+        os.makedirs(os.path.join(at, "plain"))
+        os.makedirs(os.path.join(at, "fit"))
+        v = os.path.join(at, f"mpeg2.{ext}")
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=720x480:r=30000/1001:d=60", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=60:a=0.3",
+                        "-c:v", "mpeg2video", "-b:v", "1500k", "-maxrate", "2500k", "-bufsize", "2M", "-g", "15", "-bf", "2",
+                        "-c:a", "aac", *sound, v], check=True)
+        with App(cfg, f"gauge_fits_78{tag}", [{"path": v}],
+                 {"mode": "bdav", "dir": os.path.join(at, "plain"), "subfolder": "", "discTitle": "F",
+                  "audio": "reencode" if tag == "m" else "smart"}) as app:
+            app.to_list()
+            wait_for("the row read", lambda: _walked(app, 1), 120, 0.5)
+            app.export()
+            real = _bdav_bytes(os.path.join(at, "plain"))
+            disc = int(real * 0.8)
+            app.s.click('button.tab[data-screen="outset"]')
+            app.s.js("const i = document.getElementById('out-dir'); i.value = arguments[0];"
+                     " i.dispatchEvent(new Event('input', {bubbles: true}));", os.path.join(at, "fit"))
+            app.s.js("const s = document.getElementById('out-disc'); const o = document.createElement('option');"
+                     " o.value = String(arguments[0]); o.textContent = 'test'; s.appendChild(o); s.value = o.value;"
+                     " s.dispatchEvent(new Event('input', {bubbles: true}));", disc)
+            wait_for("the gauge on the small disc", lambda: "超過" in _gauge(app)["note"], 60, 0.25)
+            time.sleep(1.0)
+            over = _gauge(app)
+            priced = pct(over) / 100 * disc
+            app.s.click("#out-fit")
+            fitted = wait_for("収める's answer", lambda: (lambda g: g if "トランスコード" in g["note"] else None)(_gauge(app)), 30, 0.2)
+            app.export()
+            wrote = _bdav_bytes(os.path.join(at, "fit"))
+        t.check(f"78gf{tag} the gauge prices the list at what it comes to", 0.98 * real <= priced <= 1.15 * real,
+                f"priced {priced / 1e6:.2f} MB, written {real / 1e6:.2f} MB; {over['note']!r}")
+        t.check(f"78gf{tag} 収める fits it onto the disc", 0.8 * disc < wrote <= disc,
+                f"{wrote} bytes of {disc}; {fitted['note']!r}")
+    shutil.rmtree(at, ignore_errors=True)
+
+
+SCENARIOS.append(gauge_fits_78)
+
+
+def queue_from_78(cfg, t):
+    """(78th pass, p2app; EXTRA, needs OTHER_GUI: an older version's gui.) A
+    queue whose jobs know the project they were picked as (`from`), opened by
+    the older batch tool, a job moved and run there, and opened here again.
+    Want both jobs still there, still refusing a second helping, and the
+    older tool to write what they say."""
+    this, other = cfg.gui, os.environ["OTHER_GUI"]
+    with App(cfg, "queue_from_78", clips(cfg)) as a:
+        a.to_list()
+        wait_for("the reads", lambda: all(_walked(a, k) for k in (1, 2)), 120, 0.5)
+        doc = a.save()
+    picks = []
+    for d in ("one", "two"):
+        os.makedirs(os.path.join(a.dir, d), exist_ok=True)
+        picks.append(os.path.join(a.dir, d, "same.scproj"))
+        with open(picks[-1], "w") as f_:
+            json.dump(doc, f_)
+
+    def pick(tool, path):
+        tool.s.js("window.__pick78 = arguments[0]; if (!window.__was78) { window.__was78 = window.fetch;"
+                  " window.fetch = function (u, o) { return /plugin(%3A|:)dialog(%7C|[|])open/.test(String(u))"
+                  "  ? Promise.resolve(new Response(JSON.stringify([window.__pick78]), { status: 200,"
+                  "    headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'ok' } }))"
+                  "  : window.__was78.call(window, u, o); }; }", path)
+        tool.s.click("#batch-add")
+        time.sleep(3.0)
+        return len(_w64_queue(tool)["jobs"])
+    info = {}
+    try:
+        with _W64Batch(cfg, "queue_from_78_a", a) as tool:
+            info["picked"] = [pick(tool, p) for p in picks]
+        cfg.gui = other
+        with _W64Batch(cfg, "queue_from_78_b", a) as tool:
+            wait_for("two jobs", lambda: tool.s.js(
+                "return document.querySelectorAll('#batch-list > li').length") == 2, 30, 0.5)
+            tool.s.click("#batch-list > li:nth-child(2)")
+            tool.s.keys("Control+\ue013")
+            time.sleep(1.0)
+            tool.s.click("#batch-go")
+            jobs = wait_for("the queue to run", lambda: (lambda js: js if all(
+                j["state"] in ("done", "error", "skipped") for j in js) else None)(_w64_queue(tool)["jobs"]), 300, 0.5)
+            info["older"] = [(j["state"], j.get("note"), j.get("from")) for j in jobs]
+        cfg.gui = this
+        with _W64Batch(cfg, "queue_from_78_c", a) as tool:
+            time.sleep(3.0)
+            info["again"] = [pick(tool, p) for p in picks]
+    finally:
+        cfg.gui = this
+    t.check("78qf a queue through the older tool and back", info["picked"] == [1, 2] and info["again"] == [2, 2]
+            and [j[0] for j in info["older"]] == ["done", "done"], f"{info}")
+
+
+EXTRA.append(queue_from_78)
+# -- end of p2app 78 --
+
+
+# -- p2main 78 --
+def _vfr_row78(cfg, name, kind="vfr.mp4"):
+    """The editor on `kind`, its walk in: (App, path, picture times, their numbers)."""
+    v = _p76_make(cfg, kind)
+    return App(cfg, name, [{"path": v}]), v, _h58_times(v), _numbers(v)
+
+
+def _up78(app, kind):
+    app.open_row(1, kind.split(".")[0], wait=False)
+    app.to_editor()
+    wait_for("the editor", lambda: kind.split(".")[0] in app.state()["title"], 60, 0.3)
+    _walk_landed(app)
+    time.sleep(2.0)
+
+
+def wheel_in_play_78(cfg, t):
+    """(78th pass, p2main.) A wheel notch while the recording plays, and a
+    second one a second later. Want: each step taken there and then, on a
+    variable rate as on a constant one, not five seconds on."""
+    for kind in ("vfr.mp4", "n30.mkv"):
+        app, _, _, _ = _vfr_row78(cfg, f"wheel_in_play_78{kind[:3]}", kind)
+        with app:
+            _up78(app, kind)
+            took = []
+            for _ in range(2):
+                app.s.keys(" ")
+                time.sleep(1.5)
+                app.s.js("document.getElementById('preview').dispatchEvent(new WheelEvent('wheel',"
+                         "{ deltaY: 100, bubbles: true, cancelable: true }));")
+                took.append(_h58_settle(app, 7.0))
+        t.check(f"78pw {kind}: a wheel notch during playback is taken at once", max(took) < 3.0, f"{took} s")
+
+
+SCENARIOS.append(wheel_in_play_78)
+
+
+def inner_cut_78(cfg, t):
+    """(78th pass, p2main.) Picture 40 cut, then Ctrl+Del with IN on the
+    picture before the join: what lies inside begins at the join. Want: one
+    stretch gone, no microseconds of the recording between the two cuts."""
+    for kind in ("n60.ts", "n24.mp4", "n30.mkv"):
+        app, _, _, _ = _vfr_row78(cfg, f"inner_cut_78{kind[:3]}", kind)
+        with app:
+            _up78(app, kind)
+            app.cut(40, 40)
+            time.sleep(0.8)
+            app.goto(39)
+            app.s.keys("i")
+            app.goto(45)
+            app.s.keys("o")
+            n = app.state()["frames"]
+            time.sleep(0.3)
+            app.s.keys("Control+Delete")
+            wait_for("the cut", lambda: app.state()["frames"] == n - 5, 10)
+            time.sleep(0.5)
+            cut = cuts_of(app.save(), 1)
+            bits = [round(y[0] - x[1], 7) for x, y in zip(cut, cut[1:])]
+        t.check(f"78pi {kind}: a cut of the inside from a join on meets it", cut != [] and all(b <= 0 for b in bits),
+                f"{cut}, between {bits}")
+
+
+SCENARIOS.append(inner_cut_78)
+
+
+def late_stage_78(cfg, t):
+    """(78th pass, p2main.) On a variable-rate recording with the stage late:
+    (t) O, Del and Ctrl+Shift+H, (d) I twice on one picture and one 取消,
+    (h) ← on the first picture and then →, (b) IN's tab dragged to the very
+    end and Del; (w) at a constant rate → as the walk lands. (l) A row left
+    with a ✂ and an I waiting, then two ✂s on the next, still being walked.
+    Want: (t) the Trim line of the timeline as cut, (d) nothing left to take
+    back, (h) picture 1, (b) the last picture gone, (w) one picture on,
+    (l) both ✂s made at once."""
+    v = _p76_make(cfg, "vfr.mp4")
+    whole, at = _numbers(v), _h58_times(v)
+    long = at[-1] + 1 / 30
+    for tag in os.environ.get("TAGS78", "tdhb"):
+        with App(cfg, f"late_stage_78{tag}", [{"path": v}]) as app:
+            _up78(app, "vfr.mp4")
+            undo = lambda: app.s.js("return !document.getElementById('undo-cut').disabled")  # noqa: E731,B023
+            if tag == "t":
+                beside = os.path.dirname(v)
+                trims = lambda: [os.path.join(beside, f) for f in os.listdir(beside) if f.endswith(".trim.avs")]  # noqa: E731,B023
+                for f in trims():
+                    os.remove(f)
+                _jump_text(app, f"0:00:0{at[40]:.3f}")
+                app.s.keys("i")
+                _jump_text(app, f"0:00:0{at[90]:.3f}")
+                time.sleep(1.0)
+                _slow52(app, "preview", 1500)
+                app.s.keys("o")
+                time.sleep(0.3)
+                app.s.keys("Delete")
+                time.sleep(0.25)
+                app.s.keys("Control+Shift+h")
+                said = []
+                for _ in range(2):
+                    wait_for("the Trim line", trims, 20)
+                    time.sleep(0.5)
+                    with open(trims()[0], encoding="utf-8-sig") as fh:
+                        said.append(fh.read().strip())
+                    os.remove(trims()[0])
+                    if len(said) == 1:
+                        time.sleep(5.0)
+                        _slow52(app, "preview", 0)
+                        app.s.keys("Control+Shift+h")
+                good, info = said[0] == said[1] and "++" in said[1], said
+            elif tag == "d":
+                _slow52(app, "preview", 700)
+                _jump_text(app, f"0:00:0{at[40] + 0.004:.3f}")
+                app.s.keys("i")
+                _h58_settle(app, 2.0)
+                info = [undo()]
+                app.s.keys("i")
+                time.sleep(1.5)
+                app.s.keys("Control+z")
+                time.sleep(1.5)
+                info.append(undo())
+                good = info == [True, False]
+            elif tag == "h":
+                app.s.keys("Home")
+                _h58_settle(app, 1.0)
+                _slow52(app, "preview", 600)
+                app.s.keys("Left")
+                time.sleep(0.2)
+                app.s.keys("Right")
+                _h58_settle(app, 2.0)
+                info = _shown_number(app, 360)
+                good = info == whole[1]
+            else:
+                _jump_text(app, f"0:00:0{at[40]:.3f}")
+                app.s.keys("i")
+                _h58_settle(app, 1.0)
+                _slow52(app, "preview", 1500)
+                _p76_move(app, _p76_x(app, at[40] / long), _p76_x(app, 1.0))
+                time.sleep(0.25)
+                app.s.keys("Delete")
+                time.sleep(6.0)
+                cut = cuts_of(app.save(), 1)
+                files = app.export()
+                got = _numbers(files[0]) if files else []
+                _w74_drop(files)
+                good, info = got == whole[:-1], f"cuts {cut}, {len(got)} of {len(whole)} written"
+        t.check(f"78pl{tag} pressed before the stage has answered", good, f"{info}")
+    if "w" in os.environ.get("TAGS78", "w"):
+        for kind in ("n30.mkv", "n60.ts"):
+            f = _p76_make(cfg, kind)
+            with App(cfg, f"late_stage_78w{kind[:3]}", [{"path": cfg.a}, {"path": f}]) as app:
+                app.open_row(1, "a.ts")
+                _walk_landed(app)
+                time.sleep(1.0)
+                _slow52(app, "open_source", 6000)
+                app.open_row(2, kind, wait=False)
+                app.to_editor()
+                wait_for("the outline", lambda: kind in app.state()["title"] and app.state()["frames"], 60, 0.1)
+                app.goto(60)
+                _h58_settle(app, 1.0)
+                was = app.state()["at"]
+                _slow52(app, "preview", 600)
+                _walk_landed(app)
+                time.sleep(0.15)
+                app.s.keys("Right")
+                _h58_settle(app, 2.0)
+                info = [was, app.state()["at"], _shown_number(app, 360)]
+            t.check(f"78plw {kind}: → as the walk lands is one picture", info == [60, 61, 61], f"{info}")
+    if "l" in os.environ.get("TAGS78", "l"):
+        f = _p76_make(cfg, "n30.mkv")
+        with App(cfg, "late_stage_78l", [{"path": v}, {"path": f}]) as app:
+            _up78(app, "vfr.mp4")
+            _jump_text(app, f"0:00:0{at[40]:.3f}")
+            app.s.keys("i")
+            _h58_settle(app, 1.0)
+            _jump_text(app, f"0:00:0{at[90]:.3f}")
+            time.sleep(1.0)
+            _slow52(app, "preview", 25000)
+            app.s.keys("o", "Delete")
+            time.sleep(0.3)
+            app.s.keys("i")
+            time.sleep(0.3)
+            _slow52(app, "preview", 0)
+            _slow52(app, "open_source", 15000)
+            app.open_row(2, "n30", wait=False)
+            app.to_editor()
+            wait_for("the outline", lambda: "n30" in app.state()["title"] and app.state()["frames"], 60, 0.1)
+            took = []
+            for a, b in ((20, 29), (40, 49)):
+                app.goto(a)
+                app.s.keys("i")
+                app.goto(b)
+                app.s.keys("o")
+                n, t0 = app.state()["frames"], time.time()
+                app.s.keys("Delete")
+                try:
+                    wait_for("the cut", lambda: app.state()["frames"] < n, 20, 0.05)  # noqa: B023
+                except Failure:
+                    pass
+                took.append(round(time.time() - t0, 2))
+        t.check("78pll cuts on the row after one left asking are not held", max(took) < 2.0, f"{took} s")
+
+
+SCENARIOS.append(late_stage_78)
+
+def strip_trim_78(cfg, t):
+    """(78th pass, p2main.) The film strip of an .mp4 trimmed with `ffmpeg -ss
+    X -c copy`, which opens on pictures its edit list hides. Want: no cell
+    empty from the first on, and the first cell the first picture shown."""
+    d = _p76_dir(cfg)
+    for cut in ("1.5", "2.4"):
+        v = os.path.join(d, f"trim78_{cut}.mp4")
+        if not os.path.exists(v):
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", cut, "-i", _p76_make(cfg, "n24.mp4"),
+                            "-c", "copy", v], check=True)
+        whole = _numbers(v)
+        with App(cfg, f"strip_trim_78{cut[0]}", [{"path": v}]) as app:
+            app.open_row(1, "trim78")
+            _walk_landed(app)
+            app.s.keys("Home")
+            app.s.js("const s = document.getElementById('strip-step'); s.value = 'win:6';"
+                     " s.dispatchEvent(new Event('change', { bubbles: true }));")
+            _h58_settle(app, 2.0)
+            time.sleep(2.0)
+            cells = app.s.js(
+                "const s = document.getElementById('strip').getBoundingClientRect();"
+                "return [...document.querySelectorAll('#strip figure')].filter((f) => {"
+                "  const r = f.getBoundingClientRect(); return r.right > s.left && r.left < s.right; })"
+                ".map((f) => (f.querySelector('img') ? Number(f.dataset.src) : null));")
+            import base64
+            shot = os.path.join(cfg.work, "runs", f"strip_trim_78_{cut}.png")
+            with open(shot, "wb") as f:
+                f.write(base64.b64decode(app.s._("GET", f"/element/{app.s.find('#strip')}/screenshot")))
+            nums = [n for n in _strip_numbers(app, 360) if n is not None]
+        first = next((i for i, c in enumerate(cells) if c is not None), None)
+        body = cells[first:] if first is not None else []
+        while body and body[-1] is None:
+            body.pop()
+        t.check(f"78ps {cut}: the strip of a trimmed .mp4 has its first picture and no empty cell",
+                len(body) > 2 and None not in body and body[0] < 0.02 and nums[0] == whole[0] and nums == sorted(set(nums)),
+                f"cells {cells}, pictures {nums}, the first of the file {whole[0]}; {shot}")
+
+
+SCENARIOS.append(strip_trim_78)
+
+def _strip_cells78(app):
+    """The film strip's cells in view: [source time or null, width, red line,
+    the picture's url], left to right."""
+    return app.s.js(
+        "const s = document.getElementById('strip').getBoundingClientRect();"
+        "return [...document.querySelectorAll('#reel figure')].filter((f) => {"
+        "  const r = f.getBoundingClientRect(); return r.right > s.left + 1 && r.left < s.right - 1; })"
+        ".map((f) => [f.dataset.src === undefined ? null : Number(f.dataset.src), Math.round(f.getBoundingClientRect().width),"
+        "  f.classList.contains('seam'), f.querySelector('img') ? f.querySelector('img').src : null]);")
+
+
+def _strip_shot78(cfg, app, name):
+    import base64
+    shot = os.path.join(cfg.work, "runs", name + ".png")
+    with open(shot, "wb") as f:
+        f.write(base64.b64decode(app.s._("GET", f"/element/{app.s.find('#strip')}/screenshot")))
+    return shot
+
+
+def _strip_mode78(app, value):
+    app.s.js("const s = document.getElementById('strip-step'); s.value = arguments[0];"
+             " s.dispatchEvent(new Event('change', { bubbles: true }));", value)
+
+
+def strip_join_78(cfg, t):
+    """(78th pass, p2main.) A recording with an entry point every half second
+    and six cuts, of 0.4 s to 30 s, the playhead put from ten pictures before
+    a join to ten after it, in the automatic, the 30 s and the 3 min window.
+    Want: the cells round the join the same all the while -- where each begins,
+    its width, its picture -- and a red line on every join in view."""
+    d = _p76_dir(cfg)
+    v = os.path.join(d, "strip78g.mkv")
+    if not os.path.exists(v):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=320x180:r=30000/1001:d=240,hue=s=0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset",
+                        "ultrafast", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", v], check=True)
+    at = _h58_times(v)
+    # The two last joins stand 20 pictures apart.
+    gone = [(301, 313), (650, 662), (1207, 1267), (2003, 2900), (4001, 4021), (4041, 4061)]
+    edit = {"cuts": [{"a": at[a], "b": at[b]} for a, b in gone], "keyframes": []}
+    joins, kept, last = [], 0, 0
+    for a, b in gone:
+        kept += a - last
+        last = b
+        joins.append(kept)
+    for mode in os.environ.get("MODES78", "auto,win:30,win:180").split(","):
+        tell, line, took, shots = [], [], [], []
+        with App(cfg, f"strip_join_78{mode[-2:]}", [{"path": v, "edit": edit}]) as app:
+            app.open_row(1, "strip78g")
+            _walk_landed(app)
+            _strip_mode78(app, mode)
+            _h58_settle(app, 2.0)
+            app.s.js("window.__reel78 = 0; new MutationObserver(() => { window.__reel78 = performance.now(); })"
+                     ".observe(document.getElementById('reel'), { childList: true });")
+            for j in (joins[1], joins[4]):
+                seen = {}
+                for k in (-10, -5, -2, -1, 0, 1, 5, 10):
+                    t0 = app.s.js("return performance.now()")
+                    app.goto(j + k)
+                    _h58_settle(app, 0.8)
+                    took.append(app.s.js("return window.__reel78") - t0)
+                    cells = _strip_cells78(app)
+                    if k in (-1, 1) and j == joins[1]:
+                        shots.append(_strip_shot78(cfg, app, f"strip_join_78_{mode[-2:]}_{k:+d}"))
+                        # The recording is grey: what is red across the
+                        # pictures (30 px down) is the line.
+                        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", shots[-1], "-vf",
+                                              "crop=iw:1:0:30", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                             capture_output=True).stdout
+                        drawn = sum(raw[x] > raw[x + 1] + 50 for x in range(0, len(raw) - 2, 3))
+                        if drawn < 2 * sum(c[2] for c in cells) or not drawn:
+                            line.append((j + k, f"{drawn} red pixels over the pictures"))
+                    w = sum(c[1] for c in cells) / 4
+                    x, near = 0, []
+                    mid = 2 * w
+                    for c in cells:
+                        if abs(x - mid) < w and c[0] is not None:
+                            near.append((round(c[0], 3), c[1], c[2]))
+                        x += c[1]
+                    seen[k] = near
+                    own = [c for c in cells if c[0] is not None and any(abs(c[0] - at[b]) < 1e-3 for _, b in gone)]
+                    lo, hi = min(c[0] for c in cells if c[0] is not None), max(c[0] for c in cells if c[0] is not None)
+                    want = [round(at[b], 3) for _, b in gone if lo + 1e-3 < at[b] <= hi]
+                    red = [round(c[0], 3) for c in cells if c[2] and c[0] > lo + 1e-3]
+                    if k in (-1, 1):
+                        seen[k].append(tuple(_url_number(app, c[3], 180) for c in own))
+                        _probe_away(app)
+                        seen[k], seen[f"pic{k}"] = seen[k][:-1], seen[k][-1]
+                    if red != want and not (mode == "win:180" and set(red) <= set(want) and len(want) - len(red) <= 1):
+                        line.append((j + k, red, want))
+                base = seen[0]
+                for k, near in seen.items():
+                    if isinstance(k, str):
+                        continue
+                    both = {c[0] for c in near} & {c[0] for c in base}
+                    if not both:
+                        tell.append((j + k, "nothing in common"))
+                        continue
+                    lo, hi = min(both), max(both)
+                    x, y = ([c for c in q if lo <= c[0] <= hi] for q in (near, base))
+                    if x != y:
+                        tell.append((j + k, sorted(set(x) ^ set(y))[:4]))
+                if seen["pic-1"] != seen["pic1"]:
+                    tell.append((j, "pictures", seen["pic-1"], seen["pic1"]))
+        took.sort()
+        t.check(f"78pj {mode}: the cells round a join stand still as the playhead goes over it", not tell, f"{tell[:4]}")
+        t.check(f"78pj {mode}: a red line on every join", not line,
+                f"{line[:3]}; press to strip {took[len(took) // 2]:.0f} ms, at most {took[-1]:.0f}; {shots}")
+
+
+SCENARIOS.append(strip_join_78)
+
+def strip_frames_join_78(cfg, t):
+    """(78th pass, p2main.) The strip a picture a cell, pictures 60 to 69
+    cut (ten short, so the clock leaps a third of a second), the playhead on
+    the pictures round the join. Want: the picture before the join and the one
+    after it in one cell each, no cell empty, and the red line on the latter."""
+    rff = os.path.expanduser("~/media/rff_clip.ts")
+    kinds = os.environ.get("KINDS78", "n30.mkv,n60.ts,n24.mp4,half.ts,vfr.mp4,rff").split(",")
+    for kind in kinds:
+        if kind == "rff" and not os.path.exists(rff):
+            continue
+        v = rff if kind == "rff" else _p76_make(cfg, kind)
+        # `half.ts` repeats a field from its 100th picture on: cut round there.
+        lo = 95 if kind == "half.ts" else 60
+        at, whole = _h58_times(v), [] if kind == "rff" else _numbers(v)
+        bad, shots = [], []
+        with App(cfg, f"strip_frames_join_78{kind[:3]}", [{"path": v}]) as app:
+            app.open_row(1, os.path.basename(v).split(".")[0], wait=False)
+            app.to_editor()
+            _walk_landed(app)
+            time.sleep(1.5)
+            _jump_text(app, f"0:00:0{at[lo]:.3f}")
+            app.s.keys("i")
+            _h58_settle(app, 1.0)
+            _jump_text(app, f"0:00:0{at[lo + 9]:.3f}")
+            app.s.keys("o")
+            time.sleep(1.5)
+            app.s.keys("Delete")
+            time.sleep(1.5)
+            # By the cut as it was made: a time typed to the millisecond can
+            # name the picture beside.
+            (ca, cb), = cuts_of(app.save(), 1)
+            app.to_editor()
+            # The recording's clock starts with its sound where that is first.
+            head = [float(z) for z in subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time:format=start_time",
+                 "-of", "csv=p=0", v], capture_output=True, text=True).stdout.replace(",", " ").split()]
+            head = head[0] - head[-1]
+            x = max(n for n, s_ in enumerate(at) if s_ + head < ca - 1e-3)
+            y = min(n for n, s_ in enumerate(at) if s_ + head > cb - 1e-3)
+            _strip_mode78(app, "frame")
+            _h58_settle(app, 1.5)
+            for _ in range(3):
+                app.s.keys("Left")
+                _h58_settle(app, 0.7)
+            for k in range(-3, 3):
+                time.sleep(0.6)
+                cells = _strip_cells78(app)
+                red = [i for i, c in enumerate(cells) if c[2]]
+                empty = [i for i, c in enumerate(cells) if c[3] is None]
+                if kind == "rff":
+                    if len(red) != 1 or empty:
+                        bad.append((k, "red", red, "empty", empty))
+                else:
+                    got = _strip_numbers(app, 360)
+                    i, j = whole[x], whole[y]
+                    # At a varying rate the cells stand on the average rate,
+                    # and one with no picture of its own is left empty.
+                    apart = [n for n in got[got.index(i):got.index(j)] if n] if i in got and j in got else None
+                    if ((empty and kind != "vfr.mp4") or got.count(i) != 1 or got.count(j) != 1 or apart != [i]
+                            or red != [got.index(j)]):
+                        bad.append((k, got, "red", red, "want", i, j))
+                if k in (-1, 1):
+                    shots.append(_strip_shot78(cfg, app, f"strip_frames_78_{kind[:3]}_{k:+d}"))
+                app.s.keys("Right")
+                _h58_settle(app, 0.7)
+        t.check(f"78pf {kind}: the strip of frames round a join", not bad, f"{len(bad)} of 6: {bad[:3]}; cut {ca:.5f}-{cb:.5f}, pictures {x} | {y}; {shots}")
+
+
+SCENARIOS.append(strip_frames_join_78)
+# -- end of p2main 78 --
+
+
+# -- p2plan 78 --
+def still_ends_78(cfg, t):
+    """(78th pass, p2plan.) A stretch with no pictures for 0.9 s with the sound
+    whole, a still: (e) IN and OUT up to the last picture before it and ✂ in
+    the editor; (s) a cut saved so; (d) one saved half way in. Want the cut
+    and the file to end where asked, OUT's picture on screen again until the
+    next; with the sound gone as well (`holes_77`) it runs on."""
+    v = _holed77(cfg, 101, 127, "still78.ts", sound=True)
+    whole, at = _numbers(v), _h58_times(v)
+    k, f = whole.index(100), 1001 / 30000
+    for tag in os.environ.get("TAGS78", "esd"):
+        end = at[k] + (0.5 if tag == "d" else f)
+        row = {"path": v}
+        if tag != "e":
+            row["edit"] = {"cuts": [{"a": at[k - 10], "b": end}], "keyframes": []}
+        with App(cfg, f"still_ends_78{tag}", [row]) as app:
+            if tag == "e":
+                app.open_row(1, "still78.ts", wait=False)
+                app.to_editor()
+                wait_for("the editor", lambda: "still78.ts" in app.state()["title"], 60, 0.3)
+                _walk_landed(app)
+                time.sleep(2.5)
+                app.goto(k - 10)
+                app.s.keys("i")
+                time.sleep(0.4)
+                app.goto(k)
+                app.s.keys("o")
+                time.sleep(2.0)
+                app.s.keys("Delete")
+                time.sleep(1.0)
+            files = app.export()
+            got = [n for n, m in zip(*(lambda g: (g, [None] + g))(_numbers(files[0]))) if n != m] if files else []
+            cut = cuts_of(app.save(), 1)
+            _w74_drop(files)
+        t.check(f"78st{tag} a cut that ends in a still with its sound whole ends where it was asked to",
+                len(cut) == 1 and abs(cut[0][1] - cut[0][0] - (end - at[k - 10])) < f / 2
+                and got == whole[:k - 10] + whole[k:],
+                f"cut {cut}, want {end - at[k - 10]:.3f} s; at the join {got[k - 12:k - 7]}")
+
+
+SCENARIOS.append(still_ends_78)
+# -- end of p2plan 78 --
+
+
+# -- p3main 78 --
+_WATCH78 = """
+window.__w78 && clearInterval(window.__w78.id);
+const W = window.__w78 = { got: [], id: 0 };
+W.id = setInterval(() => {
+  const s = document.getElementById('strip').getBoundingClientRect();
+  const row = [];
+  for (const f of document.querySelectorAll('#reel figure')) {
+    const r = f.getBoundingClientRect();
+    if (r.right <= s.left + 1 || r.left >= s.right - 1) continue;
+    const i = f.querySelector('img');
+    row.push([f.dataset.src === undefined ? null : Number(f.dataset.src), Math.round(r.left - s.left), Math.round(r.width),
+      f.classList.contains('seam'), i ? i.src.slice(-48) : null, f.classList.contains('inside')]);
+  }
+  W.got.push([Math.round(performance.now()), Number(document.getElementById('counter').innerText.split('/')[0]), row]);
+}, 30);
+return 1;
+"""
+
+
+def _watched78(app):
+    return app.s.js("const W = window.__w78; clearInterval(W.id); return W.got")
+
+
+def _steady78(got, joins, moves=True):
+    """What is wrong in the strip watched in `got`: a cell of two widths, a
+    join in view without its red line or with two pictures, a red line where
+    no join is, an empty cell between two drawn ones, the reel leaping."""
+    wide, pic, bad, leap = {}, {}, [], 0
+    was = None
+    for ms, at, row in got:
+        cells = [c for c in row if c[0] is not None]
+        if not cells:
+            bad.append((at, "no picture at all"))
+            continue
+        lo, hi = row.index(cells[0]), row.index(cells[-1])
+        if any(c[0] is None for c in row[lo:hi]):
+            bad.append((at, "an empty cell"))
+        for c in cells:
+            wide.setdefault(round(c[0], 3), set()).add(c[2])
+            if any(abs(c[0] - j) < 2e-3 for j in joins):
+                pic.setdefault(round(c[0], 3), set()).add(c[4])
+        red = [c[0] for c in cells if c[3]]
+        own = [j for j in joins if cells[0][0] + 1e-3 < j <= cells[-1][0] + 1e-3]
+        if [j for j in own if not any(abs(j - r) < 2e-3 for r in red)]:
+            bad.append((at, "a join with no line", own, red))
+        if [r for r in red if not any(abs(j - r) < 2e-3 for j in joins)]:
+            bad.append((at, "a line and no join", red))
+        here = {round(c[0], 3): c[1] for c in cells}
+        if was is not None:
+            both = here.keys() & was[1].keys()
+            if both:
+                k = min(both)
+                leap = max(leap, abs(here[k] - was[1][k]))
+        was = (ms, here)
+    bad += [(k, "widths", sorted(v)) for k, v in wide.items() if len(v) > 1]
+    bad += [(k, "pictures at a join", len(v)) for k, v in pic.items() if len(v) > 1]
+    return bad, leap
+
+
+def _frames_steady78(got):
+    """The same of a strip with a frame a cell, whose cells stand at any
+    phase while it plays: the red line on the first cell after each leap of
+    the recording's clock, nowhere else, and no cell empty."""
+    bad, seen = [], 0
+    for _, at, row in got:
+        cells = [c for c in row if c[0] is not None]
+        if not cells:
+            bad.append((at, "no picture at all"))
+            continue
+        if any(c[0] is None for c in row[row.index(cells[0]):row.index(cells[-1])]):
+            bad.append((at, "an empty cell"))
+        want = [k for k in range(1, len(cells)) if cells[k][0] - cells[k - 1][0] > 0.3]
+        red = [k for k in range(1, len(cells)) if cells[k][3]]
+        seen += len(want)
+        if want != red:
+            bad.append((at, "lines on", red, "leaps at", want))
+    return bad, seen
+
+
+def strip_slides_78(cfg, t):
+    """(78th pass, p3main.) The strip while playback slides it over two joins,
+    and while the scrubber is dragged over them, on a recording of 4:3
+    pictures (others in `SLIDES78`: names in ~/media or paths; a real
+    broadcast and a 4K one were tried), in the automatic window, 30 s, 3 min
+    and frame by frame. Want: a cell keeps its width, a join its picture and its red line,
+    no cell empty. Up to 0.9.21 the automatic window went to the scale of a
+    16:9 recording and back while a 4:3 one played."""
+    made = os.path.join(_p76_dir(cfg), "strip43_78.ts")
+    if not os.path.exists(made):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=640x480:r=30000/1001:d=30", "-f", "lavfi", "-i", "sine=r=48000:d=30", "-pix_fmt",
+                        "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+                        "-sc_threshold", "0", "-c:a", "aac", made], check=True)
+    for path in os.environ.get("SLIDES78", made).split(","):
+        v = path if path.startswith("/") else os.path.expanduser(f"~/media/{path}")
+        if not os.path.exists(v):
+            continue
+        name = os.path.basename(v)
+        with App(cfg, f"strip_slides_78{name[:4]}", [{"path": v}]) as app:
+            app.open_row(1, name, wait=False)
+            app.to_editor()
+            _walk_landed(app, 300)
+            time.sleep(6.0)
+            app.cut(300, 420)
+            time.sleep(1.0)
+            app.cut(430, 445)
+            time.sleep(1.0)
+            joins = [c[1] for c in cuts_of(app.save(), 1)]
+            app.to_editor()
+            for mode in os.environ.get("MODES78", "auto,win:30,win:180,frame").split(","):
+                _strip_mode78(app, mode)
+                app.goto(250)
+                _h58_settle(app, 1.5)
+                app.s.js(_WATCH78)
+                app.s.keys(" ")
+                time.sleep(float(os.environ.get("PLAY78", "9")))
+                app.s.keys(" ")
+                time.sleep(1.5)
+                got = _watched78(app)
+                bad, leap = _frames_steady78(got) if mode == "frame" else _steady78(got, joins)
+                shot = _strip_shot78(cfg, app, f"strip_slides_78_{name[:4]}_{mode[-3:]}")
+                t.check(f"78p3 {name} {mode}: the strip stands steady as playback slides it", not bad and got[-1][1] > 460,
+                        f"{len(bad)}: {bad[:5]}; pictures {got[0][1]}-{got[-1][1]}, largest move {leap} px in 30 ms; {shot}")
+                app.goto(250)
+                _h58_settle(app, 1.0)
+                app.s.js(_WATCH78)
+                app.s.js("const e = document.getElementById('track'), r = e.getBoundingClientRect();"
+                         "const n = Number(document.getElementById('counter').innerText.split('/')[1].trim().split(/\\s/)[0]);"
+                         "const o = (k) => ({ bubbles: true, button: 0, clientX: r.x + r.width * k / n, clientY: r.y + 10 });"
+                         "e.dispatchEvent(new MouseEvent('mousedown', o(250))); let k = 250;"
+                         "const id = setInterval(() => { k += 10; window.dispatchEvent(new MouseEvent('mousemove', o(k)));"
+                         "  if (k >= 500) { clearInterval(id); window.dispatchEvent(new MouseEvent('mouseup', o(k))); } }, 80);")
+                time.sleep(4.5)
+                got = _watched78(app)
+                bad, leap = _frames_steady78(got) if mode == "frame" else _steady78(got, joins)
+                t.check(f"78p3 {name} {mode}: and as the scrubber is dragged", not bad,
+                        f"{len(bad)}: {bad[:5]}; pictures {got[0][1]}-{got[-1][1]}, largest move {leap} px")
+            # The scale in the automatic window, by redraws enough to meet the
+            # moment one of playback's pictures is still being loaded: left
+            # to playback's own few, it came out in some runs and not in others.
+            _strip_mode78(app, "auto")
+            app.goto(250)
+            _h58_settle(app, 1.0)
+            app.s.js(_WATCH78)
+            app.s.keys(" ")
+            app.s.js("const s = document.getElementById('strip-step'); let n = 0; const id = setInterval(() => {"
+                     " s.dispatchEvent(new Event('change', { bubbles: true })); if (++n > 80) clearInterval(id); }, 60);")
+            time.sleep(6.0)
+            app.s.keys(" ")
+            time.sleep(1.0)
+            got = _watched78(app)
+            bad, _ = _steady78(got, joins)
+            scale = [b for b in bad if b[1] == "widths"]
+            t.check(f"78p3 {name}: the automatic window keeps its scale as it plays", not scale and got[-1][1] > 300,
+                    f"{len(scale)}: {scale[:4]}; pictures {got[0][1]}-{got[-1][1]}")
+
+
+SCENARIOS.append(strip_slides_78)
+
+
+def step_yields_78(cfg, t):
+    """(78th pass, p3main.) On a variable-rate recording an arrow pressed
+    while the stage is still to answer waits for it. End pressed meanwhile is
+    where the playhead is wanted: the ← was taken afterwards, from there, and
+    left it on the picture before the last. IN on picture 40, OUT on 90, the
+    stage 0.9 s late, Del, ← and End 0.25 s apart. Want: the cut made and the
+    last picture; without the End, picture 39."""
+    v = _p76_make(cfg, "vfr.mp4")
+    whole, at = _numbers(v), _h58_times(v)
+    got = []
+    for last in (False, True):
+        with App(cfg, "step_yields_78", [{"path": v}]) as app:
+            _up78(app, "vfr.mp4")
+            for key, k in (("i", 40), ("o", 90)):
+                _jump_text(app, f"0:00:0{at[k]:.3f}")
+                _h58_settle(app, 0.8)
+                app.s.keys(key)
+                _h58_settle(app, 1.0)
+            _slow52(app, "preview", 900)
+            app.s.keys("Delete")
+            time.sleep(0.25)
+            app.s.keys("Left")
+            if last:
+                time.sleep(0.25)
+                app.s.keys("End")
+            time.sleep(8.0)
+            _slow52(app, "preview", 0)
+            time.sleep(1.0)
+            got.append(_shown_number(app, 360))
+            app.ok()
+            app.gone(60)
+            got.append(len(cuts_of(app.save(), 1)))
+    want = [whole[39], 1, whole[-1], 1]
+    t.check("78p3 a ← still waiting for the stage gives way to End", got == want, f"{got}, want {want}")
+
+
+SCENARIOS.append(step_yields_78)
+# -- end p3main 78 --
+
+
+# -- p3app 78 (stage 3) --
+def join_cut_other_78(cfg, t):
+    """(78th pass, p3app.) Two rows joined, the first with a saved cut ending
+    in its dropout and on screen since before the run. The run asks where each
+    row's cuts end (6 s apiece: a slow share), and a ✂ is made in the first
+    while the second is asked. Want the file the same rows come to with
+    nothing waiting: the saved cut still run over the dropout."""
+    v, whole, at, k = _hole78(cfg)
+    rows = [{"path": v, "edit": {"cuts": [{"a": at[k - 10], "b": at[k] + 0.5}], "keyframes": []}},
+            {"path": v, "edit": {"cuts": [{"a": at[40], "b": at[50]}], "keyframes": []}}]
+    with App(cfg, "join_cut_other_78", rows, {"joinAll": True}) as app:
+        wait_for("the reads", lambda: all(_walked(app, n) for n in (1, 2)), 120, 0.3)
+        app.open_row(1, os.path.basename(v))
+        _walk_landed(app)
+        time.sleep(2.0)
+        app.to_list()
+        _slow52(app, "cuts_over_holes", 6000)
+        app.s.click('button.tab[data-screen="out"]')
+        label = wait_for("the start button", lambda: app.s.js(
+            "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+        app.s.click("#run-export")
+        wait_for("the first row asked", lambda: _held52(app), 60, 0.1)
+        time.sleep(8.0)
+        asked = _held52(app)
+        app.to_editor()
+        app.cut(20, 29)
+        app.to_list()
+        wait_for("the end of the run", lambda: app.s.js(
+            "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+        files = [os.path.join(app.out, f) for f in os.listdir(app.out) if not f.endswith(".log")]
+        got = [_numbers(f) for f in files]
+        _w74_drop(files)
+        cuts = cuts_of(app.save(), 1)
+        again = app.export()
+        want = [_numbers(f) for f in again]
+        _w74_drop(again)
+    t.check("78jo a ✂ made in one row of a join while another is asked leaves the saved cut run over its dropout",
+            asked == 1 and len(cuts) == 2 and len(got) == 1 and got == want and whole[k] not in got[0][:k],
+            f"held {asked}; cuts {cuts}; got {[len(g) for g in got]} want {[len(g) for g in want]}")
+
+
+SCENARIOS.append(join_cut_other_78)
+
+
+def fit_undone_78(cfg, t):
+    """(78th pass, p3app.) A disc run with 収める, priced with 40 s of the
+    second row cut away, and that cut taken back with Ctrl+Z (a) while the
+    first row's name is asked about (5 s: a slow share), (b) while the
+    second's is, the first written by then. Want both rows on the disc and the
+    disc within the size asked."""
+    at = os.path.join(cfg.work, "fit_undone_78")
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
+    vs = []
+    for n in (1, 2):
+        vs.append(os.path.join(at, f"m{n}.ts"))
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=720x480:r=30000/1001:d=60", "-f", "lavfi", "-i", f"anoisesrc=r=48000:d=60:a=0.3:seed={n}",
+                        "-c:v", "mpeg2video", "-b:v", "3000k", "-maxrate", "5000k", "-bufsize", "2M", "-g", "15", "-bf", "2",
+                        "-c:a", "ac3", "-ac", "2", "-b:a", "192k", vs[-1]], check=True)
+    disc = 0
+    for tag in os.environ.get("TAGS78", "ab"):
+        fit = os.path.join(at, f"fit{tag}")
+        os.makedirs(fit)
+        with App(cfg, f"fit_undone_78{tag}", [{"path": p} for p in vs],
+                 {"mode": "bdav", "dir": fit, "subfolder": "", "discTitle": "F"}) as app:
+            app.to_list()
+            wait_for("the rows read", lambda: all(_walked(app, n) for n in (1, 2)), 120, 0.5)
+            app.open_row(2, "m2.ts")
+            _walk_landed(app)
+            time.sleep(1.5)
+            app.cut(300, 1499)
+            time.sleep(1.0)
+            app.to_list()
+            disc = int(sum(os.path.getsize(p) for p in vs) * 0.8)
+            app.s.click('button.tab[data-screen="outset"]')
+            app.s.js("const s = document.getElementById('out-disc'); const o = document.createElement('option');"
+                     " o.value = String(arguments[0]); o.textContent = 'test'; s.appendChild(o); s.value = o.value;"
+                     " s.dispatchEvent(new Event('input', {bubbles: true}));", disc)
+            app.s.click("#out-fit")
+            time.sleep(2.0)
+            before = _gauge(app)["note"]
+            _slow52(app, "names_an_input", 5000)
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            wait_for("the first name asked about", lambda: _held52(app), 60, 0.1)
+            if tag == "b":
+                wait_for("the first written", lambda: not _held52(app), 60, 0.1)
+                wait_for("the second name asked about", lambda: _held52(app), 120, 0.1)
+            app.to_editor()
+            app.s.keys("Control+z")
+            time.sleep(0.5)
+            app.to_list()
+            wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+            time.sleep(1.0)
+            said = app.s.js("return document.getElementById('screen-out').innerText")
+            left = cuts_of(app.save(), 2)
+        streams = sorted(f for _, _, names in os.walk(fit) for f in names if f.endswith(".m2ts"))
+        wrote = _bdav_bytes(fit)
+        shutil.rmtree(fit, ignore_errors=True)
+        t.check(f"78fu{tag} a cut taken back while a run writes to fit a disc leaves the disc fitting",
+                not left and len(streams) == 2 and 0.6 * disc < wrote <= disc,
+                f"{wrote} bytes of {disc} in {streams}; cuts left {left}; before {before!r}; said {said[-300:]!r}")
+    shutil.rmtree(at, ignore_errors=True)
+
+
+SCENARIOS.append(fit_undone_78)
+# -- end of p3app 78 --
+
+
+# -- p3misc 78 --
+def gap_mp4_78(cfg, t):
+    """(78th pass, p3misc.) `drop77.ts` rewrapped into .mp4, which is read as a
+    variable rate: IN and OUT up to the last picture before the gap and ✂.
+    Want the gap gone with OUT's picture, as from the .ts; the known-issues
+    page said a cut there leaves that picture up, which is the command line's
+    typed times alone."""
+    v = os.path.join(_p76_dir(cfg), "gap78.mp4")
+    if not os.path.exists(v):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", _holed77(cfg, 101, 127, "drop77.ts"),
+                        "-c", "copy", v], check=True)
+    whole = _numbers(v)
+    k = whole.index(100)
+    with App(cfg, "gap_mp4_78", [{"path": v}]) as app:
+        app.open_row(1, "gap78.mp4", wait=False)
+        app.to_editor()
+        wait_for("the editor", lambda: "gap78.mp4" in app.state()["title"], 60, 0.3)
+        _walk_landed(app)
+        time.sleep(1.0)
+        variable = app.state()["frames"] is None
+        app.s.keys("Home")
+        time.sleep(0.5)
+        for n in range(k + 1):
+            if n == k - 10:
+                app.s.keys("i")
+                time.sleep(0.4)
+            if n < k:
+                app.s.keys("Right")
+                time.sleep(0.25)
+        app.s.keys("o")
+        time.sleep(1.5)
+        app.s.keys("Delete")
+        time.sleep(1.5)
+        files = app.export()
+        got = [n for n, m in zip(*(lambda g: (g, [None] + g))(_numbers(files[0]))) if n != m] if files else []
+        cut = cuts_of(app.save(), 1)
+        _w74_drop(files)
+    # ffmpeg's own reading of the rewrapped file drops its very last picture.
+    want = whole[:k - 10] + whole[k + 1:]
+    t.check("78gm a cut up to the gap of an .mp4 takes the gap along", variable
+            and got[:len(want)] == want and len(got) <= len(want) + 1, f"variable {variable}, cut {cut}, at the join {got[k - 13:k - 5]}")
+
+
+SCENARIOS.append(gap_mp4_78)
+# -- end of p3misc 78 --
+
+
+# -- p4app 78 (stage 4) --
+def _rpls_marks78(at):
+    """The marks of every playlist of the disc in `at`, in seconds from IN."""
+    d = os.path.join(at, "BDAV", "PLAYLIST")
+    out = []
+    for f in sorted(os.listdir(d)):
+        raw = open(os.path.join(d, f), "rb").read()
+        u32 = lambda i: int.from_bytes(raw[i:i + 4], "big")
+        m, item = u32(12), u32(8) + 12
+        n = int.from_bytes(raw[m + 4:m + 6], "big")
+        stride = (u32(m) - 2) // max(n, 1)
+        out.append([(u32(m + 12 + i * stride) - u32(item + 12)) / 45000 for i in range(n)])
+    return out
+
+
+def disc_hole_marks_78(cfg, t):
+    """(78th pass, p4app.) Rows whose saved cut ends inside a dropout, onto a
+    disc; the cut is the playlist's own. Want a chapter at the join
+    where a mark stands (e) on the cut's end, (f) half a frame before it, (i)
+    later in the dropout, (b) on both; none (n) without a mark. And a mark
+    further on where it was. Then the `.keyframe` of (b): the join once."""
+    v, whole, at, k = _hole78(cfg)
+    a, end = at[k - 10], at[k] + 0.4
+    far = at[k + 60]
+    row = lambda marks: {"path": v, "edit": {
+        "cuts": [{"a": a, "b": end}], "unplayed": [{"a": a, "b": end}], "keyframes": [*marks, far]}}
+    rows = {"e": row([end]), "f": row([end - 0.016]), "i": row([end + 0.25]), "b": row([end, end + 0.25]),
+            "n": row([])}
+    disc = os.path.join(cfg.work, "disc_hole_marks_78")
+    shutil.rmtree(disc, ignore_errors=True)
+    os.makedirs(disc)
+    with App(cfg, "disc_hole_marks_78", list(rows.values()),
+             {"mode": "bdav", "dir": disc, "subfolder": "", "discTitle": "M"}) as app:
+        app.to_list()
+        wait_for("the rows read", lambda: all(_walked(app, n + 1) for n in range(len(rows))), 120, 0.5)
+        app.export()
+        said = app.s.js("return document.getElementById('screen-out').innerText")
+    got = _rpls_marks78(disc) if os.path.isdir(os.path.join(disc, "BDAV", "PLAYLIST")) else []
+    shutil.rmtree(disc, ignore_errors=True)
+    join = a - at[0]
+    later = join + far - at[k + 1]
+    t.check("78dm every row is on the disc", len(got) == len(rows), f"{got} {said[-300:]!r}")
+    for tag, marks in zip(rows, got):
+        want = [0, later] if tag == "n" else [0, join, later]
+        t.check(f"78dm{tag} the chapters beside a dropout", _same_times(marks, want, 0.034),
+                f"{[round(m, 3) for m in marks]}, want {[round(m, 3) for m in want]}")
+    with App(cfg, "disc_hole_marks_78k", [rows["b"]], {"keyframes": True}) as app:
+        files = app.export()
+        side = [f for f in files if f.endswith(".keyframe")]
+        lines = [int(x) for x in open(side[0]).read().split() if x.isdigit()] if side else []
+        _w74_drop(files)
+    t.check("78dmk two marks in one dropout are one in the .keyframe", lines == [k - 10, k - 10 + 59], f"{lines}")
+
+
+SCENARIOS.append(disc_hole_marks_78)
+
+
+def fit_lost_78(cfg, t):
+    """(78th pass, p4app.) A disc run with 収める of three rows, 40 s of the
+    third cut away. The first is written and then fails (its stream stands
+    until the run ends), and the cut is taken back while the second's name is
+    asked about. (l) Want the two left pressed for the room there is, not for
+    a disc that also holds the stream about to be taken back; (p) the same on
+    a disc with a recording on it already; (s) 中止 while the room is asked
+    for and never answered: want the run ended and no stream left."""
+    at = os.path.join(cfg.work, "fit_lost_78")
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
+    vs = [os.path.join(at, f"m{n}.ts") for n in (1, 2, 3)]
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=720x480:r=30000/1001:d=60", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=60:a=0.3:seed=1",
+                    "-c:v", "mpeg2video", "-b:v", "3000k", "-maxrate", "5000k", "-bufsize", "2M", "-g", "15", "-bf", "2",
+                    "-c:a", "ac3", "-ac", "2", "-b:a", "192k", vs[0]], check=True)
+    for p in vs[1:]:
+        shutil.copyfile(vs[0], p)
+    for tag in os.environ.get("TAGS78", "lps"):
+        fit = os.path.join(at, "fit" + tag)
+        os.makedirs(fit)
+        if tag == "p":
+            subprocess.run([_cli(), vs[0], "--bdav", fit], check=True, capture_output=True)
+        had = _bdav_bytes(fit) if tag == "p" else 0
+        disc = had + int(os.path.getsize(vs[0]) * 1.9)
+        with App(cfg, f"fit_lost_78{tag}", [{"path": p} for p in vs],
+                 {"mode": "bdav", "dir": fit, "subfolder": "", "discTitle": "F"}) as app:
+            app.to_list()
+            wait_for("the rows read", lambda: all(_walked(app, n) for n in (1, 2, 3)), 120, 0.5)
+            app.open_row(3, "m3.ts")
+            _walk_landed(app)
+            time.sleep(1.5)
+            app.cut(300, 1499)
+            time.sleep(1.0)
+            app.to_list()
+            app.s.click('button.tab[data-screen="outset"]')
+            app.s.js("const s = document.getElementById('out-disc'); const o = document.createElement('option');"
+                     " o.value = String(arguments[0]); o.textContent = 'test'; s.appendChild(o); s.value = o.value;"
+                     " s.dispatchEvent(new Event('input', {bubbles: true}));", disc)
+            app.s.click("#out-fit")
+            time.sleep(2.0)
+            _slow52(app, "names_an_input", 5000)
+            # The first `export` goes through and is then answered with an error.
+            app.s.js("const was = window.fetch; let n = 0; window.fetch = function (u, o) {"
+                     " if (!/localhost\\/export$/.test(String(u)) || n++) return was.call(window, u, o);"
+                     " return was.call(window, u, o).then(() => new Response(JSON.stringify('read error (test)'), { status: 400,"
+                     "   headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'error' } })); };")
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            wait_for("the first name asked about", lambda: _held52(app), 60, 0.1)
+            wait_for("the first written", lambda: not _held52(app), 60, 0.1)
+            wait_for("the second name asked about", lambda: _held52(app), 120, 0.1)
+            app.to_editor()
+            app.s.keys("Control+z")
+            time.sleep(0.5)
+            app.to_list()
+            if tag == "s":
+                _ipc77(app, "bdav_used", None)
+                time.sleep(7.0)
+                app.s.click("#run-export")
+            wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+            time.sleep(1.0)
+            said = app.s.js("return document.getElementById('screen-out').innerText")
+            left = cuts_of(app.save(), 3)
+        streams = sorted(f for _, _, names in os.walk(fit) for f in names if f.endswith(".m2ts"))
+        wrote = _bdav_bytes(fit)
+        shutil.rmtree(fit, ignore_errors=True)
+        if tag == "s":
+            t.check("78fls 中止 while the room is asked for again ends the run", not left and not streams,
+                    f"{streams}; cuts left {left}; said {said[-300:]!r}")
+            continue
+        t.check(f"78fl{tag} rows after one that failed are not pressed for its stream",
+                not left and len(streams) == (3 if had else 2) and had + 0.75 * (disc - had) < wrote <= disc,
+                f"{wrote} bytes of {disc}, {had} before, in {streams}; cuts left {left}; said {said[-300:]!r}")
+    shutil.rmtree(at, ignore_errors=True)
+
+
+SCENARIOS.append(fit_lost_78)
+def sound_price_78(cfg, t):
+    """(78th pass, p4app.) What the disc gauge prices a row's sound at
+    (`disc_room`'s `audio_rate`), 再エンコード asked. Want fit.rs's
+    `written_rate`: DTS named for DTS is carried whole at its own rate; DTS at
+    a rate its encoder does not take is moved on the screen to one it does,
+    and priced at that; a mono track that states no rate at the stereo figure."""
+    at = os.path.join(cfg.work, "sound_price_78")
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
+
+    def made(name, layout, *codec):
+        v = os.path.join(at, name)
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=720x480:r=30000/1001:d=6", "-f", "lavfi", "-i", f"anullsrc=r=48000:cl={layout}",
+                        "-t", "6", "-c:v", "mpeg2video", "-b:v", "3000k", "-g", "15", *codec, v], check=True)
+        return v
+    dts = made("dts.ts", "5.1", "-c:a", "dca", "-strict", "-2", "-b:a", "1536k")
+    two = made("two.ts", "stereo", "-c:a", "ac3", "-b:a", "192k")
+    six = made("six.ts", "5.1", "-c:a", "ac3", "-b:a", "448k")
+    mono = made("mono.ts", "mono", "-c:a", "aac", "-b:a", "96k")
+    for tag, v, codec, rate, want in (("d", dts, "dts", "768000", 1536000), ("l", two, "dts", "64000", 384000),
+                                      ("s", six, "dts", "384000", 768000),
+                                      ("m", mono, "", "", 192000), ("a", dts, "ac3", "", 448000)):
+        with App(cfg, f"sound_price_78{tag}", [{"path": v}],
+                 {"mode": "bdav", "dir": at, "subfolder": "x", "audio": "reencode", "audioCodec": codec,
+                  "audioBitrate": rate}) as app:
+            app.to_list()
+            wait_for("the row read", lambda: _walked(app, 1), 60, 0.3)
+            app.s.js("const was = window.fetch; window.fetch = function (u, o) {"
+                     " if (/disc_room/.test(String(u))) window.__room78 = String(o && o.body);"
+                     " return was.call(window, u, o); };")
+            app.s.click('button.tab[data-screen="outset"]')
+            time.sleep(1.0)
+            # Another disc: the gauge asks afresh.
+            app.s.js("const s = document.getElementById('out-disc'); s.selectedIndex = (s.selectedIndex + 1) % s.options.length;"
+                     " s.dispatchEvent(new Event('input', {bubbles: true}));")
+            asked = json.loads(wait_for("the gauge's question", lambda: app.s.js("return window.__room78 || null"), 20))
+            held = app.s.js("return document.getElementById('out-audio-bitrate').value")
+        got = asked["clips"][0]["audio_rate"]
+        t.check(f"78sp{tag} the window prices the sound as the engine writes it", abs(got - want) <= want * 0.01,
+                f"{got}, want {want}; the rate on screen {held!r}")
+    shutil.rmtree(at, ignore_errors=True)
+
+
+SCENARIOS.append(sound_price_78)
+# -- end of p4app 78 --
+
+
+def fit_twice_78(cfg, t):
+    """(78th pass, p5small.) Two disc runs with 収める into one folder, from one
+    window. In the first the first row's file is written and then fails, so
+    its number is free again. In the second a cut of the second row is taken
+    back while that row's name is asked about. Want the disc of both runs no
+    larger than the disc chosen, and near it: what the first run left counted
+    whole, what it took back not at all."""
+    at = os.path.join(cfg.work, "fit_twice_78")
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
+    vs = [os.path.join(at, f"m{n}.ts") for n in (1, 2)]
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=720x480:r=30000/1001:d=40", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=40:a=0.3:seed=1",
+                    "-c:v", "mpeg2video", "-b:v", "3000k", "-maxrate", "5000k", "-bufsize", "2M", "-g", "15", "-bf", "2",
+                    "-c:a", "ac3", "-ac", "2", "-b:a", "192k", vs[0]], check=True)
+    shutil.copyfile(vs[0], vs[1])
+    one = os.path.getsize(vs[0])
+    fit = os.path.join(at, "fit")
+    os.makedirs(fit)
+
+    def streams():
+        return sorted(f for _, _, names in os.walk(fit) for f in names if f.endswith(".m2ts"))
+    with App(cfg, "fit_twice_78", [{"path": p} for p in vs],
+             {"mode": "bdav", "dir": fit, "subfolder": "", "discTitle": "F"}) as app:
+        app.to_list()
+        wait_for("the rows read", lambda: all(_walked(app, n) for n in (1, 2)), 120, 0.5)
+
+        def disc(size):
+            app.s.click('button.tab[data-screen="outset"]')
+            app.s.js("const s = document.getElementById('out-disc'); const o = document.createElement('option');"
+                     " o.value = String(arguments[0]); o.textContent = 'test'; s.appendChild(o); s.value = o.value;"
+                     " s.dispatchEvent(new Event('input', {bubbles: true}));", size)
+
+        def start():
+            app.s.click('button.tab[data-screen="out"]')
+            label = wait_for("the start button", lambda: app.s.js(
+                "const b = document.getElementById('run-export'); return !b.disabled && b.innerText"), 30)
+            app.s.click("#run-export")
+            time.sleep(0.5)
+            return lambda: wait_for("the end of the run", lambda: app.s.js(
+                "return document.getElementById('run-export').innerText") == label, 300, 0.3)
+        disc(one * 3)
+        wait_for("収める on the screen", lambda: app.s.js("return document.getElementById('out-fit').getClientRects().length > 0"), 30)
+        time.sleep(1.0)
+        app.s.click("#out-fit")
+        app.s.js("const was = window.fetch; let n = 0; window.fetch = function (u, o) {"
+                 " if (!/localhost\\/export$/.test(String(u)) || n++) return was.call(window, u, o);"
+                 " return was.call(window, u, o).then(() => new Response(JSON.stringify('read error (test)'), { status: 400,"
+                 "   headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'error' } })); };")
+        start()()
+        time.sleep(1.0)
+        first, had = streams(), _bdav_bytes(fit)
+        app.to_list()
+        app.s.click('button.tab[data-screen="input"]')
+        app.open_row(2, "m2.ts")
+        _walk_landed(app)
+        time.sleep(1.5)
+        app.cut(300, 1049)
+        time.sleep(1.0)
+        app.to_list()
+        size = had + int(one * 1.6)
+        disc(size)
+        time.sleep(2.0)
+        _slow52(app, "names_an_input", 5000)
+        ended = start()
+        wait_for("the first name asked about", lambda: _held52(app), 60, 0.1)
+        wait_for("the first written", lambda: not _held52(app), 60, 0.1)
+        wait_for("the second name asked about", lambda: _held52(app), 120, 0.1)
+        app.to_editor()
+        app.s.keys("Control+z")
+        time.sleep(0.5)
+        app.to_list()
+        ended()
+        time.sleep(1.0)
+        said = app.s.js("return document.getElementById('screen-out').innerText")
+        left = cuts_of(app.save(), 2)
+    wrote = _bdav_bytes(fit)
+    t.check("78ft a second run onto the disc of the first is priced for the room left",
+            len(first) == 1 and not left and len(streams()) == 3 and had + 0.75 * (size - had) < wrote <= size,
+            f"{wrote} bytes of {size}, {had} before in {first}, now {streams()}; cuts left {left}; said {said[-300:]!r}")
+    shutil.rmtree(at, ignore_errors=True)
+
+
+SCENARIOS.append(fit_twice_78)
+# -- end of p5small 78 --
+
+
+# -- p5main 78 --
+def step_order_78(cfg, t):
+    """(78th pass, p5main.) `step_yields_78` for what else can be pressed
+    after an arrow that still waits on the stage: IN on picture 40, OUT on 90
+    of a variable-rate recording, the stage 0.9 s late, 0.25 s between keys.
+    End, <- and Del: the playhead belongs on the join, picture 91, not one
+    back from it. Del, <-, Ctrl+Z and End: on the last picture. Del and <-
+    alone: picture 39, taken from where the cut left it. And a Del still
+    asking with 全消去 after it: 取消 brings the cut back."""
+    v = _p76_make(cfg, "vfr.mp4")
+    whole, at = _numbers(v), _h58_times(v)
+    want = {"End Left Delete": whole[91], "Delete Left Control+z End": whole[-1], "Delete Left": whole[39]}
+    got = {}
+    with App(cfg, "step_order_78", [{"path": v}]) as app:
+        _up78(app, "vfr.mp4")
+
+        def ends(quiet=1.0):
+            # Another OUT for the last: what was asked once is remembered.
+            for key, k in (("i", 40), ("o", 90 if quiet == 1.0 else 100)):
+                _jump_text(app, f"0:00:0{at[k]:.3f}")
+                _h58_settle(app, 0.8)
+                if key == "o":
+                    quiet == 1.0 or _slow52(app, "preview", 2500)
+                app.s.keys(key)
+                time.sleep(0.25) if quiet != 1.0 and key == "o" else _h58_settle(app, 1.0)
+        for keys in want:
+            ends()
+            _slow52(app, "preview", 900)
+            for key in keys.split():
+                app.s.keys(key)
+                time.sleep(0.25)
+            time.sleep(9.0)
+            _slow52(app, "preview", 0)
+            time.sleep(1.0)
+            got[keys] = _shown_number(app, 360)
+            app.s.click("#clear-all")
+            _h58_settle(app, 1.0)
+        ends(quiet=0.0)
+        app.s.keys("Delete")
+        time.sleep(0.25)
+        app.s.click("#clear-all")
+        time.sleep(9.0)
+        _slow52(app, "preview", 0)
+        time.sleep(1.0)
+        app.to_list()
+        cleared = len(cuts_of(app.save(), 1))
+        app.to_editor()
+        app.s.keys("Control+z")
+        _h58_settle(app, 1.0)
+        app.to_list()
+        back = len(cuts_of(app.save(), 1))
+    t.check("78p5 an arrow waiting for the stage is taken in its turn", got == want, f"{got}, want {want}")
+    t.check("78p5 全消去 behind a waiting Del is a step after it", [cleared, back] == [0, 1],
+            f"cuts after clearing {cleared}, after 取消 {back}; want 0, 1")
+
+
+SCENARIOS.append(step_order_78)
+
+
+def strip_shape_78(cfg, t):
+    """(78th pass, p5main.) The strip of a row opened after one of another
+    shape: 4:3, then 16:9, then upright, then 4:3 again, in the automatic
+    window with nothing touched. Want: its cells its own shape, and within
+    half a second of its first picture (stage 4's build and 0.9.21 pass too).
+    LATE78: milliseconds the stage is late."""
+    rows = []
+    for name, size, wide in (("s43", "640x480", 93), ("s169", "640x360", 124), ("tall", "360x640", 48)):
+        v = os.path.join(_p76_dir(cfg), f"{name}_78.mp4")
+        if not os.path.exists(v):
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                            f"testsrc2=s={size}:r=30:d=20", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset",
+                            "ultrafast", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", v], check=True)
+        rows.append((name, v, wide))
+    got, want, late = [], [], []
+    with App(cfg, "strip_shape_78", [{"path": v} for _, v, _ in rows]) as app:
+        for n in (1, 2, 3, 1):
+            name, _, wide = rows[n - 1]
+            if got:
+                app.to_editor()
+                for cmd in ("preview", "glimpse"):
+                    _slow52(app, cmd, int(os.environ.get("LATE78", "0")))
+                app.s.js("clearInterval(window.__p5); const w = window.__p5g = [], i = document.getElementById('preview');"
+                         "window.__p5 = setInterval(() => w.push([Math.round(performance.now()), i.naturalWidth / i.naturalHeight,"
+                         " Math.max(0, ...[...document.querySelectorAll('#reel figure')].map("
+                         "(f) => Math.round(f.getBoundingClientRect().width)))]), 20);")
+            app.open_row(n, name)
+            _walk_landed(app)
+            time.sleep(6.0)
+            if got:
+                seen = app.s.js("clearInterval(window.__p5); return window.__p5g")
+                shape = 4 / 3 if wide == 93 else 16 / 9 if wide == 124 else 9 / 16
+                up = [ms for ms, r, _ in seen if r and abs(r - shape) < 0.01]
+                own = [ms for ms, _, w in seen if up and ms >= up[0] and abs(w - wide) <= 2]
+                late.append(own[0] - up[0] if own else None)
+            got.append(app.s.js("return [Math.max(...[...document.querySelectorAll('#reel figure')].map("
+                                "(f) => Math.round(f.getBoundingClientRect().width))),"
+                                "document.getElementById('preview').naturalWidth / document.getElementById('preview').naturalHeight]"))
+            want.append(wide)
+    t.check("78p5 the strip of the next row is drawn on that row's shape",
+            all(abs(g[0] - w) <= 2 for g, w in zip(got, want)), f"widest cell, shape: {got}, want {want}")
+    t.check("78p5 and soon after its first picture", all(m is not None and m < 500 for m in late), f"{late} ms")
+
+
+SCENARIOS.append(strip_shape_78)
+# -- end of p5main 78 --
+
+
+def clear_then_mark_78(cfg, t):
+    """(78th pass, p6main.) A mark put down after a 全消去 that waits behind a
+    Del still asking the stage (a variable-rate recording, `step_order_78`):
+    Del, 全消去, then K, Insert or ⚑, 0.25 s apart, the stage 2.5 s late. The
+    mark was pressed last and stays, as in 0.9.21; stage 5's 全消去 took it
+    too when it landed. And 取消 after it takes back the mark alone."""
+    v = _p76_make(cfg, "vfr.mp4")
+    at = _h58_times(v)
+    got = {}
+    with App(cfg, "clear_then_mark_78", [{"path": v}]) as app:
+        _up78(app, "vfr.mp4")
+
+        def held():
+            app.to_list()
+            row = app.save()["clips"][0].get("edit") or {}
+            app.to_editor()
+            return [len(row.get("cuts") or []), len(row.get("keyframes") or [])]
+
+        # Another OUT each time: what was asked once is remembered.
+        for n, press in enumerate(("k", "Insert", "add-key")):
+            _jump_text(app, f"0:00:0{at[40]:.3f}")
+            _h58_settle(app, 0.8)
+            app.s.keys("i")
+            _h58_settle(app, 1.0)
+            _jump_text(app, f"0:00:0{at[90 + 5 * n]:.3f}")
+            _h58_settle(app, 0.8)
+            _slow52(app, "preview", 2500)
+            app.s.keys("o")
+            time.sleep(0.25)
+            app.s.keys("Delete")
+            time.sleep(0.25)
+            app.s.click("#clear-all")
+            time.sleep(0.25)
+            app.s.click("#add-key") if press == "add-key" else app.s.keys(press)
+            time.sleep(9.0)
+            _slow52(app, "preview", 0)
+            time.sleep(1.0)
+            now = held()
+            app.s.keys("Control+z")
+            _h58_settle(app, 1.0)
+            got[press] = [now, held()]
+            app.s.click("#clear-all")
+            _h58_settle(app, 1.0)
+    t.check("78p6 a mark put down after a waiting 全消去 stays, and is one step",
+            all(g == [[0, 1], [0, 0]] for g in got.values()),
+            f"[cuts, marks] after it and after 取消: {got}, want [0, 1], [0, 0]")
+
+
+SCENARIOS.append(clear_then_mark_78)
+# -- end of p6main 78 --
 
 
 if __name__ == "__main__":

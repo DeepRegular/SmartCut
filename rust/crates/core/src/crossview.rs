@@ -691,8 +691,11 @@ struct Reader<'s> {
     stretches: crate::preview::Stretches<'s>,
     /// Whether the decoder holds anything a drain at a seam would hand back.
     fed: bool,
-    /// Pictures a drain at a seam handed back, in order, not yet asked for.
+    /// Pictures the decoder handed back, in order, not yet asked for.
     queued: std::collections::VecDeque<(f64, ff::frame::Video)>,
+    /// The picture before a hole goes before the ones past it, as the cut
+    /// puts it. See [`crate::preview::ShownOrder`].
+    shown_order: crate::preview::ShownOrder,
     /// The H.264 sets in force where the clip is read, for a key picture
     /// that carries none: a clip opened past the IDR the second of two
     /// spliced encodes restated its sets on was decoded by the first one's.
@@ -809,6 +812,7 @@ impl<'s> Reader<'s> {
         // [`crate::preview::Untimed::knowing`].
         let untimed = crate::preview::Untimed::knowing(&src.video, &params);
         let leading_b = crate::cut::Mpeg4LeadingB::new(&params);
+        let shown_order = crate::preview::ShownOrder::new(params.id(), src.video.frame_duration());
         let decoder = crate::video_decoder(params)?;
         let landed = seek(&mut ictx);
         crate::input::keep_only(&mut ictx, &[ist]);
@@ -834,6 +838,7 @@ impl<'s> Reader<'s> {
             stretches: crate::preview::Stretches::new(src),
             fed: false,
             queued: Default::default(),
+            shown_order,
             in_force,
             vols,
             untimed,
@@ -943,6 +948,16 @@ impl<'s> Reader<'s> {
         Ok(Some((t, frame)))
     }
 
+    /// Pictures in the order they are shown, put in the master's shape for
+    /// [`Self::pull_shown`] to hand on.
+    fn queue(&mut self, ready: Vec<(f64, ff::frame::Video)>) -> Result<()> {
+        for (t, frame) in ready {
+            let shaped = reshape(&frame, self.turn, self.shape, Some(self.master), &mut self.rescale)?;
+            self.queued.push_back((t, shaped));
+        }
+        Ok(())
+    }
+
     /// The next picture the decoder hands back, in the order it is shown,
     /// at the time it carries.
     ///
@@ -969,8 +984,10 @@ impl<'s> Reader<'s> {
                     continue;
                 }
                 self.first.get_or_insert(t);
-                let shaped = reshape(&frame, self.turn, self.shape, Some(self.master), &mut self.rescale)?;
-                return Ok(Some((t, shaped)));
+                let own = std::mem::replace(&mut frame, ff::frame::Video::empty());
+                let ready = self.shown_order.ready(t, own);
+                self.queue(ready)?;
+                continue;
             }
             // The decoder told the stream is over, which is not the same as
             // the decoder having nothing left: it is holding its reorder
@@ -995,7 +1012,12 @@ impl<'s> Reader<'s> {
                     self.decoder.send_eof()?;
                     continue;
                 }
-                return Ok(None);
+                let rest = self.shown_order.rest();
+                self.queue(rest)?;
+                if self.queued.is_empty() {
+                    return Ok(None);
+                }
+                continue;
             };
             crate::preview::Landed::mend(&mut self.landed, &mut packet, self.src);
             self.untimed.place(&mut packet, doubted);
@@ -1010,10 +1032,12 @@ impl<'s> Reader<'s> {
                         continue;
                     }
                     self.first.get_or_insert(t);
-                    let shaped =
-                        reshape(&frame, self.turn, self.shape, Some(self.master), &mut self.rescale)?;
-                    self.queued.push_back((t, shaped));
+                    let own = std::mem::replace(&mut frame, ff::frame::Video::empty());
+                    let ready = self.shown_order.ready(t, own);
+                    self.queue(ready)?;
                 }
+                let rest = self.shown_order.rest();
+                self.queue(rest)?;
                 self.decoder.flush();
             }
             if self.leading_b.skip(&packet) {
@@ -1066,6 +1090,9 @@ fn seek_near(ictx: &mut crate::input::Demux, src: &Source, landing: f64) {
         ((landing + src.start_time) * f64::from(ff::ffi::AV_TIME_BASE)) as i64
     };
     let _ = ictx.seek(target, ..target);
+    if head {
+        crate::index::past_stamp(ictx);
+    }
 }
 
 /// How far after an instant of the preview a clip's picture may arrive and

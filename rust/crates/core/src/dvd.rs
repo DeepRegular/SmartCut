@@ -824,8 +824,12 @@ fn title_set_of(base: &str) -> Option<(&str, usize)> {
         },
     };
     // A separator written twice (`VIDEO_TS//VTS_01_1.VOB`) is one to the
-    // system, and left in the way it took the title's languages and subtitles.
-    let name = upper[file..].trim_start_matches('/');
+    // system, and so is `VIDEO_TS/./VTS_01_1.VOB`; left in the way, either
+    // took the title's languages and subtitles.
+    let mut name = &upper[file..];
+    while let Some(rest) = name.strip_prefix('/').or_else(|| name.strip_prefix("./")) {
+        name = rest;
+    }
     let number = name.strip_prefix("VTS_")?.get(..2)?.parse().ok()?;
     // A disc at the root of its drive (`D:\VIDEO_TS\...`, or `/VIDEO_TS/...`)
     // keeps the separator that makes it the root: `D:` alone is wherever the
@@ -1548,6 +1552,18 @@ mod tests {
         assert_eq!(title_set_of("/VIDEO_TS/VTS_01_1.VOB"), Some(("/", 1)));
         // A separator written twice.
         assert_eq!(title_set_of("/d//VIDEO_TS//VTS_02_1.VOB"), Some(("/d/", 2)));
+        assert_eq!(title_set_of("/d/VIDEO_TS/./VTS_02_1.VOB"), Some(("/d", 2)));
+        // A folder up, a hidden folder, a share.
+        assert_eq!(
+            title_set_of("/d/VIDEO_TS/../VIDEO_TS/VTS_02_1.VOB"),
+            Some(("/d/VIDEO_TS/..", 2))
+        );
+        assert_eq!(title_set_of("/d/.x/VTS_02_1.VOB"), Some(("/d/.x", 2)));
+        assert_eq!(title_set_of("/d/VIDEO_TS/.x/VTS_02_1.VOB"), None);
+        assert_eq!(
+            title_set_of(r"\\nas\dvd\VIDEO_TS\.\VTS_02_1.VOB"),
+            Some((r"\\nas\dvd", 2))
+        );
         assert_eq!(title_set_of("/rec/programme.vob"), None);
         // Named from inside the disc's folder.
         assert_eq!(title_set_of("VTS_04_1.VOB"), Some((".", 4)));

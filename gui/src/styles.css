@@ -789,7 +789,9 @@ body.crosswin { padding: 0; }
 .strip .scene figcaption::after { content: "✂"; color: #b45309; }
 /* keyframes standing among the pictures, and the joins the cuts closed up */
 .strip .blank { background: #0b0b0b; box-shadow: inset 0 0 0 1px #1c1c1c; }
-.strip .seam { box-shadow: inset 3px 0 0 0 #d05a5a; }
+/* Over the picture: as an inset shadow of the cell it lay under the picture
+   and the caption, and only the ground below them showed any of it. */
+.strip .cutline { position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: #d05a5a; z-index: 1; pointer-events: none; }
 .strip .mark figcaption { background: #f0a020; color: #201400; font-weight: 700; border-color: #f0a020; }
 .strip .mark figcaption::before { content: "⚑ "; color: #201400; }
 .strip-foot { display: flex; align-items: center; gap: 10px; margin-top: 3px; color: var(--dim); font-size: 11px; }

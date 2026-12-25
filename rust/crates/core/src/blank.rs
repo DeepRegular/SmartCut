@@ -326,8 +326,12 @@ fn look_at(frame: &ff::frame::Video, luma: &Luma, opts: &BlankOptions) -> Option
     }
     let dark = luma.level(opts.black_level);
     let bright = luma.level(opts.white_level);
-    let stride = frame.stride(0);
-    let data = frame.data(0);
+    // The plane as every other pass takes it, which is where a picture stored
+    // from the bottom up -- a raw `.avi` can be -- is turned over: its stride
+    // is negative, and read as a count of bytes it left no row to look at and
+    // the picture was never black or white. See [`crate::Luma8`].
+    let plane = crate::Luma8::of(frame);
+    let (data, stride) = (plane.data, plane.stride);
     let cols = GRID_X.min(iw);
     let rows = GRID_Y.min(ih);
     // The furthest sample a row is read at has to be inside the row. A format
@@ -336,7 +340,8 @@ fn look_at(frame: &ff::frame::Video, luma: &Luma, opts: &BlankOptions) -> Option
     // a half bytes a pixel wide -- indexed past it, which is a panic.
     let x_last = x0 + (cols - 1) * iw / cols;
     let wide = if luma.depth > 8 { 2 } else { 1 };
-    if luma.offset + x_last * luma.step + wide > stride {
+    let reach = luma.offset + x_last * luma.step + wide;
+    if reach > stride {
         return None;
     }
     let mut seen = 0usize;
@@ -344,8 +349,8 @@ fn look_at(frame: &ff::frame::Video, luma: &Luma, opts: &BlankOptions) -> Option
     let mut white = 0usize;
     for j in 0..rows {
         let y = y0 + j * ih / rows;
-        let from = y * stride;
-        let Some(row) = data.get(from..from + stride) else {
+        let from = plane.upward.map_or(y, |last| last - y) * stride;
+        let Some(row) = data.get(from..from + reach) else {
             // A plane shorter than its own stride says the frame was not
             // decoded whole. Judging it would be judging whatever is in the
             // buffer.
@@ -854,6 +859,35 @@ mod tests {
         let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 64, 64);
         frame.data_mut(0).fill(value);
         frame
+    }
+
+    /// A picture stored from the bottom up is judged like any other, and the
+    /// row it is judged by is the one at that height.
+    #[test]
+    fn a_picture_stored_upwards_is_judged() {
+        let luma = Luma::of(ff::format::Pixel::YUV420P).unwrap();
+        for height in [16u32, 40] {
+            let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 64, height);
+            let stride = frame.stride(0);
+            frame.data_mut(0).fill(16);
+            // White rubbish in the picture's top row, which is last in memory.
+            let top = (height as usize - 1) * stride;
+            frame.data_mut(0)[top..].fill(235);
+            // SAFETY: the pointer stays in the plane, on its last row; the
+            // buffer is held by the frame's own reference, not by `data`.
+            unsafe {
+                let f = frame.as_mut_ptr();
+                (*f).data[0] = (*f).data[0].add(top);
+                (*f).linesize[0] = -(*f).linesize[0];
+            }
+            let look = |inset| look_at(&frame, &luma, &BlankOptions { inset, ..Default::default() });
+            // Inside the border left out it is black; with none left out the
+            // white row is seen, one in sixteen or one in forty.
+            assert_eq!(look(0.1), Some(Shade::Black), "{height}");
+            assert_eq!(look(0.0), None, "{height}");
+            // ...and that row is the top one, not the bottom one.
+            assert_eq!(luma.at(&crate::Luma8::of(&frame).data[top..], 0), 235);
+        }
     }
 
     /// A shade that has been turned off is not looked for, rather than found

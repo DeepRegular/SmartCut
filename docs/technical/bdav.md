@@ -249,9 +249,15 @@ times to keep to:
 
 - A packet carrying a clock reference arrives at that reference.
 - The packets between two references are spread evenly over the time between
-  them.
+  them, where the two are no more than a quarter of a second apart. Further
+  apart than that, the pictures have dropped out or one is being held, and what
+  lies between is the last picture and then seconds of sound. There each PES
+  packet begins to arrive 0.3 seconds before it is due and is through within a
+  tenth of a second, sooner or longer only where it is too large for that.
 - The packets before the first reference and after the last carry on at the
-  rate of the nearest pair. With one reference, they all arrive with it.
+  rate of the nearest pair. With one reference, they all arrive with it. Where
+  that rate would bring something behind the last reference in after it is due,
+  what lies there is timed by when it is due, as above.
 - Every 188-byte packet, the clock references included, is left as it was, and
   so are the two copy-permission bits above the time.
 

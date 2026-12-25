@@ -166,7 +166,7 @@ impl Tables {
 ///
 /// One sync byte proves nothing -- 0x47 is a perfectly ordinary payload byte.
 /// A run of them at exactly the packet spacing does.
-fn sync_at(buf: &[u8], at: usize, stride: usize) -> bool {
+pub(crate) fn sync_at(buf: &[u8], at: usize, stride: usize) -> bool {
     (0..5).all(|k| buf.get(at + k * stride) == Some(&0x47))
 }
 
@@ -174,6 +174,13 @@ fn sync_at(buf: &[u8], at: usize, stride: usize) -> bool {
 /// spaced `stride` apart.
 fn find_sync(buf: &[u8], stride: usize) -> Option<usize> {
     (0..buf.len().min(stride * 8)).find(|&i| sync_at(buf, i, stride))
+}
+
+/// [`find_sync`], and on past a longer piece of damage: a disk's bad sector is
+/// 4096 bytes of noughts, more than twice as far as that looks, and the
+/// readers of the tables gave up there with what they had.
+pub(crate) fn sync_on(buf: &[u8], stride: usize) -> Option<usize> {
+    find_sync(buf, stride).or_else(|| (0..buf.len()).find(|&i| sync_at(buf, i, stride)))
 }
 
 /// Where the packets start and how far apart they are.
@@ -217,6 +224,17 @@ pub(crate) fn framing(buf: &[u8]) -> Option<(usize, usize)> {
                 (at, stride)
             }
         })
+}
+
+/// [`framing`], past the damage `buf` may open on: a bad read just behind
+/// the first packet of a range left it without its guide, its time of day and
+/// its data broadcast. Looked for over 64 KB and no further, since a file
+/// that is no transport stream at all is asked about as well.
+pub(crate) fn boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    (0..buf.len().min(1 << 16)).step_by(PACKET).find_map(|from| {
+        let (at, stride) = framing(&buf[from..])?;
+        Some((from + at, stride))
+    })
 }
 
 pub(crate) fn pid_of(p: &[u8]) -> u16 {
@@ -961,7 +979,7 @@ pub fn sound_tracks(
         return Vec::new();
     };
     buf.truncate(n);
-    let Some((base, stride)) = framing(&buf) else {
+    let Some((base, stride)) = boundary(&buf) else {
         return Vec::new();
     };
 
@@ -983,7 +1001,7 @@ pub fn sound_tracks(
         let p = &buf[at..at + PACKET];
         at += stride;
         if p[0] != 0x47 {
-            match buf.get(at..).and_then(|rest| find_sync(rest, stride)) {
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
                 Some(off) => at += off,
                 None => break,
             }
@@ -1123,7 +1141,7 @@ fn read_service_within(
     buf.truncate(n);
     let path = &input.spec;
     let (base, stride) =
-        framing(&buf).ok_or_else(|| anyhow!("{path} is not a transport stream"))?;
+        boundary(&buf).ok_or_else(|| anyhow!("{path} is not a transport stream"))?;
 
     let mut pat = SectionReader::default();
     // One per candidate map. A section is reassembled from the packets of
@@ -1168,7 +1186,7 @@ fn read_service_within(
         if p[0] != 0x47 {
             // A recording can be cut short mid-packet or carry a bad read;
             // re-find the grid rather than giving up on the file.
-            match buf.get(at..).and_then(|rest| find_sync(rest, stride)) {
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
                 Some(off) => at += off,
                 None => break,
             }
@@ -1524,9 +1542,10 @@ pub fn is_transport_stream(path: &str) -> bool {
     let Ok(mut f) = input.open() else {
         return false;
     };
-    let mut buf = vec![0u8; M2TS_PACKET * 16];
+    // As far as [`boundary`] looks, and the run it looks for there.
+    let mut buf = vec![0u8; (1 << 16) + M2TS_PACKET * 16];
     match read_fully(&mut f, &mut buf) {
-        Ok(n) => framing(&buf[..n]).is_some(),
+        Ok(n) => boundary(&buf[..n]).is_some(),
         Err(_) => false,
     }
 }
@@ -1572,7 +1591,7 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
     let mut buf = vec![0u8; window];
     let n = read_fully(&mut f, &mut buf)?;
     buf.truncate(n);
-    let Some((base, stride)) = framing(&buf) else {
+    let Some((base, stride)) = boundary(&buf) else {
         return Ok(Snapshot::default());
     };
 
@@ -1632,7 +1651,7 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
         let p = &buf[at..at + PACKET];
         at += stride;
         if p[0] != 0x47 {
-            match buf.get(at..).and_then(|rest| find_sync(rest, stride)) {
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
                 Some(off) => at += off,
                 None => break,
             }
@@ -1892,7 +1911,7 @@ pub fn programme(input: &crate::input::Input, service_id: u16) -> Result<Program
     let mut buf = vec![0u8; WINDOW];
     let n = read_fully(&mut f, &mut buf)?;
     buf.truncate(n);
-    let Some((base, stride)) = framing(&buf) else {
+    let Some((base, stride)) = boundary(&buf) else {
         return Ok(Programme::default());
     };
 
@@ -1933,7 +1952,7 @@ pub fn programme(input: &crate::input::Input, service_id: u16) -> Result<Program
         let p = &buf[at..at + PACKET];
         at += stride;
         if p[0] != 0x47 {
-            match buf.get(at..).and_then(|rest| find_sync(rest, stride)) {
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
                 Some(off) => at += off,
                 None => break,
             }
@@ -3220,7 +3239,7 @@ fn recorded_service(buf: &[u8], base: usize, stride: usize) -> Option<u16> {
         let p = &buf[at..at + PACKET];
         at += stride;
         if p[0] != 0x47 {
-            match buf.get(at..).and_then(|rest| find_sync(rest, stride)) {
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
                 Some(off) => at += off,
                 None => break,
             }
@@ -4314,6 +4333,11 @@ mod tests {
         assert_eq!(framing(&buf), Some((4, M2TS_PACKET)));
         let ts: Vec<u8> = (0..PACKET * 8).map(|i| if i % PACKET == 0 { 0x47 } else { 0 }).collect();
         assert_eq!(framing(&ts), Some((0, PACKET)));
+        // Behind a bad read of the first packets, which holds no run.
+        let mut torn = ts.repeat(8);
+        torn[PACKET..PACKET + 4096].fill(0);
+        assert_eq!((framing(&torn), boundary(&torn)), (None, Some((23 * PACKET, PACKET))));
+        assert_eq!(boundary(&vec![0u8; 1 << 18]), None);
         // The clock's second byte reading 0x47 for the first several
         // packets, and then moving on as a clock does.
         let mut buf = vec![0u8; M2TS_PACKET * 80];
@@ -5806,6 +5830,39 @@ mod tests {
         assert!(snap.tot.is_some());
         let after = snap.clock_after.expect("a picture and a clock to read it by");
         assert!((after - 1.4).abs() < 1e-3, "{after}");
+    }
+
+    #[test]
+    fn the_tables_behind_a_bad_sector_are_read() {
+        for noughts in [512, 4096, 1 << 20] {
+            let mut out = Vec::new();
+            for tenth in 0..10 {
+                out.extend_from_slice(&pcr_at(0x1FF, f64::from(tenth) / 10.0));
+            }
+            out.resize(out.len() + noughts, 0);
+            packetize(PID_TDT, &tot(61_000, 9, 0, 0), &mut 0, &mut out);
+            for tenth in 0..10 {
+                out.extend_from_slice(&pcr_at(0x1FF, 2.0 + f64::from(tenth) / 10.0));
+            }
+            let at = std::env::temp_dir().join(format!("smartcut-bad-sector-{noughts}.ts"));
+            std::fs::write(&at, &out).expect("write the sample");
+            let snap = snapshot_at(&crate::input::Input::plain(&at.to_string_lossy()), 0, 1);
+            let _ = std::fs::remove_file(&at);
+            assert!(snap.expect("a reading").tot.is_some(), "{noughts}");
+        }
+        // And the file is known for what it is with the sector at its head.
+        let at = std::env::temp_dir().join("smartcut-bad-head.ts");
+        let mut out = pcr_at(0x1FF, 0.0).to_vec();
+        out.resize(PACKET + 4096, 0);
+        for tenth in 0..10 {
+            out.extend_from_slice(&pcr_at(0x1FF, f64::from(tenth) / 10.0));
+        }
+        std::fs::write(&at, &out).expect("write the sample");
+        let known = is_transport_stream(&at.to_string_lossy());
+        std::fs::write(&at, vec![b' '; 1 << 18]).expect("write the sample");
+        let text = is_transport_stream(&at.to_string_lossy());
+        let _ = std::fs::remove_file(&at);
+        assert!(known && !text);
     }
 
     #[test]

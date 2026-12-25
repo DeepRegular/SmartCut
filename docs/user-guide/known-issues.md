@@ -69,10 +69,13 @@ where there is one. The release notes link here rather than listing these.
 - `.mkv` with B pictures made by ffmpeg's libxvid loses a picture at each seam.
   `--verify` shows it.
 - An `.mp4` with pictures missing, and some other files like it, are read as
-  variable frame rate. A cut that ends inside the gap leaves the last picture you
-  cut away on screen until the next one. End the cut on the picture after the gap.
+  variable frame rate. On the command line, a `--cut` that ends at a time inside
+  the gap leaves the last picture you cut away on screen until the next one. End
+  it at the time of the picture after the gap. The cut editor does this by itself.
 - MP3 sound has about 43 ms of silence at the head of the output and at each
   seam: the first frame after a cut keeps part of its data in the frame before.
+  The same happens where a fade ends. Re-encoding the whole track
+  (`--audio-mode reencode` on the command line) avoids it.
 - A `.mkv` whose copy was cut short (an interrupted copy or download of a
   finished file) still states its full length. Joined, it leaves a gap of up to
   a few seconds after its last picture. Cutting the file alone is right.
@@ -130,6 +133,10 @@ where there is one. The release notes link here rather than listing these.
 - On recordings with reception damage, the start of a commercial break can be
   found some tens of seconds out. Check the marks
   ([what to do when it gets one wrong](cm-detection.md)).
+- On a recording of only a few minutes, commercial detection can take a corner
+  with no logo in it for the station logo, and find a break in the wrong place
+  or none at all. Check the marks, and put them right by hand. On the command
+  line, `--detect-cm` without `--logo` goes by the silences alone.
 - A broadcast recording that carries a small copy of the picture beside the HD
   one is now read in HD, but commercial, blank and silence results that 0.9.9 or
   earlier found on the small copy are still used. "Delete all" under

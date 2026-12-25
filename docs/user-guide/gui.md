@@ -306,8 +306,8 @@ filenames get `_1` and `_2` appended.
 
 **A recording renamed or moved after it was added** leaves its row pointing at
 a name nothing answers to. Asking for the cut editor is where that is found
-out: the row turns red and says the file is no longer there. Put the name back,
-or take the row out and add the file again.
+out: the row turns red and says the file is no longer there. Put the name back
+and double-click the row again, or take the row out and add the file again.
 
 **Quick properties**, along the bottom, describes whichever single clip is
 selected. With several selected, it says how many and shows the Audio line.
@@ -1021,6 +1021,16 @@ put down, so a cut pressed straight after `O` may take a moment, and OK waits
 for it. `I` or `O` pressed straight after a jump goes onto the picture shown
 there.
 
+**Where the pictures stop for a moment**, as they do in a broadcast recording
+with bad reception, a cut whose OUT is on the last picture before the gap or in
+the gap runs on to the first picture after it, and the sound of the gap goes
+with it. Otherwise the picture just cut away would be back on screen until then.
+That is done where the gap is 0.2 seconds or shorter, or where the sound broke
+off as well. A still held longer than that with its sound unbroken is part of
+the programme: the cut ends where you put OUT, and the rest of the still and its
+sound are kept. On a variable frame rate OUT's picture always goes for as long as
+it is shown, up to the next one, whatever the length or the sound.
+
 ### Making the cut
 
 ![After the cut](../images/usage-cut.png)
@@ -1064,7 +1074,7 @@ them leaves in one press, with no stepping a frame in from either mark first.
 
 **A join left by a cut becomes a keyframe of its own**, because that is exactly
 the place you will want to check afterwards. The scrubber keeps a red line
-there.
+there, and so does the film strip, over its pictures.
 
 ### Cutting again, and cutting the other way round
 
@@ -1696,8 +1706,8 @@ There is a great deal more of this in [Writing a disc](../technical/bdav.md).
 `Start export` writes the list out from the top down. Each row carries its own
 progress and result, and above them are the overall state, the elapsed time and
 the time remaining. At the end it says `4 of 4 written`.
-A row still being read when `Start export` is pressed is not written; it is named
-under the bar and again at the end.
+A row still being read when `Start export` is pressed, or one that could not be
+read, is not written; it is named under the bar and again at the end.
 
 **Anything the run has to say that is not its state gets a line of its own under
 the bar** — the folder it was given a branch number for, a disc index or an image
@@ -1722,8 +1732,9 @@ While it writes, that same button reads `Stop export`. Pressing it **finishes
 writing the clip currently in progress**, then stops. It never leaves a
 half-written file behind. While it writes, no project can be opened or started.
 
-A recording is waited for before it is written when a cut you made in the editor is
-still being worked out, when the editor has not finished reading it, or when its file has changed since it was added and is being read again. The state line
+A recording is waited for before it is written when a cut you made in the editor
+is still being worked out, when the editor has not finished reading it, or when
+its file has changed since it was added and is being read again. The state line
 says which, and `Stop export` ends the wait.
 
 Closing the list window while it writes asks first. Quit then, and a file being

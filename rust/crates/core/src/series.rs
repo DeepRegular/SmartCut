@@ -126,7 +126,7 @@ pub fn shared<S: AsRef<str>>(names: &[S]) -> Option<String> {
         let open = |t: &String| {
             let folded: Vec<char> = t.chars().map(fold).collect();
             let count = |c: char| folded.iter().filter(|&&f| f == c).count();
-            [('「', '」'), ('『', '』'), ('(', ')'), ('【', '】')]
+            [('「', '」'), ('『', '』'), ('(', ')'), ('【', '】'), ('《', '》'), ('〈', '〉'), ('〔', '〕')]
                 .iter()
                 .any(|&(o, c)| count(o) > count(c))
         };
@@ -366,10 +366,15 @@ fn before_episode(name: &str) -> String {
             // And the bracket the episode was written in: `X（第3話）` is
             // `X` and not `X（`.
             let kept = raw[..i].iter().collect::<String>();
-            // Whichever bracket it was: `X＜第3話＞`, `X《第3話》` as well.
+            // Whichever bracket it was: `X＜第3話＞`, `X《第3話》` as well. An
+            // angle one only where it opens something: a title drawn with
+            // the pair the other way round, `X＞＜`, keeps both.
+            let count = |want: char| folded[..i].iter().filter(|&&c| c == want).count();
+            let opens = count('<') > count('>');
             return closed(kept.trim_end_matches(|c: char| {
                 fold(c).is_whitespace()
-                    || matches!(fold(c), '(' | '「' | '『' | '<' | '[' | '【' | '《' | '〈' | '〔' | '“' | '｢')
+                    || matches!(fold(c), '(' | '「' | '『' | '[' | '【' | '《' | '〈' | '〔' | '“' | '｢')
+                    || fold(c) == '<' && opens
             }));
         }
     }
@@ -391,6 +396,13 @@ fn closed(name: &str) -> String {
             '(' => open.push(')'),
             '《' => open.push('》'),
             '〈' => open.push('〉'),
+            '〔' => open.push('〕'),
+            '｢' => open.push('｣'),
+            // A listing that writes the same mark at both ends closes with it.
+            '“' => match open.iter().rposition(|&want| want == '”') {
+                Some(at) => open.truncate(at),
+                None => open.push('”'),
+            },
             // Either width closes either: listings mix them. And closing one
             // closes whatever was left open inside it: `『X「Y』` is a slip of
             // the listing's, and not a name with two brackets to add.
@@ -452,7 +464,14 @@ fn without_subtitle(name: &str) -> String {
     if end.is_none_or(|end| raw[end] != '」') {
         return name.to_string();
     }
-    match raw.iter().rposition(|c| *c == '「') {
+    // The one that closing bracket belongs to, where the title has a pair of
+    // its own in it: cut at the last, `X「Y「Z」」` was left as `X「Y`.
+    let mut depth = 0i32;
+    let own = raw.iter().rposition(|c| {
+        depth += i32::from(*c == '」') - i32::from(*c == '「');
+        *c == '「' && depth == 0
+    });
+    match own.or_else(|| raw.iter().rposition(|c| *c == '「')) {
         Some(0) | None => name.to_string(),
         Some(open) => raw[..open].iter().collect(),
     }
@@ -470,7 +489,7 @@ fn counted(raw: &[char], i: usize) -> bool {
 /// as `X 第13～`.
 fn numbers(raw: &[char], i: usize) -> Option<usize> {
     let first = numbered(raw, i)?;
-    if !raw.get(first).is_some_and(|c| "～〜-－‐・,，、".contains(*c)) {
+    if !raw.get(first).is_some_and(|c| "～〜~‾-－‐–・,，、".contains(*c)) {
         return Some(first);
     }
     let from = first + 1 + usize::from(raw.get(first + 1) == Some(&'第'));
@@ -746,6 +765,21 @@ mod tests {
         assert_eq!(of("灯台守の休日 [第3話　長い長い霧の朝]"), "灯台守の休日");
         assert_eq!(of("日曜枠《灯台守の休日　第1回　霧の朝》"), "日曜枠《灯台守の休日》");
         assert_eq!(of("『灯台守「夏』 #3"), "『灯台守「夏』");
+        // The angle pair the other way round is the title's own.
+        assert_eq!(of("灯台守の休日＞＜　第3話"), "灯台守の休日＞＜");
+        assert_eq!(of("灯台守の休日＜新＞＜第3話＞"), "灯台守の休日");
+        assert_eq!(of("日曜枠〔灯台守の休日　第1回〕"), "日曜枠〔灯台守の休日〕");
+        assert_eq!(of("灯台“守“の休日　第1回"), "灯台“守“の休日");
+        assert_eq!(of("日曜枠“灯台守の休日　第1回”"), "日曜枠“灯台守の休日”");
+        assert_eq!(of("“灯台守の休日“　第1回"), "“灯台守の休日”");
+        assert_eq!(of("“灯台守“の“休日　第1回“"), "“灯台守“の“休日”");
+        assert_eq!(of("“灯台守の休日　第1回"), "“灯台守の休日”");
+        // A pair inside the episode's own title, and a run with a tilde.
+        assert_eq!(of("灯台守の休日「霧の「朝」」"), "灯台守の休日");
+        assert_eq!(of("灯台守の休日「霧」「朝」"), "灯台守の休日「霧」");
+        assert_eq!(of("灯台守の休日 第13~24話"), "灯台守の休日");
+        // Two names that differ at a number inside the series' own bracket.
+        assert_eq!(shared(&["枠《灯台 18 霧》", "枠《灯台 19 朝》"]), None);
         assert_eq!(of("灯台守の休日 第1～2期"), "灯台守の休日 第1～2期");
         assert_eq!(of("▼＜アニメギルド＞灯台守の休日"), "灯台守の休日");
         // Brackets in front of the number are the series', behind it the

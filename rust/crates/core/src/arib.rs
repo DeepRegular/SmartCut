@@ -1040,12 +1040,15 @@ pub fn encode_within(text: &str, limit: usize) -> Vec<u8> {
 }
 
 /// Whether a character draws nothing of its own: the variation selectors
-/// (`☀` and U+FE0F, `辻` and U+E0100), the zero-width spaces and joiners, and
-/// the byte order mark a text file can open with.
+/// (`☀` and U+FE0F, `辻` and U+E0100), the zero-width spaces and joiners, the
+/// marks that say which way the text runs -- a path copied out of a Windows
+/// dialog opens with one -- the soft hyphen, and the byte order mark a text
+/// file can open with.
 fn unseen(c: char) -> bool {
     matches!(
         c,
-        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{AD}' | '\u{FEFF}'
     )
 }
 
@@ -1231,6 +1234,7 @@ mod tests {
     fn writes_nothing_for_what_draws_nothing() {
         assert_eq!(encode("辻\u{E0100}さん☀\u{FE0F}晴れ"), encode("辻さん☀晴れ"));
         assert_eq!(encode("\u{FEFF}一\u{200B}行目"), encode("一行目"));
+        assert_eq!(encode("\u{202A}一\u{200E}行\u{AD}目\u{202C}"), encode("一行目"));
         assert_eq!(encode("一\t二\u{A0}三\r四"), encode("一 二 三\n四"));
         assert_eq!(decode(&encode("一\u{3000}二")), "一\u{3000}二");
     }

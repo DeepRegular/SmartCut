@@ -161,19 +161,37 @@ pub struct Rates {
 /// bit rate for almost nothing it carries, and the one number in its own
 /// header is the multiplex's rather than the programme's.
 pub fn rates(src: &Source) -> Rates {
+    let audio = src.audios.iter().map(audio_rate).sum();
     Rates {
         // The pictures, as counted when the recording was indexed. Where that
-        // count is missing -- an index read out of a disc's own map never
-        // looked at a picture -- the file's own rate stands in, less what the
-        // sound takes, which is what the cut itself falls back on.
+        // count is missing -- a container's own seek table says nothing of
+        // it -- the file's own rate stands in, less what the sound takes.
         video: src
             .video
             .bit_rate
             .filter(|r| r.is_finite() && *r > 0.0)
             .map(|r| r * written_scale(src))
-            .unwrap_or_else(|| file_rate(src) * 0.9),
-        audio: src.audios.iter().map(audio_rate).sum(),
+            .unwrap_or_else(|| uncounted(file_rate(src), audio, src.on_a_ts)),
+        audio,
         can_shrink: crate::cut::shrinkable(src),
+    }
+}
+
+/// What the pictures take of a file whose pictures were never counted.
+///
+/// A tenth off for everything else is what it comes to in a transport
+/// stream, whose packets take most of that tenth. An `.mp4` or a `.mov` has
+/// next to no framing, and a tenth is far from what its sound is: MPEG-2 at
+/// 6 Mbit/s beside 64 kbit/s of AAC was priced 6% low, and a disc fitted to
+/// it came out 3 to 4% larger than the disc; beside 1.5 Mbit/s of linear PCM
+/// the pictures were priced high and pressed for nothing. So there it is the
+/// sound's own rate that comes off -- and no more than half the file, where
+/// lossless sound that states no rate is priced as its samples.
+fn uncounted(file: f64, audio: f64, on_a_ts: bool) -> f64 {
+    if on_a_ts {
+        file * 0.9
+    } else {
+        (file - audio).max(file * 0.5)
     }
 }
 
@@ -261,6 +279,10 @@ pub struct SoundAsked {
     pub sample_rate: Option<u32>,
     pub bits: Option<u8>,
     pub bit_rate: Option<usize>,
+    /// Whether the whole track is asked to be written again. Without it a
+    /// bit rate is what the few frames at a seam are written at, and the
+    /// track is copied.
+    pub reencode: bool,
     /// Stream indices left out of the cut.
     pub dropped: Vec<usize>,
     /// Whether the cut is going into a transport stream, where linear PCM
@@ -291,16 +313,15 @@ fn written_rate(a: &crate::AudioInfo, asked: &SoundAsked) -> f64 {
         c => c.as_str(),
     };
     let pcm = target == "lpcm" || target.starts_with("pcm_");
-    // Lossless sound is carried through frame by frame unless a codec was
-    // named for it -- see `plan_audio`.
-    let whole = matches!(a.codec.as_str(), "dts" | "truehd" | "mlp")
-        && asked.codec == AudioCodec::Source;
+    // Lossless sound is carried through frame by frame unless another codec
+    // was named for it -- see `plan_audio`.
+    let whole = matches!(a.codec.as_str(), "dts" | "truehd" | "mlp") && target == a.codec;
     let channels = asked.channels.unwrap_or(a.channels);
     let rewritten = !whole
         && (target != a.codec
             || channels != a.channels
             || asked.sample_rate.is_some_and(|r| r != a.sample_rate)
-            || asked.bit_rate.is_some()
+            || asked.reencode && asked.bit_rate.is_some()
             || (pcm && asked.bits.is_some_and(|b| b != a.bits)));
     if !rewritten {
         // A DVD's linear PCM goes into a transport stream as Blu-ray's
@@ -314,30 +335,59 @@ fn written_rate(a: &crate::AudioInfo, asked: &SoundAsked) -> f64 {
             let paid = u32::from(a.channels) + u32::from(a.channels % 2);
             return f64::from(a.sample_rate) * f64::from(paid) * f64::from(bits);
         }
+        // Asked to be written again and at no rate named: the same codec at
+        // its own rate, and not under the stereo figure where it states none.
+        if asked.reencode && !whole && !pcm {
+            return at_its_own(a);
+        }
         return audio_rate(a);
     }
     if pcm {
         let rate = asked.sample_rate.unwrap_or(a.sample_rate);
+        // Blu-ray's has no rate under 48 kHz: 32 kHz sound turned into it was
+        // priced at two thirds of what is written, and came out past the goal.
+        let rate = if asked.to_ts { crate::audio::writable_rate(ff::codec::Id::PCM_BLURAY, rate) } else { rate };
         let bits = asked.bits.unwrap_or(a.bits).max(16);
         // In u32: the count is the container's, and 65535 is a u16.
         let paid = u32::from(channels) + if asked.to_ts { u32::from(channels % 2) } else { 0 };
         return f64::from(rate) * f64::from(paid) * f64::from(bits);
     }
+    // Not by the decoder's name alone: libav's for DTS is "dca", and a stereo
+    // track turned into DTS was priced at its own 192 kbit/s for the 768 it
+    // is written at.
+    let id = match target {
+        "dts" => Some(ff::codec::Id::DTS),
+        name => ff::decoder::find_by_name(name).map(|c| c.id()),
+    };
+    let ordinary = id.map_or(0, |id| crate::cut::derived_bit_rate(id, channels));
     if let Some(b) = asked.bit_rate {
-        return b as f64;
+        // One the encoder will not open at is written at what the codec is
+        // ordinarily carried at (`plan_audio`): DTS asked for at 64 kbit/s.
+        let opens = |b: usize| {
+            let rate = asked.sample_rate.unwrap_or(a.sample_rate);
+            id.is_none_or(|id| crate::audio::opens_at(id, crate::audio::writable_rate(id, rate), channels, b))
+        };
+        return if b < ordinary && !opens(b) && opens(ordinary) { ordinary as f64 } else { b as f64 };
     }
     if target != a.codec {
-        return ff::decoder::find_by_name(target)
-            .map(|c| crate::cut::derived_bit_rate(c.id(), channels) as f64)
-            .unwrap_or_else(|| audio_rate(a));
+        return if id.is_some() { ordinary as f64 } else { audio_rate(a) };
     }
     // The recording's own codec, folded: its figure comes down with the
     // channels, as the cut takes it down.
-    let own = audio_rate(a);
+    let own = at_its_own(a);
     if a.channels > 0 && channels != a.channels {
         (own * f64::from(channels) / f64::from(a.channels)).max(128_000.0)
     } else {
         own
+    }
+}
+
+/// What a track costs written again in its own codec. One that states no rate
+/// is not written under the stereo figure, mono included (`plan_audio`).
+fn at_its_own(a: &crate::AudioInfo) -> f64 {
+    match stated_rate(a) {
+        None if worth(a) > 0 => audio_rate(a).max(192_000.0),
+        _ => audio_rate(a),
     }
 }
 
@@ -859,6 +909,70 @@ mod tests {
         let mut mp4 = track("aac", 2, Some(2_000));
         mp4.time_base = 1.0 / 48_000.0;
         assert_eq!(stated_rate(&mp4), Some(2_000));
+    }
+
+    /// Pictures nobody counted: an `.mp4`'s are the file less its sound, a
+    /// transport stream's the tenth less they have been.
+    #[test]
+    fn uncounted_pictures_are_the_file_less_its_sound() {
+        assert_eq!(uncounted(6.08e6, 64e3, false), 6.016e6);
+        assert_eq!(uncounted(7.5e6, 1.536e6, false), 5.964e6);
+        // Sound priced over what it can be takes half at the most.
+        assert_eq!(uncounted(6e6, 6.9e6, false), 3e6);
+        assert_eq!(uncounted(10e6, 200e3, true), 9e6);
+        assert_eq!(uncounted(0.0, 192e3, false), 0.0);
+    }
+
+    /// Mono that states no rate, written afresh, is written at 192 kbit/s.
+    #[test]
+    fn mono_written_afresh_is_priced_at_what_it_is_written_at() {
+        let at = SoundAsked { sample_rate: Some(44_100), ..SoundAsked::default() };
+        assert_eq!(written_rate(&track("aac", 1, None), &at), 192_000.0);
+        assert_eq!(written_rate(&track("aac", 1, None), &SoundAsked::default()), 96_000.0);
+        assert_eq!(written_rate(&track("aac", 1, Some(64_000)), &at), 64_000.0);
+        assert_eq!(written_rate(&track("aac", 6, None), &at), 384_000.0);
+        // And where nothing but writing it again was asked for.
+        let again = SoundAsked { reencode: true, ..SoundAsked::default() };
+        assert_eq!(written_rate(&track("aac", 1, None), &again), 192_000.0);
+        assert_eq!(written_rate(&track("aac", 1, Some(64_000)), &again), 64_000.0);
+    }
+
+    /// Linear PCM into a transport stream at a rate Blu-ray's has.
+    #[test]
+    fn linear_pcm_is_priced_at_the_rate_it_is_written_at() {
+        let lpcm = |to_ts, sample_rate| SoundAsked { codec: crate::cut::AudioCodec::Lpcm, to_ts, sample_rate, ..SoundAsked::default() };
+        let own = track("aac", 2, Some(192_000));
+        assert_eq!(written_rate(&own, &lpcm(true, Some(32_000))), 1_536_000.0);
+        assert_eq!(written_rate(&own, &lpcm(true, Some(96_000))), 3_072_000.0);
+        assert_eq!(written_rate(&own, &lpcm(false, Some(32_000))), 1_024_000.0);
+    }
+
+    /// DTS at what it is written at, also where the rate named is one its
+    /// encoder does not take.
+    #[test]
+    fn sound_turned_into_dts_is_priced_as_dts() {
+        let own = track("ac3", 2, Some(192_000));
+        let dts = |bit_rate| SoundAsked { codec: crate::cut::AudioCodec::Dts, bit_rate, ..SoundAsked::default() };
+        assert_eq!(written_rate(&own, &dts(None)), 768_000.0);
+        assert_eq!(written_rate(&own, &dts(Some(64_000))), 768_000.0);
+        assert_eq!(written_rate(&own, &dts(Some(1_000_000))), 1_000_000.0);
+        assert_eq!(written_rate(&track("ac3", 6, Some(448_000)), &dts(None)), 1_536_000.0);
+        // DTS is carried as it is, also where it is named and a rate with it.
+        let again = SoundAsked { reencode: true, ..dts(Some(768_000)) };
+        assert_eq!(written_rate(&track("dts", 6, Some(1_536_000)), &again), 1_536_000.0);
+    }
+
+    /// A bit rate alone changes the frames at a seam, not what the track
+    /// weighs: priced at it, 5.1 AC-3 at 448 kbit/s and `--audio-bitrate 64k`
+    /// came out 16% over the size named.
+    #[test]
+    fn a_bit_rate_counts_where_the_track_is_written_again() {
+        let mut at = SoundAsked { bit_rate: Some(64_000), ..SoundAsked::default() };
+        let own = track("ac3", 6, Some(448_000));
+        assert_eq!(written_rate(&own, &at), 448_000.0);
+        assert_eq!(written_rate(&track("aac", 6, Some(448_000)), &SoundAsked { codec: crate::cut::AudioCodec::Ac3, ..at.clone() }), 64_000.0);
+        at.reencode = true;
+        assert_eq!(written_rate(&own, &at), 64_000.0);
     }
 
     /// A rate of nought is a container saying it does not know, which is the

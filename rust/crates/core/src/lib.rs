@@ -1747,10 +1747,8 @@ fn sound_ready(
     }
     let mut ictx = input::demux(&input.url).ok()?;
     let from = seam.at.saturating_sub(BEFORE);
-    unsafe {
-        if ff::ffi::av_seek_frame(ictx.as_mut_ptr(), -1, from as i64, ff::ffi::AVSEEK_FLAG_BYTE) < 0 {
-            return None;
-        }
+    if !index::seek_byte(&mut ictx, from as i64) {
+        return None;
     }
     // Per track: where the sound of the recording before ends, and where
     // that of the one after begins, in seconds on the points' clock.
@@ -1809,6 +1807,7 @@ fn assemble(
         guessed,
         holds,
         edit_keys,
+        opens,
         stated_end,
         start_time,
         chapters,
@@ -1963,16 +1962,23 @@ fn assemble(
     // copy can start at -- which is what it is: the head is re-encoded from
     // the first picture shown, the way a range opening mid-GOP is. Where a
     // key picture is shown at 0 after all, the hidden ones are not needed.
+    //
+    // **Nor is the first picture shown always at 0**: a track that opens
+    // after the sound (an empty edit) and then on a hidden key picture shows
+    // its first at `opens`, and the hidden one can stand after 0 itself. Left
+    // where it was, or put at 0, a cut from the start began on the pictures
+    // hidden (28 of them, once) or had its sound half a second out.
     let fd = video.frame_duration();
-    let hidden = points.iter().take_while(|p| p.time < -fd / 2.0).count();
+    let opens = opens.filter(|&o| o > fd / 2.0).unwrap_or(0.0);
+    let hidden = points.iter().take_while(|p| p.time < opens - fd / 2.0).count();
     if hidden > 0 {
-        if points.get(hidden).is_some_and(|p| p.time <= fd / 2.0) {
+        if points.get(hidden).is_some_and(|p| p.time <= opens + fd / 2.0) {
             points.drain(..hidden);
         } else {
             points.drain(..hidden - 1);
             let p = &mut points[0];
-            p.time = 0.0;
-            p.lead_start = 0.0;
+            p.time = opens;
+            p.lead_start = opens;
             if p.lead_indices.is_empty() {
                 p.lead_indices.push(1);
             }
@@ -2242,6 +2248,9 @@ pub struct Outline {
     /// The key pictures of a table whose edit list hides pictures between
     /// shown ones or after them; `None` for every other. See [`EditKeys`].
     pub(crate) edit_keys: Option<EditKeys>,
+    /// When the first picture is shown, where the edit list hides the ones
+    /// before it. See [`opens_hidden`].
+    pub(crate) opens: Option<f64>,
     /// Container start time. MPEG-TS does not begin at zero.
     pub start_time: f64,
     /// The chapter points the container itself carries, in seconds on the
@@ -3329,6 +3338,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
     // Fields are not frames held for two.
     let holds = holds && !video.interlaced();
     let edit_keys = EditKeys::of(&ictx, &stream, start_time);
+    let opens = opens_hidden(&ictx, &stream, start_time);
     let outline = Outline {
         path: path.to_string(),
         // On the same clock as everything else here. [`input::joins`] answers
@@ -3370,6 +3380,7 @@ fn outline_of(path: &str) -> Result<(Outline, input::Demux)> {
         duration: if guessed.is_some() { 0.0 } else { duration },
         holds,
         edit_keys,
+        opens,
         guessed,
         stated_end: read_as_end.map(|_| stated),
         start_time,
@@ -4081,6 +4092,25 @@ pub(crate) fn hidden_by_edit(packet: &ff::Packet) -> bool {
     unsafe { (*packet.as_ptr()).flags & ff::ffi::AV_PKT_FLAG_DISCARD != 0 }
 }
 
+/// When the first picture shown is, from the start of the recording, of an MP4
+/// whose edit list hides the ones its table begins with. `None` of any other.
+fn opens_hidden(
+    ictx: &ff::format::context::Input,
+    stream: &ff::format::stream::Stream,
+    start_time: f64,
+) -> Option<f64> {
+    if !ictx.format().name().split(',').any(|n| n.trim() == "mov") {
+        return None;
+    }
+    let hidden = unsafe {
+        let e = ff::ffi::avformat_index_get_entry(stream.as_ptr() as *mut ff::ffi::AVStream, 0);
+        !e.is_null() && (*e).flags() & ff::ffi::AVINDEX_DISCARD_FRAME != 0
+    };
+    // libavformat's own, which it takes off the edits.
+    let at = stream.start_time();
+    (hidden && at != ff::ffi::AV_NOPTS_VALUE).then(|| at as f64 * f64::from(stream.time_base()) - start_time)
+}
+
 /// The key pictures of an MP4 whose edit list hides pictures between shown
 /// ones or after them, in the order of its table.
 ///
@@ -4247,7 +4277,11 @@ impl EditKeys {
             let Some(&(part, hidden)) = at.next().and_then(|a| a.as_ref()) else {
                 return true;
             };
-            let keep = !hidden && p.time > latest[part] - fd / 2.0;
+            // Nor one stamped as the last of them is, to the frame: a clip
+            // split in two with nothing taken out has the key picture after
+            // the split in both edits, hidden in the first, and the copy
+            // began on that one (89 pictures out of place, the sound 0.7 s).
+            let keep = !hidden && p.time > latest[part] + fd / 2.0;
             if keep {
                 parts.push(part);
             }
@@ -4599,6 +4633,23 @@ mod tests {
             assert_eq!(edits.take_hidden(points, 1.0 / 30.0), [2, 0]);
             assert_eq!(points.iter().map(|p| p.time.floor()).collect::<Vec<_>>(), [0.0, 2.0, 5.0, 7.0]);
         }
+        // Split at 4 with nothing taken out: the key picture at 5 is in both,
+        // a rounding apart, and hidden in the first.
+        let mut keys = vec![
+            key(0.0, 0, false),
+            key(5.0, 0, true),
+            key(3.0, 0, true),
+            key(4.998, 1, false),
+            key(7.0, 1, false),
+        ];
+        for (k, pos) in keys.iter_mut().zip([0, 2000, 1000, 2000, 3000]) {
+            k.pos = pos;
+        }
+        let mut points: Vec<_> = keys.iter().map(|k| point(k.at, k.pos)).collect();
+        points.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let edits = EditKeys { keys, count: 1, ends_hidden: false, longest: 60 };
+        assert_eq!(edits.take_hidden(&mut points, 1.0 / 30.0), [1]);
+        assert_eq!(points.iter().map(|p| p.time).collect::<Vec<_>>(), [0.0, 7.0]);
     }
 
     /// The gaps between decode times of made clips and real tables.

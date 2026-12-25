@@ -290,6 +290,9 @@ struct AudioTrackInfo {
     /// the window decides per track what is kept and what is re-encoded,
     /// and the recording's one figure is every track's, switched off or not.
     rate: f64,
+    /// Whether the track states that rate itself, or it is what its codec is
+    /// ordinarily carried at: written afresh, the second has a floor.
+    rate_stated: bool,
 }
 
 /// Takes the tracks rather than the recording, because the cheap first look
@@ -307,6 +310,7 @@ fn audio_tracks_of(audios: &[smartcut_core::AudioInfo]) -> Vec<AudioTrackInfo> {
             bits: a.bits,
             dual_mono: a.said.as_ref().is_some_and(|s| s.arrangement == 0x02),
             rate: smartcut_core::fit::audio_rate(a),
+            rate_stated: a.bit_rate.is_some_and(|r| r as f64 == smartcut_core::fit::audio_rate(a)),
         })
         .collect()
 }
@@ -1238,7 +1242,7 @@ async fn open_outline(path: String) -> Result<SourceInfo, String> {
     off_thread(move || {
         // The one caller that wants the head: see `Outline::head` and the
         // marks the editor puts down before the walk lands.
-        let o = smartcut_core::outline_with_head(&path).map_err(|e| e.to_string())?;
+        let o = smartcut_core::outline_with_head(&path).map_err(|e| format!("{e:#}"))?;
         Ok(SourceInfo {
             path: o.path.clone(),
             codec: o.video.codec.clone(),
@@ -1525,7 +1529,7 @@ fn scan_cached_weighing(
         let there = smartcut_core::input::Input::parse(path)
             .is_ok_and(|input| std::fs::metadata(input.file).is_ok());
         if smartcut_core::input::reads_stopped() || smartcut_core::input::reads_failed() || !there {
-            let why = src.unwrap_err().to_string();
+            let why = format!("{:#}", src.unwrap_err());
             eprintln!("index: {why} -- stopped or not there; the kept index stays");
             return Err(why);
         }
@@ -1539,7 +1543,7 @@ fn scan_cached_weighing(
         weighed = weigh(path);
         src = smartcut_core::scan_stoppable(path, &smartcut_core::PacketScan, on, stop);
     }
-    let src = src.map_err(|e| e.to_string())?;
+    let src = src.map_err(|e| format!("{e:#}"))?;
     // A transport stream of recordings joined end to end that the walk found
     // to be one ([`smartcut_core::scan_stoppable`]) was read again by a walk:
     // an index kept from before, made on the clock the file states, is no
@@ -3250,7 +3254,7 @@ async fn cross_play(
             // and the one fold this window could name is the editor's row.
             let fold = smartcut_core::Fold::default();
             if let Err(e) = smartcut_core::play_audio_across(&parts, &clock, &level, &meter, &fold, stop) {
-                eprintln!("audio playback: {e}");
+                eprintln!("audio playback: {e:#}");
                 // Otherwise this fails in total silence: a release build has
                 // no console, and the picture half plays on regardless. Its
                 // own name: the cut editor hears `audio-error`, and a seam's
@@ -3622,7 +3626,7 @@ fn poster_of<'a>(
 #[tauri::command]
 async fn clip_outline(path: String) -> Result<ClipOutline, String> {
     off_thread(move || {
-        let o = smartcut_core::outline(&path).map_err(|e| e.to_string())?;
+        let o = smartcut_core::outline(&path).map_err(|e| format!("{e:#}"))?;
         Ok(ClipOutline {
             name: clip_name(&path),
             path: o.path.clone(),
@@ -4368,7 +4372,7 @@ fn plan_now(ranges: &[(f64, f64)], app: &tauri::AppHandle) -> Result<PlanInfo, S
     };
     if let Some((path, url, video, start_time, byte_seek, mut points, joins)) = pending {
         index::refine_leading(&url, &video, start_time, byte_seek, &mut points, ranges, &joins)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         // Only into the recording they were read from, and only what this
         // read added: another plan may have measured points of its own while
         // this one was reading.
@@ -4456,7 +4460,7 @@ async fn clip_plan(
                 &ranges,
                 &src.joins.clone(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         }
         let mut plans = build_plan(&src, &ranges);
         opened_as_cut(&src, &mut plans);
@@ -4468,14 +4472,25 @@ async fn clip_plan(
 /// The cuts of a clip of the list, each that ends in a stretch with no
 /// pictures run on to the picture after it, as a run is about to write it:
 /// one for each sent, in order. See `smartcut_core::plan::cuts_over_holes`.
+///
+/// `opened`: of the recording open in the editor as it was opened, for its own
+/// ✂ (`lookForHole` in main.js), which asks at every OUT put down and must not
+/// set off a walk; an error where another one is open by now.
 #[tauri::command]
 async fn cuts_over_holes(
     path: String,
     cuts: Vec<(f64, f64)>,
+    opened: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<Vec<(f64, f64)>, String> {
     off_thread(move || {
-        let (src, _) = scan_cached(&app, &path)?;
+        let src = if opened == Some(true) {
+            // On a copy, with the lock let go, as in [`plan_now`].
+            let open = locked(&app.state::<Opened>().0).clone();
+            open.filter(|s| s.path == path).ok_or("not the recording open")?
+        } else {
+            scan_cached(&app, &path)?.0
+        };
         Ok(smartcut_core::plan::cuts_over_holes(&src, &cuts))
     })
     .await
@@ -4794,7 +4809,7 @@ async fn media_info(path: String) -> Result<MediaReport, String> {
         let facts = |v: Vec<smartcut_core::mediainfo::Fact>| {
             v.into_iter().map(|f| MediaFact { key: f.key, value: f.value }).collect()
         };
-        let info = smartcut_core::mediainfo::media_info(&path).map_err(|e| e.to_string())?;
+        let info = smartcut_core::mediainfo::media_info(&path).map_err(|e| format!("{e:#}"))?;
         Ok(MediaReport {
             general: facts(info.general),
             streams: info
@@ -5033,7 +5048,7 @@ async fn save_frame(
         };
         src.input.refuse_as_output(&output).map_err(|e| e.to_string())?;
         let at = if time.is_finite() { time.clamp(0.0, src.duration.max(0.0)) } else { 0.0 };
-        smartcut_core::save_still(&src, at, std::path::Path::new(&output)).map_err(|e| e.to_string())
+        smartcut_core::save_still(&src, at, std::path::Path::new(&output)).map_err(|e| format!("{e:#}"))
     })
     .await
 }
@@ -5116,7 +5131,7 @@ fn detect_now(
     let (silences, resets) = match heard {
         Ok(v) => v,
         Err(_) if src.audio.is_none() => (Vec::new(), smartcut_core::caption::resets(src)),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(format!("{e:#}")),
     };
     let resets = resets
         .ok()
@@ -5911,7 +5926,7 @@ async fn read_wave(path: String, app: tauri::AppHandle) -> Result<WaveOut, Strin
             let _ = reporter.emit("wave-progress", (owned.clone(), done));
         };
         let wave =
-            smartcut_core::wave::read_wave(&src, Some(Box::new(say))).map_err(|e| e.to_string())?;
+            smartcut_core::wave::read_wave(&src, Some(Box::new(say))).map_err(|e| format!("{e:#}"))?;
         if smartcut_core::input::reads_stopped() {
             return Err("cancelled".into());
         }
@@ -6199,7 +6214,7 @@ fn opened_weighed(app: &tauri::AppHandle, path: &str) -> Option<(Source, Option<
 /// kept, which is cheap -- and taken from there only where that found it
 /// joined. Every other recording is read exactly as before.
 fn unopened_source(app: &tauri::AppHandle, path: &str) -> Result<Source, String> {
-    let outline = smartcut_core::outline(path).map_err(|e| e.to_string())?;
+    let outline = smartcut_core::outline(path).map_err(|e| format!("{e:#}"))?;
     if outline.on_a_ts
         && outline.input.found_joined().is_none()
         && smartcut_core::disc::clip_on_a_disc(path).is_none()
@@ -6262,7 +6277,7 @@ fn blank_now(
         ..Default::default()
     };
     let runs: Vec<FlatRun> = smartcut_core::find_blank_runs_with(src, &opts, Some(Box::new(say)))
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?
         .into_iter()
         .map(|r| FlatRun {
             kind: r.shade.as_str().to_string(),
@@ -6329,7 +6344,7 @@ fn quiet_now(
         &first
     };
     let runs: Vec<FlatRun> = smartcut_core::find_silences_with(src, &opts, Some(Box::new(say)))
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?
         .into_iter()
         .map(|s| FlatRun {
             kind: "quiet".to_string(),
@@ -7071,7 +7086,7 @@ async fn export(
                 &ranges,
                 &src.joins.clone(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         }
         // The folder the cut goes in may not exist yet -- a run writing into
         // a folder of its own makes one that was named on the settings
@@ -7194,7 +7209,7 @@ async fn export(
                     let _ = reporter.emit("export-progress", (whose.clone(), false, done, within));
                 })),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
             return Ok(Exported::of(false, &notes));
         }
         // The AAC beside the cut takes the cut's name with `.aac` on it, and
@@ -7244,7 +7259,7 @@ async fn export(
                 &beside.to_string_lossy(),
                 smartcut_core::AacVersion::Auto,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         }
         Ok(Exported::of(replanned, &notes))
     })
@@ -7471,7 +7486,7 @@ async fn verify_output(
                         &c.ranges,
                         &src.joins.clone(),
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
                 }
                 let mut plan = plan_with(&src, &c.ranges, clean_join);
                 // And opened as the cut opens it: an H.264 copy that would
@@ -7554,7 +7569,7 @@ async fn verify_output(
             })),
             &stop.0,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{e:#}"))?;
         for line in report.lines() {
             smartcut_core::log::write_only(&format!("  verify: {line}"));
         }
@@ -7732,7 +7747,7 @@ async fn export_joined(
                     &clip.ranges,
                     &src.joins.clone(),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             }
             sources.push(src);
         }
@@ -7786,7 +7801,7 @@ async fn export_joined(
                         &at,
                         &src.joins.clone(),
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
                 }
             }
         }
@@ -7927,7 +7942,7 @@ async fn export_joined(
                     let _ = reporter.emit("export-progress", (whose.clone(), false, done, within));
                 })),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
             return Ok(Exported::of(false, &notes));
         }
         if audio_es.unwrap_or(false) {
@@ -7962,7 +7977,7 @@ async fn export_joined(
                 &beside.to_string_lossy(),
                 smartcut_core::AacVersion::Auto,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         }
         Ok(Exported::of(replanned, &notes))
     })
@@ -8084,7 +8099,7 @@ async fn bdav_prepare(dir: String, n: usize, image: Option<bool>) -> Result<Vec<
                 return Err(why);
             }
         }
-        let clips = smartcut_core::bdav::prepare(&at, n).map_err(|e| e.to_string())?;
+        let clips = smartcut_core::bdav::prepare(&at, n).map_err(|e| format!("{e:#}"))?;
         locked(&HANDED_OUT)
             .extend(clips.iter().map(|clip| smartcut_core::bdav::stream_of(&at, clip)));
         Ok(clips
@@ -8258,7 +8273,7 @@ async fn bdav_image(
                 let _ = reporter.emit("image-progress", done);
             }),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{e:#}"))?;
         Ok(ImageMade { path: image.to_string_lossy().into_owned(), bytes })
     })
     .await
@@ -8300,7 +8315,7 @@ async fn bdav_drop(dir: String) -> Result<String, String> {
                 at.display()
             ));
         }
-        smartcut_core::bdav::remove_disc(&at).map_err(|e| e.to_string())?;
+        smartcut_core::bdav::remove_disc(&at).map_err(|e| format!("{e:#}"))?;
         Ok(at.to_string_lossy().into_owned())
     })
     .await
@@ -8367,7 +8382,7 @@ async fn bdav_finish(
         // and the next run onto the same disc was priced against room that
         // was not there.
         locked(&HANDED_OUT).retain(|p| !streams.contains(p));
-        wrote.map_err(|e| e.to_string())?;
+        wrote.map_err(|e| format!("{e:#}"))?;
         // What the disc actually came to, now that everything on it is
         // written. The screen said what it expected before the run; this is
         // the answer, and the two are not always the same -- a recording whose
@@ -8435,8 +8450,12 @@ async fn bdav_indexed(dir: String, clips: Vec<String>) -> Result<Vec<String>, St
 /// list on the gauge itself, half written, and counted here as well they
 /// were priced twice while the run went on. A stream another program is
 /// writing into the same disc is counted as far as it has got.
+///
+/// `lost`: with those streams as well, for a run pricing what it has still to
+/// write, but for these: the ones whose cut failed, which stand half written
+/// until the run takes them back ([`bdav_discard`]).
 #[tauri::command]
-async fn bdav_used(dir: String) -> u64 {
+async fn bdav_used(dir: String, lost: Option<Vec<String>>) -> u64 {
     if dir.trim().is_empty() {
         return 0;
     }
@@ -8448,6 +8467,7 @@ async fn bdav_used(dir: String) -> u64 {
         let mine: u64 = locked(&HANDED_OUT)
             .iter()
             .filter(|p| p.starts_with(&root))
+            .filter(|p| lost.as_ref().is_none_or(|l| l.iter().any(|q| std::path::Path::new(q) == p.as_path())))
             // And the copy of it made beside it while it is finished: the
             // tables (`si` graft). `bdav::stamp` writes the arrival times
             // in place now, with no copy.
@@ -8691,13 +8711,13 @@ async fn play(
             if let Err(e) =
                 smartcut_core::play_audio(&audio_src, &audio_ranges, from, &clock, &level, &meter, &fold, stop)
             {
-                eprintln!("audio playback: {e}");
+                eprintln!("audio playback: {e:#}");
                 // Otherwise this fails in total silence: the release build has
                 // no console (`windows_subsystem = "windows"`), so eprintln
                 // goes nowhere the user can see, and the video half plays on
                 // regardless -- the picture looks fine, only the sound is
                 // missing, with no sign of why.
-                let _ = audio_app.emit("audio-error", e.to_string());
+                let _ = audio_app.emit("audio-error", format!("{e:#}"));
             }
         })
     });
@@ -8817,7 +8837,7 @@ async fn play(
                 },
             );
             if let Err(e) = r {
-                outcome = Err(e.to_string());
+                outcome = Err(format!("{e:#}"));
                 break;
             }
             elapsed_out += b - start;
@@ -9279,7 +9299,17 @@ fn read_mark_file(path: &str) -> std::io::Result<String> {
             tr!("マークのファイルとして読めません", "not readable as a mark file"),
         ));
     }
-    std::fs::read_to_string(path)
+    std::fs::read_to_string(path).map(without_mark)
+}
+
+/// Text without the byte-order mark an editor can put at its head (Notepad's
+/// "UTF-8 with BOM"). Left on, a project or a `.cm.json` did not parse, and
+/// the first number of a bare keyframe list was passed over as not a number.
+fn without_mark(text: String) -> String {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
 }
 
 /// Read a CUE sheet for where its tracks start, in seconds from the start of
@@ -9388,6 +9418,7 @@ async fn read_project(path: String) -> Result<String, String> {
             ));
         }
         std::fs::read_to_string(&path)
+            .map(without_mark)
             .map_err(|e| trf!("開けません: {} ({})", "Cannot open: {} ({})", path, e))
     })
     .await
@@ -10652,7 +10683,16 @@ fn set_prefs(want: PrefsIn) -> Result<(), String> {
 fn usable_cache_dir(chosen: &str) -> Result<std::path::PathBuf, String> {
     let dir = std::path::PathBuf::from(chosen);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let probe = dir.join(".smartcut-write-test");
+    // A name of this asking's own: two at once -- the list window and the
+    // batch tool starting together, or a second change while a slow share was
+    // still answering the first -- shared one, and the later found the
+    // other's there and refused a folder that was fine.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".smartcut-write-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     // Made new rather than written: a link of that name left in the folder
     // would otherwise be followed and whatever it points at emptied. One left
     // by a run that died is removed first (the link, not what it names).
@@ -11482,6 +11522,35 @@ mod tests {
         assert_eq!(prefs::cache_dir(), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Many askings about one folder at once are each told it can be written
+    /// to, and leave nothing in it.
+    #[test]
+    fn a_cache_folder_asked_about_twice_at_once_is_not_refused() {
+        let mut root = std::env::temp_dir();
+        root.push(format!("smartcut-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.display().to_string();
+        let hands: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || (0..200).all(|_| usable_cache_dir(&dir).is_ok()))
+            })
+            .collect();
+        assert!(hands.into_iter().all(|h| h.join().unwrap()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A list of marks saved with a byte-order mark keeps its first number.
+    #[test]
+    fn a_mark_file_with_a_byte_order_mark_keeps_its_first_line() {
+        let mut at = std::env::temp_dir();
+        at.push(format!("smartcut-bom-{}.keyframe", std::process::id()));
+        std::fs::write(&at, b"\xEF\xBB\xBF12\r\n34\r\n").unwrap();
+        assert_eq!(read_keyframes_now(&at.to_string_lossy()).unwrap(), Some(vec![12, 34]));
+        let _ = std::fs::remove_file(&at);
     }
 
     /// Only indexes, and only those written or read in the last ten minutes,

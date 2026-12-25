@@ -41,7 +41,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::io::{Seek, SeekFrom};
 
-use crate::si::{framing, pcr_of, pid_of, read_fully, PACKET};
+use crate::si::{boundary, framing, pcr_of, pid_of, read_fully, sync_at, sync_on, PACKET};
 
 /// The stream type a data carousel is sent under: DSM-CC sections.
 ///
@@ -202,8 +202,11 @@ impl Reader {
         let mut head = vec![0u8; SYNC_WINDOW];
         let n = read_fully(&mut file, &mut head)?;
         head.truncate(n);
+        // A bad read just behind the picture's first packet is gone past, as
+        // one further on is (see `realign`): turned away for it, the whole
+        // range went without.
         let (base, stride) =
-            framing(&head).ok_or_else(|| anyhow!("no packet boundary at byte {at}"))?;
+            boundary(&head).ok_or_else(|| anyhow!("no packet boundary at byte {at}"))?;
         file.seek(SeekFrom::Start(at + base as u64))?;
         Ok(Self {
             file: std::io::BufReader::with_capacity(1 << 20, file),
@@ -247,6 +250,43 @@ impl Reader {
         }
     }
 
+    /// Go on to the next packet boundary, from a place that is not one. A
+    /// whole packet has just been read there and is looked at again, since the
+    /// boundary can be inside it. `false` where there is none before the
+    /// recording ends or [`NO_CLOCK`] has gone by.
+    fn realign(&mut self) -> Result<bool> {
+        self.file.seek_relative(-(self.stride as i64))?;
+        // The run [`framing`] asks for, and the four bytes it looks on by.
+        let run = self.stride * 5 + 4;
+        let mut buf = vec![0u8; SYNC_WINDOW];
+        while self.unclocked <= NO_CLOCK {
+            let n = read_fully(&mut self.file, &mut buf)?;
+            let found = (0..n).step_by(self.stride).find_map(|from| {
+                // The grid it was on, before any other: with one sync byte
+                // lost and nothing moved, the PIDs of a stream numbered
+                // 0x?47 are a run two bytes into the same packets.
+                let grid = (0..8).map(|k| from + k * self.stride);
+                if let Some(at) = grid.into_iter().find(|&at| sync_at(&buf[..n], at, self.stride)) {
+                    return Some(at);
+                }
+                let (base, stride) = framing(&buf[from..n])?;
+                (stride == self.stride).then_some(from + base)
+            });
+            if let Some(at) = found {
+                self.unclocked += at;
+                self.file.seek_relative(at as i64 - n as i64)?;
+                return Ok(true);
+            }
+            if n < buf.len() {
+                return Ok(false);
+            }
+            // The last of the window again, where a run may only begin.
+            self.unclocked += n - run;
+            self.file.seek_relative(-(run as i64))?;
+        }
+        Ok(false)
+    }
+
     /// Read forward until a carried packet is in hand, or the range ends.
     fn fill(&mut self) -> Result<()> {
         let mut frame = [0u8; crate::si::M2TS_PACKET];
@@ -278,13 +318,19 @@ impl Reader {
             // of the frame and a disc's four bytes of arrival time are at
             // the back of it, in front of the next one.
             let packet = &frame[..PACKET];
-            // Alignment is settled once, at the seek. A packet that does not
-            // begin with a sync byte after that means the recording is not
-            // what it was read as, and guessing a new boundary here would
-            // deal random bytes into the output on a PID a player reads.
+            // A packet that does not begin with a sync byte is a bad read or
+            // a piece the recorder lost: a sector of noughts ended the
+            // carrying for the rest of the range, where the readers of the
+            // tables ([`crate::si`]) and libavformat both go on past it.
+            // Found again by a run of packets and never by the one byte,
+            // which would deal random bytes into the output on a PID a
+            // player reads.
             if packet[0] != 0x47 {
-                self.done = true;
-                return Ok(());
+                if !self.realign()? {
+                    self.done = true;
+                    return Ok(());
+                }
+                continue;
             }
             let pid = pid_of(packet);
             // Not a reference off a packet the receiver marked damaged, as a
@@ -436,7 +482,7 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
         return 0.0;
     };
     buf.truncate(n);
-    let Some((base, stride)) = framing(&buf) else {
+    let Some((base, stride)) = boundary(&buf) else {
         return 0.0;
     };
     let (mut first, mut last) = (None, None);
@@ -450,7 +496,14 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
         let p = &buf[at..at + PACKET];
         at += stride;
         if p[0] != 0x47 {
-            break;
+            // On past a bad read here too: ended at one just behind the
+            // opening, the window held a clock interval or none, and the rate
+            // came out as nothing or at twice what it is.
+            match buf.get(at..).and_then(|rest| sync_on(rest, stride)) {
+                Some(off) => at += off,
+                None => break,
+            }
+            continue;
         }
         let pid = pid_of(p);
         if pid == pcr_pid {
@@ -630,6 +683,62 @@ mod tests {
         let _ = std::fs::remove_file(&at);
         let per_second = (PER_SECOND * BETWEEN) as usize;
         assert_eq!(got.len(), 6 * per_second, "six seconds of it, damage or not");
+    }
+
+    /// A sector of noughts on the packets' own grid, and a piece lost that
+    /// moves the grid: the carrying goes on past either.
+    #[test]
+    fn a_bad_read_does_not_end_the_range() {
+        for shift in [0usize, 77] {
+            let at = a_recording(&format!("smartcut-carousel-bad-{shift}.ts"), 10);
+            let mut bytes = std::fs::read(&at).expect("the sample");
+            // Two seconds in.
+            let from = 2 * PER_SECOND * (1 + BETWEEN) * PACKET;
+            bytes[from..from + 512].fill(0);
+            bytes.drain(from..from + shift);
+            std::fs::write(&at, &bytes).expect("write the sample");
+            let input = crate::input::Input::plain(&at.to_string_lossy());
+            let span = Span {
+                pos: 0,
+                skip: 0.0,
+                length: 8.0,
+            };
+            let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+            let got = drain(&mut reader, 0.0, 9.0);
+            let _ = std::fs::remove_file(&at);
+            let whole = 8 * PER_SECOND * BETWEEN;
+            assert_eq!(numbered(got.last().expect("carried")) as usize, whole - 1);
+            assert!(got.len() >= whole - 4, "{} of {whole}", got.len());
+            assert!(got.iter().all(|p| pid_of(p) == DATA && p[0] == 0x47));
+        }
+    }
+
+    /// A bad read straight behind the packet a range opens on: the range is
+    /// carried from behind it, where it was given up on whole.
+    #[test]
+    fn a_bad_read_at_the_opening_is_gone_past() {
+        let at = a_recording("smartcut-carousel-bad-head.ts", 10);
+        let whole = std::fs::read(&at).expect("the sample");
+        let mut bytes = whole.clone();
+        bytes[PACKET..PACKET + 4096].fill(0);
+        std::fs::write(&at, &bytes).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 0, skip: 0.0, length: 20.0 };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got = drain(&mut reader, 0.0, 20.0);
+        assert!(rate(&input, &[DATA], CLOCK, 0) > 0.0);
+        assert_eq!(numbered(got.last().expect("carried")) as usize, 10 * PER_SECOND * BETWEEN - 1);
+        // A few packets further on, behind a run that settles the grid: the
+        // rate is still measured over what comes after it.
+        let mut bytes = std::fs::read(&at).expect("the sample");
+        bytes[..PACKET + 4096].copy_from_slice(&whole[..PACKET + 4096]);
+        bytes[PACKET * 6..PACKET * 6 + 4096].fill(0);
+        std::fs::write(&at, &bytes).expect("write the sample");
+        let torn = rate(&input, &[DATA], CLOCK, 0);
+        std::fs::write(&at, &whole).expect("write the sample");
+        let sound = rate(&input, &[DATA], CLOCK, 0);
+        let _ = std::fs::remove_file(&at);
+        assert!(torn > sound * 0.8 && torn <= sound * 1.01, "{torn} for {sound}");
     }
 
     /// A long spell of rain in which every clock reference comes off a packet

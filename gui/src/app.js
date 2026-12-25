@@ -584,9 +584,31 @@ async function edit(clip) {
   // opened whenever it is asked for -- the editor makes its own way through a
   // recording that has never been read, showing what it has got to as it
   // goes, so waiting for the list's turn buys nothing.
+  //
+  // Unless its file is back: a share away for a moment as the list read it
+  // left the row in エラー for good, and out of every run after. One never
+  // read goes to the lane. One that was has its walk and is ready again, with
+  // its cuts: whether the file has moved since is asked where it always is
+  // (`recheckLength`, `readAtTurn`, `restamp`). Queued, it was left out of
+  // the run it was in, whose lanes stand aside, or of any under 解析を中止.
   if (clip.state === "error") {
-    sayNote("list.cannotRead", { clip: clipLabel(clip) });
-    return;
+    const gone = await invoke("clip_gone", { path: clip.path }).catch(() => true);
+    if (!clips.includes(clip)) return;
+    if (clip.state === "error") {
+      if (gone) {
+        sayNote("list.cannotRead", { clip: clipLabel(clip) });
+        return;
+      }
+      clip.state = clip.info ? "ready" : "queued";
+      clip.error = "";
+      clip.progress = clip.info ? 1 : 0;
+      if (clip.info) clip.phase = indexNote(clip);
+      note("");
+      paintRow(clip);
+      paintButtons();
+      pump();
+      if (!clip.info) return;
+    }
   }
   // And a recording that was there when the row was made and is not there
   // now. A name renamed in the file manager is the ordinary way into this,
@@ -3014,11 +3036,14 @@ async function restamp(rows, settled = new Set(), passed = null) {
 /// that 中止 may not reach: a share gone without failing answers no look and
 /// no stat, the walk's stop is only seen between two reads, and the run
 /// stood there under 中止します until the program was quit. What was waited
-/// for goes on by itself, and the next run waits for it in turn.
-async function orStopped(wait) {
+/// for goes on by itself, and the next run waits for it in turn. `grace` is
+/// how long an answer has all the same, in milliseconds: for what follows a
+/// file already written, which 中止 does not take back.
+async function orStopped(wait, grace = 0) {
   let tick;
+  const since = Date.now();
   const stop = new Promise((r) => {
-    tick = setInterval(() => abort && r(), 50);
+    tick = setInterval(() => abort && Date.now() - since >= grace && r(), 50);
   });
   try {
     return await Promise.race([wait, stop]);
@@ -3055,6 +3080,10 @@ function rereadSaid() {
   return clip ? t("queue.indexing", { clip: clipLabel(clip) }) : t("out.weighing");
 }
 
+/// A question a run puts to the recordings' files, ended by 中止 and said on
+/// the state line where the answer is long in coming.
+const askedSaid = (wait) => saidWhile(() => t("out.weighing"), () => orStopped(wait));
+
 /// Whether the run has something to settle before it writes `clip`: a ✂
 /// waiting on the stage, cuts still on the outline's clock (a row on screen
 /// since before the run as well as one opened in it), a visit begun since the
@@ -3074,6 +3103,36 @@ async function settledAtTurn(clip) {
     }
   }
   return why;
+}
+
+/// A row as it is to be written: what it owes settled, and where its cuts end
+/// asked (`cutsOverHoles`), round again for what came up in either. Why it
+/// cannot be written, or null.
+async function rowSettled(clip) {
+  let why;
+  do {
+    why = await settledAtTurn(clip);
+    if (!abort && !why) await cutsOverHoles(clip);
+  } while (!abort && !why && owesTurn(clip));
+  return why;
+}
+
+/// The same of every row of a join: the first can be opened again while the
+/// last is waited for, or asked, or cut in a window up since before the run,
+/// which owes nothing for it (`owesTurn`): its ends were not asked again.
+/// `{ clip, why }` of one that cannot be written, or null.
+async function joinSettled(list) {
+  const cutsNow = () => JSON.stringify(list.map(cutsSig));
+  let asked;
+  do {
+    asked = cutsNow();
+    for (const clip of list) {
+      if (abort) return null;
+      const why = await rowSettled(clip);
+      if (why) return { clip, why };
+    }
+  } while (!abort && (list.some(owesTurn) || cutsNow() !== asked));
+  return null;
 }
 
 /// Whether `restamp` can tell that a row's file has moved.
@@ -6197,15 +6256,22 @@ function keptRanges(clip) {
 }
 
 /// The cuts a run found to end in a stretch with no pictures, run on to the
-/// picture after it (`cutsOverHoles`), by the cuts they were asked for.
+/// picture after it (`cutsOverHoles`), by the cuts they were asked for; and
+/// `moved`, each end that moved with where it went.
 const overHoles = new WeakMap();
 const holesSig = (clip, cuts) => JSON.stringify([clip.info && clip.info.stamp, cuts]);
 
-/// A row's cuts, as they are written.
-function cutsWritten(clip) {
+/// What was found for a row's cuts as they stand, or null.
+function holesFound(clip) {
   const cuts = normalise(clip.edit ? clip.edit.cuts : []);
   const found = cuts.length ? overHoles.get(clip) : null;
-  return found && found.sig === holesSig(clip, cuts) ? found.cuts : cuts;
+  return found && found.sig === holesSig(clip, cuts) ? found : null;
+}
+
+/// A row's cuts, as they are written.
+function cutsWritten(clip) {
+  const found = holesFound(clip);
+  return found ? found.cuts : normalise(clip.edit ? clip.edit.cuts : []);
 }
 
 /// Ask where a row's cuts end, as a run is about to write it, before anything
@@ -6218,18 +6284,27 @@ function cutsWritten(clip) {
 /// just cut away was written again and held for as long as the dropout lasts.
 /// The row's own cuts stay as they are. Not the end of a cut that makes a
 /// divided row a part: what is on screen there is the part's own.
+///
+/// Asked before the last look at what the row owes (`owesTurn`), not after:
+/// a ✂ made while a slow share was asked was left out of the file.
 async function cutsOverHoles(clip) {
   const cuts = normalise(clip.edit ? clip.edit.cuts : []);
+  if (!cuts.length || !clip.info || clip.info.variable || holesFound(clip)) return;
   const sig = holesSig(clip, cuts);
-  const found = overHoles.get(clip);
-  if (!cuts.length || !clip.info || clip.info.variable || (found && found.sig === sig)) return;
   const part = clip.edit.fresh && Array.isArray(clip.edit.partCuts) ? clip.edit.partCuts : [];
   try {
-    const ends = await orStopped(invoke("cuts_over_holes", { path: clip.path, cuts: cuts.map((c) => [c.a, c.b]) }));
+    const ends = await askedSaid(invoke("cuts_over_holes", { path: clip.path, cuts: cuts.map((c) => [c.a, c.b]) }));
     if (!Array.isArray(ends) || ends.length !== cuts.length) return;
+    // Cut again in the window meanwhile: these are not the row's ends now.
+    if (!abort && holesSig(clip, normalise(clip.edit ? clip.edit.cuts : [])) !== sig) {
+      await cutsOverHoles(clip);
+      return;
+    }
+    const over = cuts.map((c, i) => (part.some((p) => p.b === c.b) ? c : { a: c.a, b: ends[i][1] }));
     overHoles.set(clip, {
       sig,
-      cuts: normalise(cuts.map((c, i) => (part.some((p) => p.b === c.b) ? c : { a: c.a, b: ends[i][1] }))),
+      cuts: normalise(over),
+      moved: cuts.map((c, i) => [c.b, over[i].b]).filter(([from, to]) => to > from),
     });
   } catch (e) {
     // The run opens the recording itself, and says what is wrong with it.
@@ -6498,6 +6573,16 @@ function srcToOut(keeps, s) {
   return null;
 }
 
+/// A mark on the picture a run's cut goes on to, from the stretch with none
+/// it was saved ending in (`cutsOverHoles`): the return to the programme, by
+/// the cut's end, is still the join. Any other mark is where it was. `ahead`
+/// is how far in front of the cut's end a mark is still taken for on it.
+function markOverHole(clip, m, ahead = 1e-6) {
+  const found = holesFound(clip);
+  const over = found && found.moved.find(([from, to]) => m >= from - ahead && m < to);
+  return over ? over[1] : m;
+}
+
 /// The marks that are still there once the cuts are made, as instants in the
 /// output: the ones the editor lists and counts (`liveKeyframes` in
 /// `main.js`), and the ones a `.keyframe` beside the output holds.
@@ -6519,7 +6604,8 @@ function liveMarksOf(clip) {
   const keeps = keepsOf(clip);
   const last = keeps[keeps.length - 1];
   const out = [];
-  for (const t of marks) {
+  for (const m of marks) {
+    const t = markOverHole(clip, m);
     let o = srcToOut(keeps, t);
     if (o === null && last && last.b >= facts.duration - 1e-6 && Math.abs(t - last.b) <= 1e-9) {
       o = last.at + (last.b - last.a);
@@ -7982,10 +8068,10 @@ function channelsAsked(clip) {
 /// for a count it does not have.
 ///
 /// Lossless sound is the exception, as it is in the cut: it is carried
-/// whole whatever is asked of it, unless a codec was named. See
+/// whole whatever is asked of it, unless another codec was named. See
 /// `carried_whole` in the engine.
 function rewritten(clip, track) {
-  const whole = ["dts", "truehd", "mlp"].includes(track.codec) && !audioCodecOut();
+  const whole = ["dts", "truehd", "mlp"].includes(track.codec) && (audioCodecOut() || track.codec) === track.codec;
   return !whole && (reencodingAudio() || refolds(clip, track));
 }
 
@@ -8349,9 +8435,11 @@ function subpictureDrops(clip) {
 /// boundary is one chapter and not two.
 function chaptersFor(clip) {
   const keeps = keepsOf(clip);
-  const marks = marksOf(clip);
+  // A disc's own mark on the end of its playlist's cut goes with that end:
+  // left behind in the dropout, the range had no chapter from either.
   const facts = factsOf(clip);
   const frame = 1 / (facts && facts.fps > 0 ? facts.fps : 30);
+  const marks = marksOf(clip).map((m) => markOverHole(clip, m, frame));
   // Not where a range only resumes past a seam: nobody cut there. Nor where
   // the cut in front of it is one the disc's playlist made (`unplayed`):
   // the recorder stepped over that moment, and the disc's own marks are
@@ -8387,7 +8475,12 @@ function chaptersFor(clip) {
 function playlistCutBefore(clip, a) {
   const e = clip.edit;
   if (!e || !Array.isArray(e.unplayed) || !e.unplayed.length) return false;
-  const cut = normalise(e.cuts || []).find((c) => Math.abs(c.b - a) < 1e-6);
+  // By the end the playlist gave it, where a run has carried it on over a
+  // stretch with no pictures (`cutsOverHoles`).
+  const found = holesFound(clip);
+  const over = found && found.moved.find(([, to]) => Math.abs(to - a) < 1e-6);
+  const end = over ? over[0] : a;
+  const cut = normalise(e.cuts || []).find((c) => Math.abs(c.b - end) < 1e-6);
   return !!cut && cutsBeyond([cut], e.unplayed).every((r) => r.b - r.a < 1e-3);
 }
 
@@ -9092,7 +9185,11 @@ function trackRate(clip, track, container) {
   const from = track.channels || 0;
   const to = audioChannelsOut(clip, track) || from;
   if (named && named !== track.codec) return plainRate(named, to);
-  return from && to !== from ? Math.max((track.rate * to) / from, 128000) : track.rate;
+  // A track that states no rate is priced at what its codec is ordinarily
+  // carried at (fit.rs `audio_rate`), and written afresh at the stereo
+  // figure at least, mono included.
+  const own = track.rate_stated === false ? Math.max(track.rate, 192000) : track.rate;
+  return from && to !== from ? Math.max((own * to) / from, 128000) : own;
 }
 
 /// What a codec is written at when nobody said, by channel count. The
@@ -9111,11 +9208,15 @@ function plainRate(codec, channels) {
 /// this. Read afresh at every ask, since the folder can be changed on this
 /// screen and another run can be adding to the disc meanwhile; a disc folder
 /// is a few hundred files at most.
-async function discUsed() {
+///
+/// `run`: with what the run under way has put there so far, for the rows it
+/// has still to write (`fitShare`), less the streams that failed (`run.lost`),
+/// which are taken back once it ends.
+async function discUsed(run = null) {
   if (!writesDisc() || !outDir()) return 0;
   const dir = discDir();
   if (!dir) return 0;
-  const used = await invoke("bdav_used", { dir }).catch(() => 0);
+  const used = await invoke("bdav_used", { dir, lost: run ? run.lost : null }).catch(() => 0);
   return Number(used) > 0 ? Number(used) : 0;
 }
 
@@ -9137,10 +9238,10 @@ async function discHolds(named, access = settings.image ? settings.imageAccess :
 /// already on it included, and a list priced against all of it was said to
 /// fit, had nothing taken off by 収める, and came out over the disc. The
 /// answer is about the room left; `disc` and `used` say what it was left of.
-async function askRoom(access = undefined, list = undefined) {
-  const used = await discUsed();
+async function askRoom(access = undefined, list = undefined, run = null) {
+  const used = await discUsed(run);
   const costs = discCosts(list);
-  const disc = await discHolds(Number(settings.disc) || 25025314816, access);
+  const disc = await discHolds((run ? run.disc : Number(settings.disc)) || 25025314816, access);
   const capacity = Math.max(disc - used, 0);
   // The stretches kept are part of the question: a range moved without
   // changing how much is kept keeps its seconds and changes its price.
@@ -9170,9 +9271,12 @@ async function askRoom(access = undefined, list = undefined) {
 /// waits that come ahead of this (the disc's names, the lanes stopping), the
 /// list on screen can have gained a row whose walk landed in them or lost one
 /// taken out, and the share was worked out for rows the run does not write.
-async function fitShare(access = undefined, list = undefined) {
-  if (!writesDisc() || !settings.fit) return null;
-  const { room: r } = await askRoom(access, list);
+///
+/// `run`: asked by a run under way of the rows it has still to write, for the
+/// disc it began with (`run.disc`) less what it has written.
+async function fitShare(access = undefined, list = undefined, run = null) {
+  if (!writesDisc() || !(run || settings.fit)) return null;
+  const { room: r } = await askRoom(access, list, run);
   if (!r || r.fits) return null;
   // Nor where none of the pictures can be transcoded (no MPEG-2 among
   // them): there is no share to write anything at, and the floor handed on
@@ -9377,12 +9481,19 @@ function joinFits() {
   }
   const paths = list.map((c) => c.path);
   const master = Math.max(0, list.indexOf(masterClip(list)));
-  const sig = JSON.stringify([paths, master]);
+  // With what each file weighed when it was read: one replaced by another
+  // recording in place, and read again, went on showing the old one's fit.
+  const sig = JSON.stringify([paths, master, list.map(stampOf)]);
   if (!heldFits || heldFits.sig !== sig) {
     // A list that cannot be read is not a reason to stop the screen: it goes
     // back to saying what it said before this existed, which promises less
-    // but nothing untrue.
-    heldFits = { sig, at: invoke("join_fit", { paths, master }).catch(() => null) };
+    // but nothing untrue. And is asked again at the next drawing.
+    const held = { sig, at: null };
+    held.at = invoke("join_fit", { paths, master }).catch(() => {
+      if (heldFits === held) heldFits = null;
+      return null;
+    });
+    heldFits = held;
   }
   return heldFits.at;
 }
@@ -11223,6 +11334,17 @@ function withLeft(detail, left) {
   return detail ? `${detail}\n${said}` : said;
 }
 
+/// A join given up for one of its rows, said on that row and in the log.
+function sayUnjoined(list, { clip, why }) {
+  for (const c of list) {
+    c.out = c === clip
+      ? { state: "error", progress: 0, note: why }
+      : { state: "skipped", progress: 0, note: t("out.skipped") };
+  }
+  runLogLine(`${t("log.failed")}: ${clip.path}: ${why}`);
+  renderOutScreen();
+}
+
 /// Write the whole list as one file.
 ///
 /// Returns whether it landed. Every row carries the run's state, because
@@ -11230,6 +11352,9 @@ function withLeft(detail, left) {
 /// that were not written, and one of them showing an error while the other
 /// eleven said nothing would be eleven rows lying about what happened.
 async function writeJoined(list) {
+  // The cuts as they were settled for this file; see below.
+  const cutsNow = () => JSON.stringify(list.map(cutsSig));
+  let settled = cutsNow();
   // Named after the run's own first row: a walk that landed during the waits
   // before the run can have put a row above it that is not in this join.
   const out = joinedPath(list);
@@ -11239,14 +11364,13 @@ async function writeJoined(list) {
   // list's other rows -- one still unread, one that would not open -- are
   // recordings it does not know about, as they are for a file apiece.
   const same = list.some((c) => c.path === out);
-  const clash = same || (await invoke("names_an_input", { output: out, inputs: runInputs() }));
+  const clash = same || (await askedSaid(invoke("names_an_input", { output: out, inputs: runInputs() })));
   if (clash) {
     const why = t(same ? "out.sameName" : "out.overwritesInput");
     for (const c of list) c.out = { state: "error", progress: 0, note: why };
     renderOutScreen();
     return false;
   }
-  for (const c of list) if (!abort) await cutsOverHoles(c);
   if (abort) {
     for (const c of list) c.out = { state: "skipped", progress: 0, note: t("out.skipped") };
     renderOutScreen();
@@ -11262,7 +11386,7 @@ async function writeJoined(list) {
     renderOutScreen();
     return false;
   }
-  const share = await fitShare();
+  const share = (await orStopped(fitShare())) ?? null;
   // The run is drawn on the first row, because the bar the engine reports
   // against is tagged with the first recording -- see `export_joined`.
   writing = list[0];
@@ -11280,7 +11404,30 @@ async function writeJoined(list) {
   for (const c of list) c.out = { state: "waiting", progress: 0, note: t("out.waiting") };
   el("out-state").textContent = t("out.writing", { name: writingName });
   renderOutScreen();
-  await showReencode(list[0], share);
+  await orStopped(showReencode(list[0], share));
+  // Cut again or opened while the name, the room and the plan were asked for,
+  // which a slow share makes seconds of: settled again, as before them. A ✂
+  // still waiting on the stage was left out of the file, one just made was
+  // not run over a dropout, and a row opened meanwhile was written on a clock
+  // its walk had not settled.
+  let unjoined = null;
+  while (!abort && !unjoined && (list.some(owesTurn) || cutsNow() !== settled)) {
+    unjoined = await joinSettled(list);
+    settled = cutsNow();
+    const gone = list.find((c) => !rangesOf(c).length);
+    if (!abort && !unjoined && gone) unjoined = { clip: gone, why: t("out.allCut") };
+    if (abort || unjoined) break;
+    writingJoin.parts = joinParts(list);
+    await orStopped(showReencode(list[0], share));
+  }
+  if (abort || unjoined) {
+    writing = null;
+    writingJoin = null;
+    if (!abort) sayUnjoined(list, unjoined);
+    else for (const c of list) c.out = { state: "skipped", progress: 0, note: t("out.skipped") };
+    renderOutScreen();
+    return false;
+  }
   sayWhatIsWritten(list[0], out, share, onShow && onShow.fit, true);
   // And over the top of it, where there are crossings: a transition is
   // seconds of encoding that belong to no clip's ranges at all, so no row's
@@ -11383,6 +11530,10 @@ async function runExport() {
   // on a ✂ (`cutLandedNow`), with nothing left to press.
   abort = false;
   starting = true;
+  // Here and not only where the lanes are stood aside: a throw before that
+  // put them back as the run before this one had found them.
+  heldBeforeRun = paused;
+  resumeAfterRun = false;
   openedInRun.clear();
   sayRunning();
   paintExportButton();
@@ -11413,6 +11564,13 @@ async function runExport() {
     starting = false;
     sayRunning();
     runOrder = null;
+    // Asked to go again during a run that turned back before it had stood
+    // the lanes aside.
+    if (resumeAfterRun) {
+      resumeLanes();
+      resumeAfterRun = false;
+      pump();
+    }
     if (abort && el("out-state").textContent === t("out.aborting")) el("out-state").textContent = said;
     paintExportButton();
   }
@@ -11579,6 +11737,9 @@ async function startExport() {
   // after they were added wrote the others and called itself finished, and a
   // joined file came out without them, with nothing said.
   const unread = clips.filter((c) => c.state === "queued" || c.state === "indexing");
+  // And the ones that could not be read (エラー), which are not in it either:
+  // of three rows a joined file came out of two, and the summary said 2 / 2.
+  const unopened = clips.filter((c) => c.state === "error");
   // The last run's sentence goes down before this one has anything to say.
   // It stands after a run ends -- which is what makes it readable at all --
   // and a folder the *previous* run was given a branch number for, left on
@@ -11617,15 +11778,16 @@ async function startExport() {
       const facts = factsOf(clip) || {};
       let cannot = [];
       try {
-        cannot = await invoke("disc_cannot_hold", {
+        cannot = (await orStopped(invoke("disc_cannot_hold", {
           video: [lower(facts.codec)].filter(Boolean),
           // A track whose codec was not read is not one to refuse on.
           audio: keptAudio(clip).map((a) => lower(a.codec)).filter(Boolean),
           asked: audioCodecOut() || "",
-        });
+        }))) || [];
       } catch (e) {
         jlog(`disc_cannot_hold: ${e}`);
       }
+      if (abort) return;
       if (!cannot.length) continue;
       const pictures = cannot[0] === lower(facts.codec);
       sayNote(pictures ? "out.discNoVideo" : "out.discNoAudio", {
@@ -11645,8 +11807,15 @@ async function startExport() {
   // `runDisc`. Every way out below puts it down with `runDir`.
   runDisc = disc;
   heldBeforeRun = paused;
-  resumeAfterRun = false;
   paused = true;
+  // For 中止 before a byte is written: what was taken, given back.
+  const turnBack = () => {
+    runDir = null;
+    runDisc = null;
+    runFolder = null;
+    paused = heldBeforeRun && !resumeAfterRun;
+    pump();
+  };
   await invoke("stop_batch", { lane: null });
   // What each recording will be called on the disc, and what the disc is
   // called. Asked before the folder below is settled, not after: the folder
@@ -11658,8 +11827,9 @@ async function startExport() {
   // just named after -- was indexed under the moment the run ended instead.
   let runGuess = "";
   if (disc) {
-    for (const clip of list) await askProgramme(clip);
-    runGuess = await guessDiscTitle(list);
+    for (const clip of list) if (!abort) await askedSaid(askProgramme(clip));
+    if (!abort) runGuess = (await askedSaid(guessDiscTitle(list))) || "";
+    if (abort) return turnBack();
   }
   // Settled before the first byte and held until the last: see `runDir`.
   runDir = settings.dir;
@@ -11670,7 +11840,7 @@ async function startExport() {
   const asked = subfolderAsked();
   if (!disc) {
     try {
-      await askFreeFolder(true);
+      await askedSaid(askFreeFolder(true));
     } catch (e) {
       // Nothing written yet: a run that did not start, as below.
       sayNote("out.noFreeFolder", { e: String(e) });
@@ -11681,6 +11851,7 @@ async function startExport() {
       pump();
       return;
     }
+    if (abort) return turnBack();
   }
   runFolder = subfolderNow();
   // Said rather than done quietly. A run that wrote somewhere other than
@@ -11702,8 +11873,9 @@ async function startExport() {
   // deleting it. See `bdav_image_in_way`.
   if (disc && settings.image) {
     const image = settings.imageOnly
-      ? await invoke("bdav_image_in_way", { dir: discDir() }).catch(() => null)
+      ? await askedSaid(invoke("bdav_image_in_way", { dir: discDir() }).catch(() => null))
       : null;
+    if (abort) return turnBack();
     // Unless the image is the one a row of the list is read out of -- in
     // the way or not, image-only or not: then it is not an earlier run's
     // disc to move or delete but the source, and what is said is what
@@ -11735,7 +11907,17 @@ async function startExport() {
       // With whether an image is to be made of it, so that an image the run
       // could not write is refused now rather than after the cut and the
       // disc (`udfw::refused`).
-      slots = await invoke("bdav_prepare", { dir: discDir(), n: list.length, image: !!settings.image });
+      const dir = discDir();
+      const taking = invoke("bdav_prepare", { dir, n: list.length, image: !!settings.image });
+      slots = (await askedSaid(taking)) || null;
+      if (!slots) {
+        // Stopped before it answered. It takes the numbers all the same, as
+        // empty streams, and they are given back once it has.
+        taking
+          .then((late) => invoke("bdav_discard", { dir, clips: late.map((s) => s.clip) }))
+          .catch((e) => jlog(`bdav_prepare, after a stop: ${e}`));
+        return turnBack();
+      }
     } catch (e) {
       // Nothing has been written yet, so this is a run that did not start
       // rather than one that failed part way: the lanes get their turn back
@@ -11772,7 +11954,27 @@ async function startExport() {
   // run, and a disc chosen in the meantime measured the run against one it
   // was not priced for -- "would go no smaller" said of a disc it fits.
   const runNamed = Number(settings.disc) || 0;
-  const share = await fitShare(runAccess, list);
+  const costSig = (c) => JSON.stringify(discCosts([c]).map(({ clip, ...rest }) => rest));
+  const priced = new Map(list.map((c) => [c, costSig(c)]));
+  let share = (await askedSaid(fitShare(runAccess, list))) ?? null;
+  // Asked again of the rows from `i` on where one of them has changed since: a
+  // cut taken back while the run writes keeps more than was priced, and the
+  // disc 収める was to fit came out over. Only ever less: a row cut shorter
+  // leaves room, as it always has.
+  const priceAgain = async (i) => {
+    const left = list.slice(i);
+    if (!disc || !runFit || left.every((c) => priced.get(c) === costSig(c))) return;
+    for (const c of left) priced.set(c, costSig(c));
+    const lost = slots.slice(0, i).filter((s, k) => list[k].out.state !== "done" && !list[k].out.kept);
+    try {
+      const now = await askedSaid(fitShare(runAccess, left, { disc: runNamed, lost: lost.map((s) => s.path) }));
+      if (abort || !Number.isFinite(now) || now >= (share ?? 1)) return;
+      share = now;
+      runLogLine(`  ${t("log.share")}: ${sharePct(share)}%`);
+    } catch (e) {
+      jlog(`disc_room: ${e}`);
+    }
+  };
   // Not where none of the pictures can be transcoded: a list that cannot be
   // made to fit is still given the floor (`fitShare`), and "transcoded to
   // 35%" was said over H.264 that is copied as it is.
@@ -11793,7 +11995,12 @@ async function startExport() {
 
   // At the start as well, while there is time to stop it and wait; not over
   // a sentence of the run's own.
-  if (unread.length && !sticky) sayNote("out.unread", { names: namesOf(unread) });
+  if (!sticky) {
+    if (unread.length && unopened.length) {
+      note(`${t("out.unopened", { names: namesOf(unopened) })} ${t("out.unread", { names: namesOf(unread) })}`);
+    } else if (unopened.length) sayNote("out.unopened", { names: namesOf(unopened) });
+    else if (unread.length) sayNote("out.unread", { names: namesOf(unread) });
+  }
   exporting = true;
   began = Date.now();
   phaseBegan = began;
@@ -11826,30 +12033,20 @@ async function startExport() {
   // a row opened since, as at its turn (`readAtTurn`).
   let unjoined = null;
   if (joining() && list.length > 1) {
-    // Until none owes anything: the first can be opened again while the last
-    // is waited for.
-    for (let c; !abort && !unjoined && (c = list.find(owesTurn)); ) {
-      const why = await settledAtTurn(c);
-      if (why) unjoined = { clip: c, why };
-    }
+    unjoined = await joinSettled(list);
   }
   if (abort) list.forEach((c) => (c.out = { state: "skipped", progress: 0, note: t("out.skipped") }));
-  else if (unjoined) {
-    for (const c of list) {
-      c.out = c === unjoined.clip
-        ? { state: "error", progress: 0, note: unjoined.why }
-        : { state: "skipped", progress: 0, note: t("out.skipped") };
-    }
-    runLogLine(`${t("log.failed")}: ${unjoined.clip.path}: ${unjoined.why}`);
-    renderOutScreen();
-  } else if (joining() && list.length > 1) {
+  else if (unjoined) sayUnjoined(list, unjoined);
+  else if (joining() && list.length > 1) {
     done = (await writeJoined(list)) ? list.length : 0;
   } else
   for (const [i, clip] of list.entries()) {
     // A row opened while the one before it was written, its ✂ still waiting
     // on the stage: written whole, it said 完了, and the cut landed after.
     // And its file, where it was opened since the run began (`readAtTurn`).
-    const unwritable = await settledAtTurn(clip);
+    // And where its cuts end, as they are written (`cutsOverHoles`).
+    let unwritable = await rowSettled(clip);
+    let settled = cutsSig(clip);
     if (abort) {
       clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
       continue;
@@ -11875,7 +12072,12 @@ async function startExport() {
     }
     // Nor over another row's recording, which the engine does not know is
     // in the list: its turn would come after its file had been cut short.
-    if (await invoke("names_an_input", { output: out, inputs: runInputs() })) {
+    const overInput = await askedSaid(invoke("names_an_input", { output: out, inputs: runInputs() }));
+    if (abort) {
+      clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
+      continue;
+    }
+    if (overInput) {
       clip.out = { state: "error", progress: 0, note: t("out.overwritesInput") };
       runLogLine(`${t("log.failed")}: ${clip.path}: ${clip.out.note}`);
       renderOutScreen();
@@ -11884,18 +12086,17 @@ async function startExport() {
     // Nor over a file an earlier row of this run wrote. Asked of the
     // strings and of the files, as a share's mount or the case of a Windows
     // name can make two strings one file.
-    if (
+    const overWritten =
       writtenHere.includes(out) ||
-      (writtenHere.length && (await invoke("names_an_input", { output: out, inputs: writtenHere })))
-    ) {
+      (writtenHere.length > 0 && (await askedSaid(invoke("names_an_input", { output: out, inputs: writtenHere }))));
+    if (abort) {
+      clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
+      continue;
+    }
+    if (overWritten) {
       clip.out = { state: "error", progress: 0, note: t("out.writtenThisRun") };
       runLogLine(`${t("log.failed")}: ${clip.path}: ${clip.out.note}`);
       renderOutScreen();
-      continue;
-    }
-    await cutsOverHoles(clip);
-    if (abort) {
-      clip.out = { state: "skipped", progress: 0, note: t("out.skipped") };
       continue;
     }
     // A clip whose cuts cover the whole recording. The engine refuses it too
@@ -11919,7 +12120,28 @@ async function startExport() {
     renderOutScreen();
     // Before the cut starts, not during: the plan and the frames are reads of
     // the same recording the cut is about to stream off the disc.
-    await showReencode(clip, share);
+    await priceAgain(i);
+    await orStopped(showReencode(clip, share));
+    // Settled again where it was cut or opened while the names and the plan
+    // were asked for; see the same in `writeJoined`.
+    while (!abort && !unwritable && (owesTurn(clip) || cutsSig(clip) !== settled)) {
+      unwritable = await rowSettled(clip);
+      settled = cutsSig(clip);
+      if (!abort && !unwritable && !rangesOf(clip).length) unwritable = t("out.allCut");
+      if (!abort && !unwritable) {
+        await priceAgain(i);
+        await orStopped(showReencode(clip, share));
+      }
+    }
+    if (abort || unwritable) {
+      clip.out = abort
+        ? { state: "skipped", progress: 0, note: t("out.skipped") }
+        : { state: "error", progress: 0, note: unwritable };
+      if (!abort) runLogLine(`  ${t("log.failed")}: ${unwritable}`);
+      writing = null;
+      renderOutScreen();
+      continue;
+    }
     // And now that the plan is in, the line above can say what is actually
     // being written rather than the best case.
     sayWhatIsWritten(clip, out, share);
@@ -12023,10 +12245,13 @@ async function startExport() {
         // Nor over the list an earlier row of this run wrote. Cuts that
         // differ only by extension are numbered as twins (see `outNo`); this
         // is for a row renamed during the run onto a name already written.
+        //
+        // Nor, stopped, where that could not be found out: the answer has a
+        // moment all the same, the file it goes with being written.
         if (
           frames.length &&
           (sidesHere.includes(side) ||
-            (await invoke("names_an_input", { output: side, inputs: [...theirs, ...sidesHere] })))
+            (await orStopped(invoke("names_an_input", { output: side, inputs: [...theirs, ...sidesHere] }), 5000)) !== false)
         ) {
           jlog(`keyframes: ${side} is a recording's own list or one this run wrote, not written`);
         } else if (frames.length) {
@@ -12339,7 +12564,9 @@ async function startExport() {
     // file it has started, and "stopped" over a list that is all written
     // said the opposite of what happened.
     aborted: abort && list.some((c) => c.out.state !== "done") ? t("out.summaryAborted") : "",
-    unread: unread.length ? t("out.summaryUnread", { n: unread.length, names: namesOf(unread) }) : "",
+    unread:
+      (unopened.length ? t("out.summaryUnopened", { n: unopened.length, names: namesOf(unopened) }) : "") +
+      (unread.length ? t("out.summaryUnread", { n: unread.length, names: namesOf(unread) }) : ""),
     elapsed: clock((Date.now() - began) / 1000),
   });
   runLogLine(el("out-state").textContent);
@@ -13981,6 +14208,9 @@ async function refreshQueue() {
         // Which job this is, for `projectForQueue`: the path alone can be a
         // later job's after this one has left. See `BatchJob::born`.
         born: typeof j.born === "string" ? j.born : "",
+        // What it was picked from; the backend carries it over `saveQueue`
+        // (`carry_rest`). See `addPickedProject`.
+        from: typeof j.from === "string" ? j.from : "",
         began: was.began,
         spent: was.spent,
         done: was.done,
@@ -14413,7 +14643,7 @@ function showBatchMenu(on) {
 /// but a path would be a row nobody could tell from the one under it. Read
 /// again when the job runs, so a project edited in between is written out as
 /// it now stands.
-async function addBatchJob(path, label = stemOf(path), born = newBorn()) {
+async function addBatchJob(path, label = stemOf(path), born = newBorn(), from = "") {
   if (batchJobs.some((j) => j.path === path)) {
     sayHere(t("batch.already", { name: label }));
     return false;
@@ -14431,7 +14661,7 @@ async function addBatchJob(path, label = stemOf(path), born = newBorn()) {
   // above has to survive a job being added below them.
   try {
     await invoke("batch_append", {
-      jobs: [{ path, label, state: "waiting", note: t("batch.clips", { n: clipsIn }), born }],
+      jobs: [{ path, label, state: "waiting", note: t("batch.clips", { n: clipsIn }), born, ...(from && { from }) }],
     });
   } catch (e) {
     sayHere(t("batch.queueFailed", { e: String(e) }));
@@ -14556,12 +14786,13 @@ el("batch-list").addEventListener("contextmenu", (ev) => {
 /// row. What they picked is left exactly as it was.
 ///
 /// The row is named after the file it was made from, which is also what a
-/// second helping of the same project is recognised by -- the copy has a name
-/// of the queue's choosing and no two copies ever share one, so the path
-/// cannot answer that question any more.
+/// second helping of the same project is recognised by where the job does not
+/// say what file it was made from (`from`: one added by 0.9.21 or before, or
+/// by the list window) -- the copy has a name of the queue's choosing and no
+/// two copies ever share one, so the path cannot answer that question.
 async function addPickedProject(path) {
   const label = stemOf(path);
-  if (batchJobs.some((j) => j.label === label)) {
+  if (batchJobs.some((j) => (j.from ? j.from === path : j.label === label))) {
     sayHere(t("batch.already", { name: label }));
     return;
   }
@@ -14586,7 +14817,7 @@ async function addPickedProject(path) {
   // A copy of a file that turns out not to be a project is a copy of nothing:
   // `addBatchJob` has already said so, and the queue should not be left
   // holding it.
-  if (!(await addBatchJob(copy, label))) await dropQueuedCopies([{ path: copy }]);
+  if (!(await addBatchJob(copy, label, undefined, path))) await dropQueuedCopies([{ path: copy }]);
 }
 
 el("batch-add").addEventListener("click", async () => {
@@ -15403,10 +15634,13 @@ el("batch-list").addEventListener("click", (ev) => {
 /// has been read. Pressing 出力開始 the instant a project opens would write
 /// whichever rows happened to be done -- which by hand is impossible to do,
 /// because by hand there is a person waiting for the list to settle.
-function listSettled() {
+///
+/// Or until the job is called off (`calledOff`): the queue goes on to the
+/// next one, whose list takes the lane over (`loadProject`).
+function listSettled(calledOff) {
   return new Promise((done) => {
     const tick = () => {
-      if (batchStopped) return done();
+      if (batchStopped || calledOff()) return done();
       if (!clips.some((c) => c.state === "queued" || c.state === "indexing")) return done();
       setTimeout(tick, 250);
     };
@@ -15561,11 +15795,12 @@ async function walkQueue() {
         job.state = "error";
         job.note = t("batch.cannotOpen");
       } else if (calledOff()) {
-        // Nothing to do: the note is the one the click left.
+        // The click's note said it was stopping. It has.
+        job.note = t(batchStopped ? "batch.stoppedHere" : "batch.jobStopped");
       } else {
         job.note = t("batch.reading");
         renderBatch();
-        await listSettled();
+        await listSettled(calledOff);
         const list = ready();
         // The rows of the project that could not be read (a file gone, one
         // refused at open): left out of the run, and so not "done" -- marked
@@ -15573,7 +15808,7 @@ async function walkQueue() {
         // the only copy of those rows' cuts.
         const unread = clips.filter((c) => c.state === "error").length;
         if (calledOff()) {
-          // As above.
+          job.note = t(batchStopped ? "batch.stoppedHere" : "batch.jobStopped");
         } else if (batchStopped) {
           job.state = "skipped";
           job.note = t("batch.skipped");
@@ -15673,6 +15908,7 @@ async function takeAdded() {
       label: j.label || stemOf(j.path),
       state: "waiting",
       note: j.note || t("batch.waiting"),
+      from: typeof j.from === "string" ? j.from : "",
     }));
   batchJobs = batchJobs.concat(added);
   if (added.length) renderBatch();
