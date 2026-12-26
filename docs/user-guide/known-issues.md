@@ -2,7 +2,7 @@
 
 [← Documentation](../README.md) ・ [← SmartCut](../../README.md) ・ [日本語](known-issues.ja.md)
 
-What does not yet work as it should in SmartCut 0.9.22, and the way round it
+What does not yet work as it should in SmartCut 0.9.23, and the way round it
 where there is one. The release notes link here rather than listing these.
 
 - A *joined recording* below is one file made by putting recordings end to end
@@ -72,6 +72,11 @@ where there is one. The release notes link here rather than listing these.
   variable frame rate. On the command line, a `--cut` that ends at a time inside
   the gap leaves the last picture you cut away on screen until the next one. End
   it at the time of the picture after the gap. The cut editor does this by itself.
+- Updating from the 0.9.23 Linux tar.gz: if SmartCut's folder is moved or renamed
+  after the update has been downloaded and before SmartCut is closed, a second,
+  new copy appears in the old place and the one you moved stays old. Move the
+  folder once the update is done. If you already have two, move any files you need
+  into the new one and delete the old one. No settings or edits are lost.
 - MP3 sound written with `Copy through` (`--audio-mode copy` on the command
   line) can drop out for about 0.1 s at a seam, or play a short noise there: the
   first frame after a cut keeps part of its data in the frame before. The default,
