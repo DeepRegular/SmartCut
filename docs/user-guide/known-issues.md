@@ -72,7 +72,7 @@ where there is one. The release notes link here rather than listing these.
   variable frame rate. On the command line, a `--cut` that ends at a time inside
   the gap leaves the last picture you cut away on screen until the next one. End
   it at the time of the picture after the gap. The cut editor does this by itself.
-- Updating from the 0.9.23 Linux tar.gz: if SmartCut's folder is moved or renamed
+- Updating from the 0.9.22 Linux tar.gz: if SmartCut's folder is moved or renamed
   after the update has been downloaded and before SmartCut is closed, a second,
   new copy appears in the old place and the one you moved stays old. Move the
   folder once the update is done. If you already have two, move any files you need
