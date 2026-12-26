@@ -1516,7 +1516,10 @@ struct AudioTrack {
     reencoder: Option<crate::audio::Reencoder>,
     /// Frames re-encoded because a boundary falls inside them, by the source
     /// packet's `pts`.
-    patches: std::collections::HashMap<i64, crate::audio::Patch>,
+    patches: crate::audio::Patches,
+    /// An MP3 track with its frames at the seams written again: what puts the
+    /// recording's own bytes where the first copied ones look for them.
+    mp3: Option<crate::mp3_seam::Seams>,
     /// Set while the track is still waiting for a frame it may open on. See
     /// [`opens_a_truehd_track`]; cleared as soon as one is written.
     need_sync: bool,
@@ -2104,6 +2107,24 @@ impl Writer {
         packet: ff::Packet,
         sound: Option<usize>,
     ) -> Result<std::result::Result<(), ff::Error>> {
+        let index = packet.stream();
+        let mp3 = self.audio.iter_mut().filter(|t| t.out_index == index).find_map(|t| t.mp3.as_mut());
+        let packet = match mp3 {
+            Some(seams) => match seams.pass(packet) {
+                Some(packet) => packet,
+                None => return Ok(Ok(())),
+            },
+            None => packet,
+        };
+        self.hand_over(packet, sound)
+    }
+
+    /// [`Writer::write`] of a packet that waits for nothing after it.
+    fn hand_over(
+        &mut self,
+        packet: ff::Packet,
+        sound: Option<usize>,
+    ) -> Result<std::result::Result<(), ff::Error>> {
         if let Some(held) = self.held.as_mut() {
             if held.bytes + packet.size() <= HELD_AT_MOST {
                 held.bytes += packet.size();
@@ -2615,6 +2636,11 @@ impl Writer {
     fn flush(&mut self) -> Result<()> {
         if let Some(held) = self.held.take() {
             self.release(held, None)?;
+        }
+        for k in 0..self.audio.len() {
+            if let Some(last) = self.audio[k].mp3.as_mut().and_then(crate::mp3_seam::Seams::last) {
+                self.hand_over(last, None)?.context("writing the last of the sound")?;
+            }
         }
         for mut end in std::mem::take(&mut self.vorbis).into_values() {
             if let Some(last) = end.last() {
@@ -5005,6 +5031,7 @@ fn take_audio(
     // See [`crate::audio::Mender::fits_patch`].
     let patch = track
         .patches
+        .frames
         .get(&pts)
         .filter(|p| p.after.is_none() || p.after == track.prev)
         .filter(|_| track.mender.as_ref().is_none_or(|m| m.fits_patch(packet.data().unwrap_or(&[]))));
@@ -5018,7 +5045,12 @@ fn take_audio(
         }
         None => track.framed(packet),
     };
-    writer.audio[audio.track].prev = Some(pts);
+    let track = &mut writer.audio[audio.track];
+    track.prev = Some(pts);
+    if let Some(mp3) = track.mp3.as_mut() {
+        let lean = track.patches.frames.get(&pts).and_then(|p| p.lean.as_ref());
+        mp3.next_is(track.patches.owed.get(&pts).filter(|_| !patched), lean.filter(|_| patched));
+    }
     // A frame the range opens on early, more of it before the range's start
     // than after: claimed only because the sound so far looked short of the
     // pictures (`pick_from`). Where it clashes with what is already written,
@@ -21204,7 +21236,7 @@ fn cut_into(
     // Whether the cut keeps any of each track's own shape, from the frames
     // at the ranges' edges. See `decided` in [`crate::audio::Mender`].
     let mut own_kept = vec![false; setups.len()];
-    let mut patches_by_reel: Vec<Vec<std::collections::HashMap<i64, crate::audio::Patch>>> =
+    let mut patches_by_reel: Vec<Vec<crate::audio::Patches>> =
         Vec::with_capacity(reels.len());
     for (n, reel) in reels.iter().enumerate() {
         let base = nth_of_all;
@@ -21243,7 +21275,7 @@ fn cut_into(
                     crate::say!(
                         "  reel {n} audio 0x{:04x}: {} frame(s) prepared for the boundaries",
                         setup.info.pid,
-                        p.len()
+                        p.frames.len()
                     );
                 }
             }
@@ -21275,6 +21307,8 @@ fn cut_into(
             // Filled in at the head of each reel, from the frames prepared
             // for that reel's own boundaries.
             patches: Default::default(),
+            mp3: (setup.mode == AudioMode::Smart && setup.target == ff::codec::Id::MP3)
+                .then(Default::default),
             need_sync: mp4ish && matches!(setup.target, ff::codec::Id::TRUEHD | ff::codec::Id::MLP),
             joins_at_sync: matches!(setup.target, ff::codec::Id::TRUEHD | ff::codec::Id::MLP),
             last_out: None,

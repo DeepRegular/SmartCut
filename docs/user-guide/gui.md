@@ -1299,7 +1299,7 @@ project keeps is the settings a preset put in force, not the preset.
 
 | Mode | What happens |
 |---|---|
-| **Smart rendering** (default) | Rebuilds only the few frames a boundary falls inside, so nothing from the far side of a cut is heard. **Cut in silence and the result is byte-identical to a copy** |
+| **Smart rendering** (default) | Rebuilds only the few frames a boundary falls inside, so nothing from the far side of a cut is heard. **Cut in silence and the result is byte-identical to a copy** (in MP3, the data the first frame after the seam needs is added to the unused end of the frame before it) |
 | **Copy through** | Lossless to the byte, but a little of the cut-away side survives at the join |
 | **Re-encode everything** | Cuts to sample precision, at the price of rebuilding the whole track |
 

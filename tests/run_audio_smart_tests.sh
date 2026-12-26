@@ -178,6 +178,28 @@ print(f"{(pts - start) % (1 / 30):.6f}")' "$src")
   fi
 done
 
+# --- MP3: what the first copied frames look for in front of them ----------
+# At a rate with room behind the frame in front of them, and at one without.
+for rate in 64k 192k; do
+  src="$OUT/mp3-$rate.mkv"
+  ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=s=160x120:r=25:d=20 \
+    -f lavfi -i "anoisesrc=r=48000:d=20:c=pink:seed=3,volume='0.2+0.7*abs(sin(2*t))':eval=frame" \
+    -c:v libx264 -preset ultrafast -g 12 -c:a libmp3lame -ac 2 -b:a "$rate" "$src" \
+    || { bad "mp3 $rate fixture" "ffmpeg"; continue; }
+  for how in "--audio-fade 0" "--audio-fade 0.1" "--sound-only"; do
+    # shellcheck disable=SC2086
+    "$BIN" "$src" --keep 1.013-3.3 --keep 4.21-6.04 --keep 6.5-9.777 --keep 11.1-13.35 \
+      --keep 15.03-18 $how -o "$OUT/mp3-$rate-cut.mkv" >"$OUT/mp3-$rate.log" 2>&1 \
+      || bad "mp3 $rate $how ran" "$(tail -2 "$OUT/mp3-$rate.log")"
+    res=$(python3 tests/mp3_seams.py "$src" "$OUT/mp3-$rate-cut.mkv")
+    if [[ "$res" == OK* ]]; then
+      ok "mp3 $rate $how: copied frames keep their sound" "${res#OK|}"
+    else
+      bad "mp3 $rate $how: copied frames keep their sound" "${res#BAD|}"
+    fi
+  done
+done
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

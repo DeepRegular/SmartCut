@@ -72,10 +72,10 @@ where there is one. The release notes link here rather than listing these.
   variable frame rate. On the command line, a `--cut` that ends at a time inside
   the gap leaves the last picture you cut away on screen until the next one. End
   it at the time of the picture after the gap. The cut editor does this by itself.
-- MP3 sound has about 43 ms of silence at the head of the output and at each
-  seam: the first frame after a cut keeps part of its data in the frame before.
-  The same happens where a fade ends. Re-encoding the whole track
-  (`--audio-mode reencode` on the command line) avoids it.
+- MP3 sound written with `Copy through` (`--audio-mode copy` on the command
+  line) can drop out for about 0.1 s at a seam, or play a short noise there: the
+  first frame after a cut keeps part of its data in the frame before. The default,
+  smart rendering, does not have this.
 - A `.mkv` whose copy was cut short (an interrupted copy or download of a
   finished file) still states its full length. Joined, it leaves a gap of up to
   a few seconds after its last picture. Cutting the file alone is right.

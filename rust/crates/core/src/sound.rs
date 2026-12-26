@@ -31,7 +31,7 @@ use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 use crate::input::ReadPackets;
 
-use crate::audio::{boundary_patches, fades_for, Patch, Reencoder};
+use crate::audio::{boundary_patches, fades_for, Patches, Reencoder};
 use crate::cut::{AudioMode, CutOptions, Pass, Report};
 use crate::{AudioInfo, Source};
 
@@ -627,6 +627,10 @@ fn run(
     } else {
         None
     };
+    MP3_SEAMS.with(|seams| {
+        let copies = setup.mode == AudioMode::Smart && setup.target == ff::codec::Id::MP3 && recoder.is_none();
+        *seams.borrow_mut() = copies.then(Default::default);
+    });
     LAST_PAGE.with(|page| {
         let pages = setup.target == ff::codec::Id::VORBIS
             && recoder.is_none()
@@ -856,7 +860,7 @@ fn run(
         // the note that says so once per recording of the join. A reel that
         // keeps no range is not an answer: the call returns before the note
         // when there are no windows, so it does not count as asked.
-        let patches: std::collections::HashMap<i64, Patch> = if setup.mode == AudioMode::Smart
+        let patches: Patches = if setup.mode == AudioMode::Smart
             && !(carried && asked_whole)
         {
             asked_whole = !windows.is_empty();
@@ -1336,6 +1340,9 @@ fn run(
         }
     }
     if let Some(last) = LAST_PAGE.with(|page| page.borrow_mut().as_mut().and_then(VorbisEnd::last)) {
+        last.write_interleaved(&mut octx)?;
+    }
+    if let Some(last) = MP3_SEAMS.with(|seams| seams.borrow_mut().take().and_then(|mut s| s.last())) {
         last.write_interleaved(&mut octx)?;
     }
     // AIFF counts its chunk sizes in 32 bits as RIFF does, and has no RF64 to
@@ -2397,7 +2404,7 @@ fn take_range(
     range: (f64, f64),
     win: (i64, i64),
     ramp: crate::audio::Fades,
-    patches: &std::collections::HashMap<i64, Patch>,
+    patches: &Patches,
     prev: &mut Option<i64>,
     mut recoder: Option<&mut Reencoder>,
     octx: &mut ff::format::context::Output,
@@ -3301,6 +3308,7 @@ fn take_range(
             // material outside the range silenced and the fade ridden over what
             // is kept. A guard is only used when it is what came before it.
             let patch = patches
+                .frames
                 .get(&pts)
                 .filter(|p| p.after.is_none() || p.after == *prev)
                 .filter(|_| mender.as_deref().is_none_or(|m| m.fits_patch(packet.data().unwrap_or(&[]))));
@@ -3327,6 +3335,12 @@ fn take_range(
                 let ready = m.through(data, t, dur);
                 write_mended(octx, ready, clock)?;
             }
+            MP3_SEAMS.with(|seams| {
+                if let Some(seams) = seams.borrow_mut().as_mut() {
+                    let lean = patches.frames.get(&pts).and_then(|p| p.lean.as_ref());
+                    seams.next_is(patches.owed.get(&pts).filter(|_| !patched), lean.filter(|_| patched));
+                }
+            });
             write_copied(octx, packet, written, dur, clock)?;
             written += plays;
         }
@@ -4579,6 +4593,9 @@ thread_local! {
     static OPENING_PCE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
     /// Copied Vorbis into an Ogg file, `None` for any other track or file.
     static LAST_PAGE: std::cell::RefCell<Option<VorbisEnd>> = const { std::cell::RefCell::new(None) };
+    /// Copied MP3 whose frames at the seams are written again: `None` for any
+    /// other. See [`crate::mp3_seam`].
+    static MP3_SEAMS: std::cell::RefCell<Option<crate::mp3_seam::Seams>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A frame (`written`) has been written to the file: once one that opens on
@@ -4783,6 +4800,12 @@ fn write_copied(
         kept.write_interleaved(octx)?;
     }
     let Some(packet) = packet else { return Ok(()) };
+    let Some(packet) = MP3_SEAMS.with(|seams| match seams.borrow_mut().as_mut() {
+        Some(seams) => seams.pass(packet),
+        None => Some(packet),
+    }) else {
+        return Ok(());
+    };
     // What it was, for [`opened`]; copied only while the element is owed,
     // the muxer taking the packet's own bytes.
     let data = OPENING_PCE.with(|p| p.borrow().is_some()).then(|| packet.data().unwrap_or(&[]).to_vec());

@@ -44,6 +44,7 @@ pub mod mediainfo;
 pub mod netpath;
 pub mod nice;
 pub mod pgs;
+pub(crate) mod mp3_seam;
 pub mod plan;
 pub mod playback_audio;
 pub mod preview;

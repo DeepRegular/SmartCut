@@ -3059,6 +3059,21 @@ pub struct Patch {
     /// range opens on -- when it is not, the guard has nothing to guard and
     /// the recording's own bytes are the better answer.
     pub after: Option<i64>,
+    /// The same frame of MP3 at a lower rate, for where the bytes the next
+    /// frame points back at have no room behind this one. See
+    /// [`crate::mp3_seam`].
+    pub lean: Option<Vec<u8>>,
+}
+
+/// What [`boundary_patches`] has for a track's seams, each by the source
+/// packet's `pts`.
+#[derive(Default)]
+pub struct Patches {
+    /// The frames written in place of the recording's.
+    pub frames: HashMap<i64, Patch>,
+    /// What an MP3 frame just after a seam points back at, the recording's
+    /// own bytes from in front of it. See [`crate::mp3_seam`].
+    pub owed: HashMap<i64, Vec<u8>>,
 }
 
 /// A frame of the recording, decoded, with where it sits.
@@ -3352,6 +3367,29 @@ pub fn boundary_patches(
     of_all: usize,
     one_shape: bool,
     own_kept: &mut bool,
+) -> Result<Patches> {
+    let mut owed = HashMap::new();
+    let frames = edge_frames(
+        src, audio, windows, bit_rate, framing, fades, nth_base, of_all, one_shape, own_kept, &mut owed,
+    )?;
+    Ok(Patches { frames, owed })
+}
+
+/// The frames of [`boundary_patches`], and what the copied ones after them
+/// point back at into `owed`.
+#[allow(clippy::too_many_arguments)]
+fn edge_frames(
+    src: &Source,
+    audio: &AudioInfo,
+    windows: &[(i64, i64)],
+    bit_rate: usize,
+    framing: Option<Framing>,
+    fades: &[(f64, f64)],
+    nth_base: usize,
+    of_all: usize,
+    one_shape: bool,
+    own_kept: &mut bool,
+    owed: &mut HashMap<i64, Vec<u8>>,
 ) -> Result<HashMap<i64, Patch>> {
     let mut out = HashMap::new();
     if windows.is_empty() {
@@ -3548,6 +3586,9 @@ pub fn boundary_patches(
         for (edge, is_head) in [(w0, true), (w1, false)] {
             let fade_reach = if is_head { fades.head } else { fades.tail };
             let at = edge as f64 / rate;
+            if is_head && params.id() == ff::codec::Id::MP3 {
+                owed_after(&mut ictx, src, audio, at, fade_reach as f64 / rate, owed)?;
+            }
             // A range edge that already sits on a frame boundary needs no
             // patch at all, unless a fade reaches in from it -- and neither
             // is known until the frames are in hand, so the decode happens
@@ -4070,6 +4111,56 @@ fn decode_around(
         Ok(again) if again.first().is_some_and(|f| f.first < frames[0].first) => again,
         _ => frames,
     })
+}
+
+/// What each MP3 frame of the track points back at, from just before `at`
+/// (seconds), where a range opens, to past the frames a fade of `reach`
+/// seconds writes there. Off the packets, without decoding. See
+/// [`crate::mp3_seam`].
+fn owed_after(
+    ictx: &mut crate::input::Demux,
+    src: &Source,
+    audio: &AudioInfo,
+    at: f64,
+    reach: f64,
+    owed: &mut HashMap<i64, Vec<u8>>,
+) -> Result<()> {
+    // Five frames at the least, and as many as hold what a frame can point
+    // back at. Near the head from the open: a seek lands on a picture, and
+    // sound can start before the first one.
+    const LEAD: f64 = 1.0;
+    let mut fresh;
+    let ictx = if at > LEAD {
+        seek_here(ictx, src, ((at - LEAD + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64)?;
+        ictx
+    } else {
+        fresh = crate::input::demux(&src.input.url)?;
+        crate::input::keep_with_pictures(&mut fresh, &[audio.stream_index]);
+        &mut fresh
+    };
+    let mut gone = crate::mp3_seam::Tail::default();
+    for (stream, packet) in ictx.read_packets() {
+        let t = read_reached(&stream, &packet, src.start_time);
+        if stream.index() != audio.stream_index {
+            if t.is_some_and(|t| t > at + reach + 10.0) {
+                break;
+            }
+            continue;
+        }
+        let data = packet.data().unwrap_or(&[]);
+        if let (Some(t), Some(pts)) = (t, packet.pts()) {
+            if t > at + reach + 0.5 {
+                break;
+            }
+            if t > at - 0.2 {
+                if let Some(bytes) = gone.owed(data) {
+                    owed.insert(pts, bytes);
+                }
+            }
+        }
+        gone.take(data);
+    }
+    Ok(())
 }
 
 /// Whether the first frame a range opening at `at` (seconds) keeps is one
@@ -4722,13 +4813,11 @@ fn patch_run(
     let beside = if is_head { (emit_first + 1).min(emit_last) } else { emit_last.saturating_sub(1).max(emit_first) };
     let said = frames[beside].said.or(frames[straddle].said);
     let said_of = |i: usize| if i == straddle { said } else { frames[i].said.or(said) };
-    // **An MP3 fade is written in frames that stand alone, a plain seam is
-    // not.** Such a frame leaves hundreds of bytes over, and the copied ones
-    // after a run look there for sound the cut took away. Hushed, and with
-    // room behind the last, they find none in nearly every recording; but at
-    // a plain seam a few low rates were heard worse for it than as the
-    // encoder packs its frames by itself.
-    let alone = params.id() == ff::codec::Id::MP3 && own_fade > 0;
+    // **An MP3 frame written here stands alone.** The frame in front of the
+    // run is a copied one, with none of the encoder's sound in it; and the
+    // bytes left over are where what the copied frame after the run points
+    // back at is laid (see [`crate::mp3_seam`]).
+    let alone = params.id() == ff::codec::Id::MP3;
     let open = |rate, said| {
         open_encoder_saying(
             encoder_for(params.id()),
@@ -4935,6 +5024,12 @@ fn patch_run(
         }
     }
 
+    // The run again at a rate that leaves room, where its own does not.
+    let lean = match got.first().filter(|_| alone).and_then(|(_, d)| crate::mp3_seam::lean_rate(d)) {
+        Some(rate) => open(rate, said).and_then(|mut e| encode(&mut e)).unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     for (offset, data) in got {
         // Which of the run's frames this packet stands in for. The run
         // begins `lead_in` samples into what was fed, and its frames follow
@@ -4957,11 +5052,9 @@ fn patch_run(
             Some(f) => f.wrap(&data),
             None => data,
         };
+        let lean = lean.iter().find(|(at, _)| *at == offset).map(|(_, d)| d.clone());
         if alone {
             hush_mp3_spare(&mut bytes);
-            if i == emit_last {
-                room_after_mp3(&mut bytes);
-            }
         }
         // At a head boundary the straddling frame comes first and the guard
         // second; at a tail boundary the guard comes first and the straddler
@@ -4973,9 +5066,13 @@ fn patch_run(
         // in its place, is the one frame at the seam that the fade did not
         // reach. That is audible: it is a burst at full level exactly where
         // the fade was asked to take the level away.
-        let after = (is_head && i == straddle + 1 && fades.head == 0 && !foreign)
+        //
+        // Nor is it fine either way in MP3: it points back into frames the
+        // cut took away, and at the head of a file there is none before it
+        // to lay their bytes in. It was 24 ms of silence there.
+        let after = (is_head && i == straddle + 1 && fades.head == 0 && !foreign && !alone)
             .then(|| frames[straddle].pts);
-        out.entry(frames[i].pts).or_insert(Patch { bytes, after });
+        out.entry(frames[i].pts).or_insert(Patch { bytes, after, lean });
     }
     Ok(())
 }
@@ -5000,31 +5097,11 @@ pub(crate) fn hush_mp3_spare(d: &mut [u8]) {
 /// Where an MP3 frame's own sound ends in it, all of it being in the frame
 /// (`main_data_begin` 0). `None` for one that points back, or is no frame.
 fn mp3_sound_ends(d: &[u8]) -> Option<usize> {
-    let &[_, version, _, mode] = d.first_chunk::<4>()?;
-    let (mpeg1, mono) = (version & 0x18 == 0x18, mode >> 6 == 3);
-    // The side information: after the header, and its checksum if it has one.
-    let side = if version & 1 == 0 { 6 } else { 4 };
-    let channels = if mono { 1 } else { 2 };
-    // Bits before the first granule's, bits a granule and channel takes, how
-    // many of those there are, and the bytes of it all.
-    let (first, each, parts, size) = match (mpeg1, mono) {
-        (true, false) => (20, 59, 4, 32),
-        (true, true) => (18, 59, 2, 17),
-        (false, _) => (8 + channels, 63, channels, 8 * channels + 1),
-    };
-    let info = d.get(side..side + size)?;
-    let bits = |at: usize, n: usize| {
-        (at..at + n).fold(0usize, |v, i| (v << 1) | usize::from(info[i / 8] >> (7 - i % 8) & 1))
-    };
-    if bits(0, if mpeg1 { 9 } else { 8 }) != 0 {
-        return None;
-    }
-    let used: usize = (0..parts).map(|n| bits(first + n * each, 12)).sum();
-    Some(side + size + used.div_ceil(8))
+    crate::mp3_seam::Layout::of(d).filter(|at| at.back == 0).map(|at| at.ends())
 }
 
 /// **An MP3 frame of ours before a copied one, long enough that nothing after it
-/// reaches its sound**: the last of a fade's run, and the silence laid in a hole.
+/// reaches its sound**: the silence laid in a hole.
 /// A copied frame points up to 511 bytes back (255 at the lower rates), and a
 /// frame of ours at the recording's rate often has fewer than that behind its
 /// own sound. What was read then was ours as though it were the recording's
