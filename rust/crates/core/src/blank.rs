@@ -447,14 +447,17 @@ struct Walk {
     fd: f64,
 }
 
+/// Where a decoded picture stands, by the decoder's best guess where it has
+/// no time of its own: an `.avi` with B pictures times its packets by decode
+/// order alone, and two in three of an Xvid one's pictures came out with none
+/// -- a second of black was found as six pictures and started 0.4 s late.
+fn shown_at(frame: &ff::frame::Video, src: &Source) -> Option<f64> {
+    let pts = frame.pts().or_else(|| frame.timestamp())?;
+    Some(pts as f64 * src.video.time_base - src.start_time)
+}
+
 impl Walk {
-    fn take(&mut self, frame: &ff::frame::Video, src: &Source, opts: &BlankOptions) -> Result<()> {
-        // The decoder's best guess where the picture has no time of its own:
-        // an `.avi` with B pictures times its packets by decode order alone,
-        // and two in three of an Xvid one's pictures came out with none --
-        // a second of black was found as six pictures and started 0.4 s late.
-        let Some(pts) = frame.pts().or_else(|| frame.timestamp()) else { return Ok(()) };
-        let t = pts as f64 * src.video.time_base - src.start_time;
+    fn take(&mut self, t: f64, frame: &ff::frame::Video, src: &Source, opts: &BlankOptions) -> Result<()> {
         // Out of order, which a recording off air manages at a discontinuity.
         // Taken as it stands it would put a run's two ends the wrong way
         // round.
@@ -569,6 +572,12 @@ pub fn find_runs_with(
     // [`crate::preview::Untimed`].
     let mut untimed = crate::preview::Untimed::new(&src.video);
 
+    // In the order they are shown over a hole in the recording: the last
+    // picture before one comes out of an MPEG-2 decoder behind the first ones
+    // past it, and was passed over as out of order -- a black stretch that
+    // ended or began on it was a picture out. See [`crate::preview::ShownOrder`].
+    let mut order = crate::preview::ShownOrder::of(src);
+
     let mut reading = untimed.paired(ictx.read_packets(), idx);
     while let Some((stream, mut packet, doubted)) = reading.read() {
         if stream.index() != idx {
@@ -579,7 +588,11 @@ pub fn find_runs_with(
             continue;
         }
         while decoder.receive_frame(&mut frame).is_ok() {
-            walk.take(&frame, src, opts)?;
+            let Some(t) = shown_at(&frame, src) else { continue };
+            let picture = std::mem::replace(&mut frame, ff::frame::Video::empty());
+            for (t, shown) in order.ready(t, picture) {
+                walk.take(t, &shown, src, opts)?;
+            }
         }
         if let Some(f) = progress.as_mut() {
             // From the picture taken before the last: a last one minutes
@@ -598,8 +611,15 @@ pub fn find_runs_with(
     // which is exactly where a fade to black tends to be.
     if decoder.send_eof().is_ok() {
         while decoder.receive_frame(&mut frame).is_ok() {
-            walk.take(&frame, src, opts)?;
+            let Some(t) = shown_at(&frame, src) else { continue };
+            let picture = std::mem::replace(&mut frame, ff::frame::Video::empty());
+            for (t, shown) in order.ready(t, picture) {
+                walk.take(t, &shown, src, opts)?;
+            }
         }
+    }
+    for (t, shown) in order.rest() {
+        walk.take(t, &shown, src, opts)?;
     }
     if let Some(f) = progress.as_mut() {
         f(1.0);
@@ -611,7 +631,7 @@ pub fn find_runs_with(
     // pictures run on end to end and put back. See [`crate::logo::dropped`].
     let holes = crate::logo::dropped(src);
     if holes.is_empty() {
-        return Ok(runs_from(&walk.looks, tail_of(&walk), opts));
+        return Ok(runs_from(&walk.looks, tail_of(&walk, src.duration), opts));
     }
     let looks: Vec<Look> = walk
         .looks
@@ -620,7 +640,7 @@ pub fn find_runs_with(
             crate::logo::folded(&holes, l.time).map(|time| Look { time, shade: l.shade })
         })
         .collect();
-    let tail = crate::logo::folded(&holes, tail_of(&walk)).unwrap_or_else(|| {
+    let tail = crate::logo::folded(&holes, tail_of(&walk, src.duration)).unwrap_or_else(|| {
         looks.last().map_or(0.0, |l| l.time)
     });
     let mut runs = runs_from(&looks, tail, opts);
@@ -643,9 +663,17 @@ pub fn find_runs_with(
 /// Four times, so that a broadcast picture is measured as it always was:
 /// its gap is its frame, or a field more where one is repeated, and a
 /// field-coded one is stated as the half of it its first field's packet is.
-fn tail_of(walk: &Walk) -> f64 {
+///
+/// **And where the picture is held for many of the gap before it**, up to the
+/// recording's own end (`end`): one that closes on a black still of five
+/// seconds states it as that long, and measured by the gap it was black for a
+/// thirtieth of a second, under any minimum.
+fn tail_of(walk: &Walk, end: f64) -> f64 {
     match walk.length {
         Some(own) if walk.gap > 4.0 * own => walk.last + own,
+        Some(own) if own > 4.0 * walk.gap => {
+            (walk.last + own).min(end.max(walk.last + walk.gap))
+        }
         _ => walk.last + walk.gap,
     }
 }
@@ -779,11 +807,16 @@ mod tests {
             length,
             fd: 1.0 / 60.0,
         };
-        assert!((tail_of(&walk(2.983, Some(1.0 / 60.0))) - 28.0).abs() < 1e-3);
+        assert!((tail_of(&walk(2.983, Some(1.0 / 60.0)), 28.0) - 28.0).abs() < 1e-3);
         // A repeated field, a frame and a half before it: as it was.
-        assert_eq!(tail_of(&walk(0.05, Some(1.0 / 30.0))), 27.983 + 0.05);
+        assert_eq!(tail_of(&walk(0.05, Some(1.0 / 30.0)), 28.0), 27.983 + 0.05);
         // ...and where nothing says how long it is.
-        assert_eq!(tail_of(&walk(2.983, None)), 27.983 + 2.983);
+        assert_eq!(tail_of(&walk(2.983, None), 28.0), 27.983 + 2.983);
+        // One held for five seconds is up for them, but not past the end of
+        // the recording, whatever is stated of it.
+        assert_eq!(tail_of(&walk(0.05, Some(5.0)), 33.5), 27.983 + 5.0);
+        assert_eq!(tail_of(&walk(0.05, Some(5000.0)), 32.983), 32.983);
+        assert_eq!(tail_of(&walk(0.05, Some(5.0)), 0.0), 27.983 + 0.05);
     }
 
     /// A picture whose time alone was hit, minutes ahead of the pictures

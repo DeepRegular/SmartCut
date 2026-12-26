@@ -164,15 +164,15 @@ function tellHold() {
   // (`edgesLanded`): the list would take the row without that.
   if (walkOwedSaid && !owesWalk() && !leaving && (cutting === null || (src && src.variable))) {
     walkOwedSaid = false;
-    clearTimeout(syncTimer);
-    syncTimer = null;
-    const state = captureEdit();
-    if (state) tell("editor-state", state);
+    syncNow();
   }
   // And a ✂ still asking the stage where OUT's picture ends (`cutting`):
   // the cross closed the page in that wait, and the cut never landed.
   // Nor one not sent yet, behind a message still on its way (`tell`).
-  const want = owesWalk() || walkWait !== null || cutting !== null || tellBehind > 0;
+  // Nor an edit whose report is still due (`sync`), or on its way with the
+  // cross held for it: pressed in those 150 ms the window went without it.
+  const want =
+    owesWalk() || walkWait !== null || cutting !== null || tellBehind > 0 || syncTimer !== null || (heldClose && telling !== null);
   if (want !== heldClose && invoke) {
     heldClose = want;
     invoke("hold_editor_close", { hold: want }).catch((e) => jlog(`hold_editor_close: ${e}`));
@@ -1145,7 +1145,7 @@ function paintCards(times, imgs) {
 /// `focus` is the mark to leave selected. Adding one by hand selects it; a
 /// batch (CM detection) selects nothing, there being no one mark it is about.
 ///
-/// `hand` as in `remember`, for one put down after a wait (`putMark`).
+/// `hand` as in `remember`, for one put down after a wait (`markPress`).
 function addKeyframes(times, focus = null, hand = null) {
   const all = keyframes.concat(times.filter((t) => isFinite(t)).map(onFrame));
   all.sort((a, b) => a - b);
@@ -1207,12 +1207,12 @@ function chosenKeys() {
 /// One step in the history for the whole handful: a Del over a run of chosen
 /// cards is one thing somebody did, and 取消 puts all of them back at once.
 /// The ✕ on a card comes through here as well, as a handful of one.
-function dropKeyframes(times, scroll = true, follow = false) {
+function dropKeyframes(times, scroll = true, follow = false, hand = null) {
   const doomed = new Set(times);
   const next = keyframes.filter((t) => !doomed.has(t));
   // Nothing was on the list: not something that was done, and not a step.
   if (next.length === keyframes.length) return;
-  remember();
+  remember(undefined, hand);
   // Where the cursor goes, the way the reference tool moves it: onto the card
   // that moves up into the place of the first one taken, or the last card
   // where nothing is left below. So a Del held over the column takes the
@@ -1416,7 +1416,7 @@ function renderKeyframes(scroll = true) {
     kill.title = tr("editor.keyframes.kill");
     kill.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      dropKeyframes([t], false, true);
+      inTurn((hand) => dropKeyframes([t], false, true, hand));
     });
     li.append(img, box, kill);
     // The time under the number, and the tags under that: everything about a
@@ -1536,24 +1536,35 @@ function toKeyframe(dir) {
 /// one, so a key that only ever added would look broken there.
 function toggleKeyframe() {
   if (!src) return;
-  const on = clearWaits() ? undefined : markOnPlayhead();
-  if (on === undefined) {
-    putMark(markSpot());
-    return;
-  }
-  dropKeyframes([on]);
+  markPress((on, spot, hand) => {
+    if (on === undefined) addKeyframes([spot], spot, hand);
+    else dropKeyframes([on], true, false, hand);
+  });
 }
 
-/// A mark put down by hand at `at`. Behind a 全消去 that waits on a ✂
-/// (`clearDue`), as it was pressed after it: put down at once, the clearing
-/// took it too when it landed.
-function putMark(at) {
-  if (!clearWaits()) {
-    addKeyframes([at], at);
+/// The ⚑ button: a mark on the playhead.
+const putMark = () => markPress((on, spot, hand) => addKeyframes([spot], spot, hand));
+
+/// A press about the mark on the playhead: `go` gets the mark already on its
+/// picture (`markOnPlayhead`), where a new one goes (`markSpot`), `hand` for
+/// `remember`, and the place the press was made at.
+///
+/// Behind a ✂ that has yet to land, on the picture the playhead is on now, as
+/// I and O are (`putEnd`). Done at once, it went into the history ahead of the
+/// cut: Del, K further on and 取消 took the cut back and left the mark; and a
+/// 全消去 waiting there took a mark put down after it.
+function markPress(go) {
+  if (!cutAsking()) {
+    go(markOnPlayhead(), markSpot(), null, playhead);
     return;
   }
   const hand = byHand();
-  behindCut(() => addKeyframes([at], at, hand));
+  const at = playhead;
+  const up = shownTime === at;
+  behindCut(() => {
+    const spot = srcToOut(at) === null ? outToSrc(Math.min(srcToOutSeam(at), lastStop())) : at;
+    go(markOnPlayhead(spot, up || spot !== at), spot, hand, spot);
+  });
 }
 
 /// Where a mark put on the playhead goes: on the frame the counter names, as
@@ -1580,13 +1591,16 @@ function markSpot() {
 /// stage starts at the playhead (`showFrame` puts the playhead on it) and
 /// lasts at least the closest gap the pictures were measured to come at, so
 /// a mark less than that after the playhead is in it.
-function markOnPlayhead() {
-  const near = keyframes.find((t) => Math.abs(t - playhead) < endHalf());
+///
+/// `at` and `up`, for a press taken after a wait (`markPress`): the picture it
+/// was about, and whether that is known to start there.
+function markOnPlayhead(at = playhead, up = shownTime === at) {
+  const near = keyframes.find((t) => Math.abs(t - at) < endHalf());
   if (near !== undefined) return near;
-  if (!src || !src.variable || src.pulldown || !walked() || shownTime !== playhead) return undefined;
+  if (!src || !src.variable || src.pulldown || !walked() || !up) return undefined;
   const gap = src.closest > 0 ? Math.min(src.closest, frame()) : 0;
   if (!(gap > 0)) return undefined;
-  return keyframes.find((t) => t > playhead && t - playhead < gap - 1e-4);
+  return keyframes.find((t) => t > at && t - at < gap - 1e-4);
 }
 
 // --- access points and scenes -------------------------------------------
@@ -4550,6 +4564,17 @@ function renderStrip(shots, unit, win) {
     shots.some((s) => s.time !== null && s.cut) &&
     shots.some((s) => s.time !== null && !s.cut);
 
+  // Where the marks and the scene changes fall on the output, for the cells
+  // below; a change by its picture, as `nearScene` asks it. A quarter of a
+  // frame in front of a cell's start is its first picture, stored a tick off.
+  const onOut = (list, into) =>
+    win.byNearest
+      ? []
+      : list.map((t) => srcToOut(t + into)).filter((x) => x !== null).map((x) => x - into);
+  const markAt = onOut(keyframes, 0);
+  const sceneAt = onOut(scenes, frame() / 2);
+  const slack = frame() / 4;
+
   shots.forEach((s, i) => {
     const fig = document.createElement("figure");
     fig.style.width = `${s.px.toFixed(2)}px`;
@@ -4584,12 +4609,16 @@ function renderStrip(shots, unit, win) {
     // all access points: every cell of a GOP-divided strip is one, so marking
     // them all says nothing.
     if (mixed ? s.cut : unit < 0.1 && atPoint(s.time)) classes.push("kf");
-    // Against the cell's own length rather than the reel's nominal one: the
-    // cells are of a length apiece now, and what is being asked is whether
-    // the scene or the mark falls inside *this* cell.
+    // Whether the scene or the mark falls inside *this* cell: on a reel of
+    // frames, whether it is this cell's picture; on every other, in the
+    // stretch the cell stands for. Asked there too by how near it was to the
+    // cell's start, half the cell's length either way, one in the second half
+    // of a cell was said by the next cell, or -- the next shorter, or past a
+    // join -- by none.
     const len = s.b - s.a;
-    if (nearScene(s.time, len / 2)) classes.push("scene");
-    if (keyframes.some((t) => Math.abs(t - s.time) < len / 2)) classes.push("mark");
+    const holds = (at) => at.some((x) => x >= s.a - slack && x < s.b - slack);
+    if (win.byNearest ? nearScene(s.time, len / 2) : holds(sceneAt)) classes.push("scene");
+    if (win.byNearest ? keyframes.some((t) => Math.abs(t - s.time) < len / 2) : holds(markAt)) classes.push("mark");
     fig.classList.add(...classes);
     const img = document.createElement("img");
     img.src = s.url;
@@ -6688,7 +6717,10 @@ function onePicture(o) {
 /// Nor on a coarse clock (`coarseTick`), where the gap measured is the
 /// rounding of the ticks and not the pictures', and the cutter's two ticks
 /// already take a bound a frame of the average past OUT's picture as the
-/// picture after it.
+/// picture after it. Unless the entry points say the pictures come closer
+/// than the average stated (`src.step`, plan.rs `picture_step`: a Matroska
+/// remuxed from an .mp4 with a gap in it): a frame of that average was past
+/// the picture after OUT's, and ✂ took it too.
 ///
 /// **Except where the entry points say the gap is the pictures' own.** Two
 /// encodes spliced with a long gap in a short recording average more than
@@ -6700,7 +6732,11 @@ function onePicture(o) {
 function rateStep() {
   const f = frame();
   const c = src ? src.closest : 0;
-  if (!src || src.pulldown || coarseTick() > 0) return f;
+  if (!src || src.pulldown) return f;
+  // Said on a coarse clock only, and where a remux put the times of one into
+  // a container with a finer (`coarseTick` sees the container's).
+  if (src.step > 0 && src.step < f) return src.step;
+  if (coarseTick() > 0) return f;
   if (c > f * 0.992 && c < f * (1 - 5e-4)) return c;
   return c > f * 0.9 && c <= f * 0.992 && pointsOnGap(c, f) ? c : f;
 }
@@ -6943,7 +6979,9 @@ async function readCueFile(path) {
     .map((t) => headTime() + t)
     .filter((t) => t <= src.duration + 1e-6);
   if (!times.length) return 0;
-  addKeyframes(times);
+  // On the walk's clock, as a keyframe list is: put down on the outline's of
+  // recordings joined end to end, they were moved with what a hand put there.
+  onWalkClock(() => addKeyframes(times));
   el("status").textContent = tr("cue.read", { n: times.length, file: leaf(path) });
   return times.length;
 }
@@ -7379,9 +7417,9 @@ async function loadMarksFrom(kind) {
 /// recording is somebody's own -- so whether the detection's marks join it is
 /// a decision, and this is where it is made. An edit like any other, because
 /// this one somebody did.
-function markCmBlocks() {
+function markCmBlocks(hand = null) {
   if (!src || !cmBlocks.length) return;
-  addKeyframes([headTime()].concat(cmBlocks.flatMap((b) => [b.start, b.end])));
+  addKeyframes([headTime()].concat(cmBlocks.flatMap((b) => [b.start, b.end])), null, hand);
   el("status").textContent = tr("cm.marked", { n: cmBlocks.length });
 }
 
@@ -7397,10 +7435,10 @@ function markCmBlocks() {
 /// Both ends of each stretch, as a pass that marks its own puts them down:
 /// where what came before stops being worth keeping, and where what comes
 /// after starts.
-function markFlatRuns(which) {
+function markFlatRuns(which, hand = null) {
   const runs = flatRuns.filter((r) => flatKinds(which).includes(r.kind));
   if (!src || !runs.length) return;
-  addKeyframes(runs.flatMap((r) => [r.start, flatEnd(r)]));
+  addKeyframes(runs.flatMap((r) => [r.start, flatEnd(r)]), null, hand);
   el("status").textContent = tr("flat.marked", { n: runs.length, what: flatWhat(which) });
 }
 
@@ -7430,9 +7468,9 @@ function flatWhat(which) {
 /// 全消去 is the other answer and has its own button: it takes the cuts with
 /// it, which is not what somebody redoing the marks on an edit they have kept
 /// is asking for.
-function clearKeyframes() {
+function clearKeyframes(hand = null) {
   if (!keyframes.length) return;
-  remember();
+  remember(undefined, hand);
   keyframes = [];
   activeKey = null;
   pickedKeys = [];
@@ -7562,21 +7600,22 @@ el("save-as-cm").addEventListener("click", () => {
 });
 el("chapter-keys").addEventListener("click", () => {
   showMore(false);
-  applyDiscChapters(shownChapters());
+  const chapters = shownChapters();
+  inTurn((hand) => applyDiscChapters(chapters, hand));
 });
 el("cm-keys").addEventListener("click", () => {
   showMore(false);
-  markCmBlocks();
+  inTurn(markCmBlocks);
 });
 for (const which of ["blank", "quiet"]) {
   el(`${which}-keys`).addEventListener("click", () => {
     showMore(false);
-    markFlatRuns(which);
+    inTurn((hand) => markFlatRuns(which, hand));
   });
 }
 el("clear-keys").addEventListener("click", () => {
   showMore(false);
-  clearKeyframes();
+  inTurn(clearKeyframes);
 });
 
 // --- 拡大表示 ------------------------------------------------------------
@@ -7991,7 +8030,7 @@ async function recountEarly(before) {
 /// is a separate decision with its own button. Marks that land outside the
 /// material are dropped rather than clamped -- a mark in the wrong place is
 /// worse than no mark, which is what the disc reader says about them too.
-function applyDiscChapters(chapters) {
+function applyDiscChapters(chapters, hand = null) {
   if (!src || !chapters || !chapters.length) return 0;
   const first = headTime();
   const times = chapters
@@ -7999,7 +8038,7 @@ function applyDiscChapters(chapters) {
     .filter((t) => t >= first - 0.5 && t <= src.duration + 1e-6)
     .map((t) => Math.max(t, first));
   if (!times.length) return 0;
-  addKeyframes(times);
+  addKeyframes(times, null, hand);
   el("status").textContent = tr("keyframes.chapters", { n: times.length });
   return times.length;
 }
@@ -9209,7 +9248,7 @@ el("set-in").addEventListener("click", () => putEnd(setIn));
 el("set-out").addEventListener("click", () => putEnd(setOut));
 el("prev-scene").addEventListener("click", () => toScene(-1));
 el("next-scene").addEventListener("click", () => toScene(1));
-el("add-key").addEventListener("click", () => putMark(markSpot()));
+el("add-key").addEventListener("click", putMark);
 el("strip-step").addEventListener("change", (ev) => {
   // Hand the keyboard back, or the arrow keys would go on changing the
   // spacing instead of stepping through frames.
@@ -9454,12 +9493,7 @@ function cutSaid() {
   if (cutTold === null) return;
   const id = cutTold;
   cutTold = null;
-  if (syncTimer && !leaving) {
-    clearTimeout(syncTimer);
-    syncTimer = null;
-    const state = captureEdit();
-    if (state) tell("editor-state", state);
-  }
+  if (syncTimer) syncNow();
   // Once the report is through: a row taken out of the list took no report
   // of a ✂ it no longer waited for.
   tell("editor-cutting", { id, pending: false });
@@ -9516,9 +9550,10 @@ function tell(event, payload) {
 
 /// Until everything told so far is through (`tell`), before the window goes:
 /// what is still in the queue goes with it. So does what was done on the
-/// timeline while it waited, whose report is still held back (`sync`).
+/// timeline while it waited, whose report is still held back (`sync`) -- not
+/// for as long as the files beside the row take, which may be for good.
 async function toldAll() {
-  while (telling || (syncTimer && !leaving)) {
+  while (telling || (syncTimer && !leaving && !swapping)) {
     await (telling || new Promise((r) => setTimeout(r, 30)));
   }
 }
@@ -9554,7 +9589,7 @@ async function cutsLanded() {
 /// Whether an input event is what is running now.
 const byHand = () => !!(window.event && window.event.isTrusted);
 
-/// How many 取消 / やり直し, I and O are queued behind a ✂ (`behindCut`).
+/// How many 取消 / やり直し, I, O and marks are queued behind a ✂ (`behindCut`).
 let stepsQueued = 0;
 /// Counts the times `letCutGo` was called, so that what was queued before one
 /// does not count itself off after it.
@@ -9641,6 +9676,14 @@ function historyStep(back) {
 /// does one wait on the stage (`exactEnd`).
 const cutAsking = () => cutting !== null && !!src && src.variable;
 
+/// `go`, an edit of the marks, with `hand` for `remember`: at once, or behind
+/// a ✂ that has yet to land, whose step in the history comes first.
+function inTurn(go) {
+  const hand = byHand();
+  if (cutAsking()) behindCut(() => go(hand));
+  else go(hand);
+}
+
 /// I and O: `set` is `setIn` or `setOut`. Behind a ✂ that has yet to land,
 /// on the picture the playhead is on now. Put down at once, the end moved the
 /// selection the ✂ was asking about, and the ✂ dropped itself without a word:
@@ -9682,17 +9725,8 @@ el("clear-all").addEventListener("click", () => {
     clearAll(hand);
     return;
   }
-  const due = { src };
-  clearDue = due;
-  behindCut(() => {
-    if (clearDue === due) clearDue = null;
-    clearAll(hand);
-  });
+  behindCut(() => clearAll(hand));
 });
-/// The last 全消去 waiting on a ✂ and the recording it is on, or null: a mark
-/// put down meanwhile goes behind it (`putMark`).
-let clearDue = null;
-const clearWaits = () => clearDue !== null && clearDue.src === src && cutAsking();
 function clearAll(hand) {
   if (!src) return;
   // Nothing to clear is not a step: taken as one, it emptied the redo list
@@ -9927,7 +9961,9 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "Delete" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
     if (keysHaveKeyboard()) {
       ev.preventDefault();
-      dropKeyframes(chosenKeys(), false, true);
+      // Those chosen as it was pressed: a ✂ landing picks out its join.
+      const chosen = chosenKeys();
+      inTurn((hand) => dropKeyframes(chosen, false, true, hand));
       return;
     }
   }
@@ -10097,9 +10133,10 @@ window.addEventListener("keydown", (ev) => {
   if (key === "o" || key === "]") putEnd(setOut);
   if (key === "k") {
     // Beside a mark already on this picture, that mark rather than another.
-    const on = clearWaits() ? undefined : markOnPlayhead();
-    if (on !== undefined && Math.abs(on - playhead) >= endHalf()) addKeyframes([], on);
-    else putMark(markSpot());
+    markPress((on, spot, hand, at) => {
+      if (on !== undefined && Math.abs(on - at) >= endHalf()) addKeyframes([], on, hand);
+      else addKeyframes([spot], spot, hand);
+    });
   }
   // Shift+P saves the frame as a picture file; P alone makes it the cover.
   if (key === "p" && src) {
@@ -11256,16 +11293,32 @@ let leaving = false;
 /// and each of those would otherwise report the same state again.
 function sync() {
   clearTimeout(syncTimer);
+  syncTimer = null;
   if (leaving) return;
-  // And the window's cross, which waits for the walk once this is owed one.
+  syncTimer = setTimeout(() => syncNow(), 150);
+  // And the window's cross, which waits for this, and for the walk once this
+  // is owed one.
   tellHold();
-  syncTimer = setTimeout(() => {
-    syncTimer = null;
-    if (leaving) return;
-    const state = captureEdit();
-    if (state) tell("editor-state", state);
-  }, 150);
 }
+/// While the files beside the row are still being read (`swapping`), what a
+/// hand has done is sent as OK would send it, still owing them (`filesDue`),
+/// and again once they are in: nothing went, then or after, until the walk was
+/// over, and a cut made in that wait was gone with the window's cross and
+/// missing from a project saved from the list. `again`: sent already.
+function syncNow(again = false) {
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  if (leaving) return;
+  const early = swapping && editedWhileArriving && !showingLeft();
+  const state = early && again ? null : captureEdit(early);
+  if (state) tell("editor-state", state);
+  if (early) syncTimer = setTimeout(() => syncNow(true), 150);
+}
+// At once where the hand goes to another window: a project saved from the
+// list within those 150 ms was saved without the edit just made here.
+window.addEventListener("blur", () => {
+  if (syncTimer) syncNow();
+});
 
 /// Put the marks a commercial detection found onto the timeline.
 ///
@@ -11523,24 +11576,58 @@ if (listen) {
   // The window's cross, held by the backend while `tellHold` says so: the
   // window goes once the walk has landed and what it moved is handed over,
   // and stays where the wait is stopped. See `owesWalk`.
+  //
+  // One wait however often it is pressed: each press had one of its own, and
+  // with it a question of its own below. The last press is the one that
+  // counts against a row asked for (`rowsPressed`).
+  let crossing = false;
+  let crossAt = 0;
   hear("editor-close-asked", async () => {
-    const pressed = rowsPressed;
+    crossAt = rowsPressed;
+    if (crossing) return;
+    crossing = true;
+    try {
+      await closeByCross();
+    } finally {
+      crossing = false;
+    }
+  });
+  async function closeByCross() {
     // The ✂ the cross was held for (`tellHold`), landed before what the
-    // window holds is handed over.
+    // window holds is handed over. Said where that takes a while, as OK says
+    // it: the cross looked like a button that did nothing for up to 10 s.
+    const said = tr("editor.cutWait");
+    const slow = cutting ? setTimeout(() => (el("status").textContent = said), 400) : null;
     await cutsLanded();
+    clearTimeout(slow);
+    if (el("status").textContent === said) el("status").textContent = "";
     if (owesWalk() && !(await waitForWalk())) return;
+    // Nor before a question キャンセル put up in that wait is answered, as OK
+    // waits for it: the window went from under it.
+    while (asking) await new Promise((r) => setTimeout(r, 50));
+    // And an edit made while the files beside the row were still being read,
+    // as OK waits for it and within the same 5 s.
+    const reading = () => swapping && editedWhileArriving && shownId !== null && shownId === editId;
+    for (let i = 0; i < 100 && reading(); i++) await new Promise((r) => setTimeout(r, 50));
     // Nor over a row double-clicked in that wait, as OK's closing gives way
     // to one: the window went, and the row asked for last with it.
-    if (leaving || okClosing !== null || rowsPressed !== pressed) return;
+    const over = () => leaving || okClosing !== null || rowsPressed !== crossAt;
+    if (over()) return;
+    // A stage that has not answered in those 10 s: the window goes without
+    // the ✂, and says so first.
+    if (cutAsking() && dialog) {
+      const go = await dialog.ask(tr("editor.cutLost"), { title: tr("editor.dropTitle"), kind: "warning" });
+      if (!go || over()) return;
+    }
     clearTimeout(syncTimer);
     syncTimer = null;
-    const state = captureEdit();
+    const state = captureEdit(reading());
     // Through before the window is told to go (`tell`), but the cross is
     // answered even where it never is.
     if (state) tell("editor-state", state);
     await toldAll();
-    if (rowsPressed === pressed) invoke("close_editor");
-  });
+    if (rowsPressed === crossAt) invoke("close_editor");
+  }
   hear("editor-open", async (ev) => {
     const { id, path, name, side, chapters, dropPids, plays } = ev.payload;
     let { cm, saved, ranTo } = ev.payload;

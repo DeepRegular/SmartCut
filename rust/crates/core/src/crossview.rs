@@ -626,10 +626,21 @@ pub fn shot(seam: &Seam, window: &Window, t: f64, width: u32) -> Result<Vec<u8>>
                     // instant: a disc's EP map rounds its times down, and an
                     // instant between the rounded time and the picture has
                     // the one before on screen, which this landing never read.
+                    // Nor where nothing follows that picture for a while: the
+                    // B pictures past a hole after it are among those a decoder
+                    // of MPEG-1 or MPEG-2 opened there drops, and playback,
+                    // from further back, has them.
                     let slack = reader.slack;
-                    if reader
-                        .first
-                        .is_some_and(|first| first <= entry.time + half && first <= at + slack)
+                    let dropped = matches!(src.video.codec.as_str(), "mpeg1video" | "mpeg2video")
+                        && reader.held_at == reader.first
+                        && reader
+                            .ahead
+                            .as_ref()
+                            .is_some_and(|(t, _)| reader.first.is_some_and(|f| t - f > 3.2 * half));
+                    if !dropped
+                        && reader
+                            .first
+                            .is_some_and(|first| first <= entry.time + half && first <= at + slack)
                     {
                         return shown;
                     }
@@ -665,6 +676,8 @@ struct Reader<'s> {
     in_tb: f64,
     start_time: f64,
     held: Option<ff::frame::Video>,
+    /// The instant of the held picture.
+    held_at: Option<f64>,
     /// Where the stretch of a recorder's joined clip the held picture was
     /// read in stops, where it was read before a seam. See `at`.
     held_stops: Option<f64>,
@@ -824,6 +837,7 @@ impl<'s> Reader<'s> {
             in_tb,
             start_time: src.start_time,
             held: None,
+            held_at: None,
             held_stops: None,
             ahead: None,
             rescale: None,
@@ -855,6 +869,7 @@ impl<'s> Reader<'s> {
             match self.ahead.take() {
                 Some((t, frame)) if t <= want + self.slack => {
                     self.held = Some(frame);
+                    self.held_at = Some(t);
                     self.held_stops = self.stretch_stops(t);
                 }
                 Some(pair) => {

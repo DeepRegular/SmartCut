@@ -41,7 +41,10 @@
 use anyhow::{anyhow, Context, Result};
 use std::io::{Seek, SeekFrom};
 
-use crate::si::{boundary, framing, pcr_of, pid_of, read_fully, sync_at, sync_on, PACKET};
+use crate::si::{
+    boundary, boundary_in, flipped, framing, pcr_of, pid_of, read_fully, sound_clock, sync_at,
+    sync_on, within_a_leap, LEAP, PACKET,
+};
 
 /// The stream type a data carousel is sent under: DSM-CC sections.
 ///
@@ -93,6 +96,10 @@ const PCR_WRAP: i64 = 1 << 33;
 /// up on. Many seconds of any broadcast, which sends one every tenth.
 const NO_CLOCK: usize = 32 << 20;
 
+/// How far a range is looked into for its first packet boundary, where the
+/// first [`SYNC_WINDOW`] of it holds none.
+const LONG_WINDOW: usize = 1 << 20;
+
 /// How many clock references in a row have to come off damaged packets before
 /// one of them is taken at all.
 ///
@@ -127,7 +134,7 @@ const DAMAGED_LOST: u32 = 2 * DAMAGED_RUN;
 /// How far the clock went on from reading `was` to reading `ticks`, across a
 /// wrap as well: a step back reads as most of a day on, which no damaged
 /// reading is allowed to be.
-fn on_from(was: i64, ticks: i64) -> i64 {
+pub(crate) fn on_from(was: i64, ticks: i64) -> i64 {
     (ticks - was).rem_euclid(PCR_WRAP)
 }
 
@@ -165,6 +172,10 @@ pub struct Reader {
     start: f64,
     /// How long the range runs. The reading stops there.
     length: f64,
+    /// The last packet carried of each PID. One may be sent twice (ISO
+    /// 13818-1, 2.4.3.3), and the output counts its packets anew: numbered as
+    /// two, the pair spoiled the section it was in.
+    sent: std::collections::HashMap<u16, [u8; PACKET]>,
     /// The packet read and not yet handed over, and when it is due.
     held: Option<(f64, [u8; PACKET])>,
     /// Set once there is nothing more to hand over.
@@ -175,9 +186,6 @@ pub struct Reader {
     /// have gone by since a reading was last taken. See [`DAMAGED_RUN`].
     doubted: Option<i64>,
     damaged_run: u32,
-    /// Whether the last reading taken came off a damaged packet. See
-    /// [`DAMAGED_AGREE`] where it is used.
-    took_damaged: bool,
 }
 
 impl Reader {
@@ -205,8 +213,19 @@ impl Reader {
         // A bad read just behind the picture's first packet is gone past, as
         // one further on is (see `realign`): turned away for it, the whole
         // range went without.
-        let (base, stride) =
-            boundary(&head).ok_or_else(|| anyhow!("no packet boundary at byte {at}"))?;
+        //
+        // A longer one too, up to [`LONG_WINDOW`]. What follows it is timed
+        // from the first clock reference behind it, so it is early by what
+        // the hole took: a second or two at the most.
+        let mut found = boundary(&head);
+        if found.is_none() && head.len() == SYNC_WINDOW {
+            file.seek(SeekFrom::Start(at))?;
+            head.resize(LONG_WINDOW, 0);
+            let n = read_fully(&mut file, &mut head)?;
+            head.truncate(n);
+            found = boundary_in(&head);
+        }
+        let (base, stride) = found.ok_or_else(|| anyhow!("no packet boundary at byte {at}"))?;
         file.seek(SeekFrom::Start(at + base as u64))?;
         Ok(Self {
             file: std::io::BufReader::with_capacity(1 << 20, file),
@@ -220,13 +239,39 @@ impl Reader {
             skip: span.skip,
             start,
             length: span.length,
+            sent: Default::default(),
             held: None,
             done: false,
             unclocked: 0,
             doubted: None,
             damaged_run: 0,
-            took_damaged: false,
         })
+    }
+
+    /// The next sound clock reading, looked at ahead of time, and the file put
+    /// back. Asked only where one is over [`LEAP`] off the last.
+    fn next_reading(&mut self) -> Result<Option<i64>> {
+        let (from, unclocked) = (self.file.stream_position()?, self.unclocked);
+        let mut frame = [0u8; crate::si::M2TS_PACKET];
+        let mut next = None;
+        while next.is_none() && self.unclocked <= NO_CLOCK {
+            self.unclocked += self.stride;
+            let frame = &mut frame[..self.stride];
+            if read_fully(&mut self.file, frame)? < frame.len() {
+                break;
+            }
+            if frame[0] != 0x47 {
+                if !self.realign()? {
+                    break;
+                }
+            } else {
+                next = sound_clock(&frame[..PACKET], self.pcr_pid);
+            }
+        }
+        self.unclocked = unclocked;
+        let to = self.file.stream_position()?;
+        self.file.seek_relative(from as i64 - to as i64)?;
+        Ok(next)
     }
 
     /// The next packet due by `now` on the cut's clock, if there is one.
@@ -378,6 +423,14 @@ impl Reader {
                     sound
                 }
             };
+            // Nor one with a bit flipped, in a packet nobody marked. A damaged
+            // one has been weighed already.
+            let mut reading = reading;
+            if let (Some(ticks), Some(was), false) = (reading, self.last, damaged) {
+                if !within_a_leap(was, ticks) && flipped(was, self.next_reading()?) {
+                    reading = None;
+                }
+            }
             if let Some(ticks) = reading {
                 self.damaged_run = 0;
                 // **Nor a step back from a damaged reading for a wrap.** The
@@ -387,13 +440,13 @@ impl Reader {
                 // ends right after it, the first sound reading is behind it:
                 // read as a wrap, the clock leapt a day on and the carrying
                 // ended for the rest of the range, as one damaged reading
-                // ended it before the readings were weighed at all.
+                // ended it before the readings were weighed at all. Nor from
+                // a sound one a flipped bit had put a little ahead.
                 // Behind it across a wrap too: the damaged one taken just past
                 // the wrap and the sound one after it just short of it is the
                 // same slip back, and the wrap counted for the damaged one is
                 // taken back -- left counted, the clock stood a day on.
-                let slipped = self.took_damaged
-                    && self.last.is_some_and(|was| on_from(ticks, was) <= DAMAGED_AGREE);
+                let slipped = self.last.is_some_and(|was| on_from(ticks, was) <= LEAP);
                 if slipped {
                     if self.last.is_some_and(|was| ticks > was) {
                         self.wraps -= 1;
@@ -401,7 +454,6 @@ impl Reader {
                 } else if self.last.is_some_and(|was| ticks < was) {
                     self.wraps += 1;
                 }
-                self.took_damaged = damaged;
                 self.last = Some(ticks);
                 self.unclocked = 0;
                 let seconds = (ticks + self.wraps * PCR_WRAP) as f64 / 90_000.0;
@@ -443,6 +495,13 @@ impl Reader {
             }
             let mut held = [0u8; PACKET];
             held.copy_from_slice(packet);
+            // The one repeat, and no third: a stream that numbers nothing is
+            // not thinned to its first packet.
+            if self.sent.get(&pid) == Some(&held) {
+                self.sent.remove(&pid);
+                continue;
+            }
+            self.sent.insert(pid, held);
             self.held = Some((at, held));
             return Ok(());
         }
@@ -482,7 +541,7 @@ pub fn rate(input: &crate::input::Input, pids: &[u16], pcr_pid: u16, pos: i64) -
         return 0.0;
     };
     buf.truncate(n);
-    let Some((base, stride)) = boundary(&buf) else {
+    let Some((base, stride)) = boundary_in(&buf) else {
         return 0.0;
     };
     let (mut first, mut last) = (None, None);
@@ -739,6 +798,151 @@ mod tests {
         let sound = rate(&input, &[DATA], CLOCK, 0);
         let _ = std::fs::remove_file(&at);
         assert!(torn > sound * 0.8 && torn <= sound * 1.01, "{torn} for {sound}");
+    }
+
+    /// One flipped bit of one clock reading, in a packet nobody marked: the
+    /// carrying goes on past it whichever bit it was, but not where it is the
+    /// range's first reading, which nothing is there to judge by.
+    #[test]
+    fn a_flipped_bit_in_the_clock_does_not_end_the_range() {
+        let at = a_recording("smartcut-carousel-flip.ts", 10);
+        let whole = std::fs::read(&at).expect("the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 0, skip: 0.0, length: 8.0 };
+        let all = 8 * PER_SECOND * BETWEEN;
+        for tick in [1, 25] {
+            for bit in 0..33 {
+                let mut bytes = whole.clone();
+                bytes[tick * (1 + BETWEEN) * PACKET + 6 + bit / 8] ^= 0x80 >> (bit % 8);
+                std::fs::write(&at, &bytes).expect("write the sample");
+                let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+                let got = drain(&mut reader, 0.0, 9.0).len();
+                assert!(got + 9 * BETWEEN >= all && got <= all + 9 * BETWEEN, "{tick} {bit}: {got} of {all}");
+            }
+        }
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// A clock that really steps is followed from the first packet behind the
+    /// step, a wrap in between or not: nothing behind a hole comes out ahead
+    /// of it, and where the hole takes the clock past the range's end nothing
+    /// behind it comes out at all. References over a second apart are read
+    /// at once.
+    #[test]
+    fn a_real_step_of_the_clock_is_followed_at_once() {
+        let at = std::env::temp_dir().join("smartcut-carousel-step.ts");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 0, skip: 0.0, length: 8.0 };
+        let run = |clock: &dyn Fn(i64) -> i64, tail: bool| {
+            let mut out = Vec::new();
+            for tick in 0..60i64 {
+                out.extend_from_slice(&clock_packet(clock(tick).rem_euclid(PCR_WRAP)));
+                out.extend_from_slice(&data_packet(tick as u16));
+                if tail && tick == 30 {
+                    break;
+                }
+            }
+            std::fs::write(&at, &out).expect("write the sample");
+            let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+            let mut got = Vec::new();
+            for step in 0..200 {
+                while let Some(one) = reader.due(f64::from(step) * 0.05 + 0.001).expect("read") {
+                    got.push((step, numbered(&one)));
+                }
+            }
+            got
+        };
+        for from in [0, PCR_WRAP - 270_000, PCR_WRAP - 5] {
+            for hole in [2i64, 4, 6, 3600] {
+                let got = run(&|t| from + t * 9_000 + if t >= 30 { hole * 90_000 } else { 0 }, false);
+                for &(step, n) in &got {
+                    let due = i64::from(n) * 2 + if n >= 30 { hole * 20 } else { 0 };
+                    assert_eq!(i64::from(step), due, "{from} {hole} {n}");
+                }
+                let behind = (80 - hole * 10 - 30).clamp(0, 30);
+                assert_eq!(got.len() as i64, 30 + behind, "{from} {hole}");
+            }
+        }
+        // The step on the last reading there is, and one right behind the
+        // opening at the recording's head.
+        assert_eq!(run(&|t| t * 9_000 + if t >= 30 { 180_000 } else { 0 }, true).last(), Some(&(100, 30)));
+        // One a second and a half.
+        let got = run(&|t| t * 135_000, false);
+        assert_eq!(got, (0..6).map(|n| (n * 30, n as u16)).collect::<Vec<_>>());
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// The clock steps right behind the reading a range opens on: what lies
+    /// behind the step is not the range's.
+    #[test]
+    fn a_step_right_behind_the_opening_is_not_a_flipped_bit() {
+        let at = std::env::temp_dir().join("smartcut-carousel-step-head.ts");
+        let mut out = Vec::new();
+        for tick in 0..100i64 {
+            out.extend_from_slice(&clock_packet(tick * 9_000 + if tick > 50 { 5_400_000 } else { 900_000 }));
+            out.extend_from_slice(&data_packet(tick as u16));
+        }
+        std::fs::write(&at, &out).expect("write the sample");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 50 * 2 * PACKET as i64, skip: 0.0, length: 3.0 };
+        let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+        let got: Vec<u16> = drain(&mut reader, 0.0, 4.0).iter().map(numbered).collect();
+        assert_eq!(got, [50]);
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// A bad read of up to a megabyte behind the packet a range opens on is
+    /// gone past. What comes after it may be early by as long as it was.
+    #[test]
+    fn a_long_bad_read_at_the_opening_is_gone_past() {
+        const EACH: usize = 40;
+        let at = std::env::temp_dir().join("smartcut-carousel-long-head.ts");
+        let mut whole = Vec::new();
+        let mut n = 0u16;
+        for tick in 0..100i64 {
+            whole.extend_from_slice(&clock_packet(tick * 9_000));
+            for _ in 0..EACH {
+                whole.extend_from_slice(&data_packet(n));
+                n += 1;
+            }
+        }
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let open = 20 * (1 + EACH) * PACKET;
+        let span = Span { pos: open as i64, skip: 0.0, length: 6.0 };
+        for hole in [60_000, 66_000, 131_072, 400_000] {
+            let mut bytes = whole.clone();
+            bytes[open + PACKET..open + PACKET + hole].fill(0);
+            std::fs::write(&at, &bytes).expect("write the sample");
+            let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+            let got = drain(&mut reader, 0.0, 7.0);
+            let last = numbered(got.last().expect("carried")) as usize / EACH;
+            let early = hole / ((1 + EACH) * PACKET) + 1;
+            assert!((78..=80 + early).contains(&last), "{hole}: {last}");
+        }
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// A packet sent twice is carried once.
+    #[test]
+    fn a_packet_sent_twice_is_carried_once() {
+        let at = a_recording("smartcut-carousel-twice.ts", 10);
+        let whole = std::fs::read(&at).expect("the sample");
+        let mut bytes = Vec::new();
+        for (i, p) in whole.chunks(PACKET).enumerate() {
+            bytes.extend_from_slice(p);
+            if i % 7 == 1 {
+                bytes.extend_from_slice(p);
+            }
+        }
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 0, skip: 0.0, length: 8.0 };
+        let read = |bytes: &[u8]| {
+            std::fs::write(&at, bytes).expect("write the sample");
+            let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+            drain(&mut reader, 0.0, 9.0)
+        };
+        assert_eq!(read(&bytes), read(&whole));
+        let _ = std::fs::remove_file(&at);
     }
 
     /// A long spell of rain in which every clock reference comes off a packet

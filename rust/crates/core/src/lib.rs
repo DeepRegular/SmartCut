@@ -2401,7 +2401,12 @@ pub fn outline(path: &str) -> Result<Outline> {
 /// editor's question and nobody else's, so nobody else pays a read for it.
 pub fn outline_with_head(path: &str) -> Result<Outline> {
     let (mut o, mut ictx) = outline_of(path)?;
-    o.head = first_picture(&mut ictx, &o.video, o.start_time);
+    // Not a key picture an edit list hides ahead of the first one shown: the
+    // walk's first point stands at that one, where [`assemble`] puts it.
+    let half = o.video.frame_duration() / 2.0;
+    let opens = o.opens.filter(|&at| at > half);
+    o.head = first_picture(&mut ictx, &o.video, o.start_time)
+        .map(|t| opens.filter(|&at| t < at - half).unwrap_or(t));
     Ok(o)
 }
 

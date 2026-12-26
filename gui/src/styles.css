@@ -207,7 +207,7 @@ button.brand:hover, button.brand.open { background: #3a3a3a; border-color: #5c5c
 }
 .modal-body .row { display: flex; align-items: center; gap: 10px; }
 .modal-body select { min-width: 220px; }
-.modal-body p { margin: 0; line-height: 1.6; }
+.modal-body p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .modal-foot {
   display: flex; justify-content: flex-end; gap: 8px;
   padding: 10px 12px; border-top: 1px solid var(--line);
@@ -816,8 +816,10 @@ body.crosswin { padding: 0; }
 #track { width: 100%; display: block; cursor: pointer; }
 /* Below the tabs the canvas is only read -- see `HIT_H`. */
 #track.idle { cursor: default; }
+/* Over the row whatever its height: with the waveform's band on, a fixed
+   distance from the foot laid the picture on the trough. */
 .hover {
-  position: absolute; bottom: 86px; pointer-events: none; z-index: 5;
+  position: absolute; bottom: calc(100% + 2px); pointer-events: none; z-index: 5;
   background: #0b0b0b; border: 1px solid var(--sel);
   box-shadow: 0 6px 18px rgba(0,0,0,.6); padding: 2px;
 }

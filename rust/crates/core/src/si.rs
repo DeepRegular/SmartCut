@@ -180,7 +180,41 @@ fn find_sync(buf: &[u8], stride: usize) -> Option<usize> {
 /// 4096 bytes of noughts, more than twice as far as that looks, and the
 /// readers of the tables gave up there with what they had.
 pub(crate) fn sync_on(buf: &[u8], stride: usize) -> Option<usize> {
-    find_sync(buf, stride).or_else(|| (0..buf.len()).find(|&i| sync_at(buf, i, stride)))
+    find_sync(buf, stride)
+        .or_else(|| (0..buf.len()).find(|&i| sync_at(buf, i, stride)))
+        .map(|at| past_the_stamp(buf, at, stride))
+}
+
+/// Where the packets themselves begin, for a run of 0x47 at `at` that may be
+/// the arrival stamps'.
+fn past_the_stamp(buf: &[u8], at: usize, stride: usize) -> usize {
+    // The first of the four bytes in front of a 192-byte packet holds
+    // the copy permission and the top of the arrival clock, and with
+    // a permission of 01 it reads 0x47 for most of a second at a
+    // time: a run found there is the header's, four bytes early.
+    // The second holds the clock's next eight bits, which stay put
+    // for a couple of milliseconds -- five packets and more of a
+    // broadcast -- and read 0x47 one recording in 256: a run three
+    // bytes early. So of the runs in the four bytes behind the
+    // first, the one that keeps going is the packets', and where
+    // more than one does, the last of them. Only three, four bytes
+    // on, or none: one or two bytes past a packet's sync byte is its
+    // PID, which reads 0x47 in every packet of a stream numbered
+    // 0x?47 -- a run as long as the packets' own, and the later.
+    if stride != M2TS_PACKET {
+        return at;
+    }
+    let held = |at: usize| {
+        (0..64)
+            .take_while(|k| buf.get(at + k * stride) == Some(&0x47))
+            .count()
+    };
+    let best = [0, 3, 4]
+        .into_iter()
+        .filter(|d| sync_at(buf, at + d, stride))
+        .max_by_key(|d| (held(at + d), *d))
+        .unwrap_or(0);
+    at + best
 }
 
 /// Where the packets start and how far apart they are.
@@ -194,36 +228,7 @@ pub(crate) fn framing(buf: &[u8]) -> Option<(usize, usize)> {
     [PACKET, M2TS_PACKET]
         .into_iter()
         .find_map(|stride| find_sync(buf, stride).map(|at| (at, stride)))
-        .map(|(at, stride)| {
-            // The first of the four bytes in front of a 192-byte packet holds
-            // the copy permission and the top of the arrival clock, and with
-            // a permission of 01 it reads 0x47 for most of a second at a
-            // time: a run found there is the header's, four bytes early.
-            // The second holds the clock's next eight bits, which stay put
-            // for a couple of milliseconds -- five packets and more of a
-            // broadcast -- and read 0x47 one recording in 256: a run three
-            // bytes early. So of the runs in the four bytes behind the
-            // first, the one that keeps going is the packets', and where
-            // more than one does, the last of them. Only three, four bytes
-            // on, or none: one or two bytes past a packet's sync byte is its
-            // PID, which reads 0x47 in every packet of a stream numbered
-            // 0x?47 -- a run as long as the packets' own, and the later.
-            if stride == M2TS_PACKET {
-                let held = |at: usize| {
-                    (0..64)
-                        .take_while(|k| buf.get(at + k * stride) == Some(&0x47))
-                        .count()
-                };
-                let best = [0, 3, 4]
-                    .into_iter()
-                    .filter(|d| sync_at(buf, at + d, stride))
-                    .max_by_key(|d| (held(at + d), *d))
-                    .unwrap_or(0);
-                (at + best, stride)
-            } else {
-                (at, stride)
-            }
-        })
+        .map(|(at, stride)| (past_the_stamp(buf, at, stride), stride))
 }
 
 /// [`framing`], past the damage `buf` may open on: a bad read just behind
@@ -233,6 +238,15 @@ pub(crate) fn framing(buf: &[u8]) -> Option<(usize, usize)> {
 pub(crate) fn boundary(buf: &[u8]) -> Option<(usize, usize)> {
     (0..buf.len().min(1 << 16)).step_by(PACKET).find_map(|from| {
         let (at, stride) = framing(&buf[from..])?;
+        Some((from + at, stride))
+    })
+}
+
+/// [`boundary`], as far as `buf` goes: for a range of what is known to be a
+/// transport stream, with more than 64 KB of it unread behind its opening.
+pub(crate) fn boundary_in(buf: &[u8]) -> Option<(usize, usize)> {
+    (0..buf.len()).step_by(1 << 16).find_map(|from| {
+        let (at, stride) = boundary(&buf[from..])?;
         Some((from + at, stride))
     })
 }
@@ -294,6 +308,36 @@ pub(crate) fn pcr_of(p: &[u8]) -> Option<i64> {
         | ((p[9] as i64) << 1)
         | ((p[10] as i64) >> 7);
     Some(base)
+}
+
+/// How far from the last clock reading, either way, a sound one may be and be
+/// taken unasked: a second, where references are a tenth of one apart. One
+/// further off is a hole in the recording, a clock the station set again --
+/// or one flipped bit in a packet the receiver did not mark. See [`flipped`].
+pub(crate) const LEAP: i64 = 90_000;
+
+/// Whether two clock readings are within [`LEAP`] of each other, either way.
+pub(crate) fn within_a_leap(a: i64, b: i64) -> bool {
+    use crate::carousel::on_from;
+    on_from(a, b) <= LEAP || on_from(b, a) <= LEAP
+}
+
+/// Whether a reading over [`LEAP`] from `was`, the last, is a flipped bit
+/// rather than the clock: the one after it is back beside the last. A clock
+/// that really steps does not come back, and is followed at once; only one set
+/// back by hardly more than [`LEAP`] is followed a reading later. Taken for
+/// the clock, one such bit put it hours on, or a wrap on, and ended the data
+/// broadcast for the rest of its range.
+pub(crate) fn flipped(was: i64, next: Option<i64>) -> bool {
+    next.is_some_and(|next| within_a_leap(was, next))
+}
+
+/// The clock reading of a packet on `pid` that the receiver did not mark
+/// damaged.
+pub(crate) fn sound_clock(p: &[u8], pid: u16) -> Option<i64> {
+    (p[0] == 0x47 && p[1] & 0x80 == 0 && pid_of(p) == pid)
+        .then(|| pcr_of(p))
+        .flatten()
 }
 
 /// Take the clock reference out of the packet that carries it.
@@ -363,6 +407,9 @@ fn section_len(sec: &[u8]) -> Option<usize> {
 struct SectionReader {
     buf: Vec<u8>,
     filling: bool,
+    /// The last packet that went on with a section. One may be sent twice
+    /// (ISO 13818-1, 2.4.3.3), and read twice it spoiled the section.
+    went_on: Vec<u8>,
 }
 
 impl SectionReader {
@@ -392,8 +439,12 @@ impl SectionReader {
             };
             self.filling = true;
             data = rest;
-        } else if !self.filling {
+            self.went_on.clear();
+        } else if !self.filling || self.went_on == packet {
             return;
+        } else {
+            self.went_on.clear();
+            self.went_on.extend_from_slice(packet);
         }
         self.buf.extend_from_slice(data);
         self.drain(&mut visit);
@@ -1591,7 +1642,7 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
     let mut buf = vec![0u8; window];
     let n = read_fully(&mut f, &mut buf)?;
     buf.truncate(n);
-    let Some((base, stride)) = boundary(&buf) else {
+    let Some((base, stride)) = boundary_in(&buf) else {
         return Ok(Snapshot::default());
     };
 
@@ -1662,7 +1713,19 @@ pub fn snapshot_at(input: &crate::input::Input, pos: i64, service_id: u16) -> Re
         // Neither a clock nor an opening picture off a packet the receiver
         // marked damaged: what it says is what the reception left of it.
         let damaged = p[1] & 0x80 != 0;
-        if let Some(pcr) = pcr_of(p).filter(|_| !damaged) {
+        // Nor a clock with a bit flipped: the time of day is placed by the one
+        // reading in front of it.
+        let next = || {
+            let packets = (at..(buf.len() + 1).saturating_sub(PACKET)).step_by(stride);
+            packets.into_iter().find_map(|at| sound_clock(&buf[at..at + PACKET], pid))
+        };
+        let clock = pcr_of(p).filter(|&pcr| {
+            !damaged
+                && !clocks
+                    .get(&pid)
+                    .is_some_and(|&was| !within_a_leap(was, pcr) && flipped(was, next()))
+        });
+        if let Some(pcr) = clock {
             clocks.insert(pid, pcr);
             first_clock.get_or_insert(pid);
             if opening.is_some() {
@@ -4313,10 +4376,66 @@ mod tests {
 
     /// Every section `drain` hands over out of these bytes.
     fn drained(bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut r = SectionReader { buf: bytes.to_vec(), filling: true };
+        let mut r = SectionReader { buf: bytes.to_vec(), filling: true, ..Default::default() };
         let mut out = Vec::new();
         r.drain(&mut |sec: &[u8]| out.push(sec.to_vec()));
         out
+    }
+
+    /// A piece of over 64 KB unread behind a range's first packets.
+    #[test]
+    fn a_boundary_is_found_behind_a_long_bad_read() {
+        for (stride, lead) in [(PACKET, 0usize), (M2TS_PACKET, 4)] {
+            let mut buf = Vec::new();
+            for _ in 0..1500 {
+                let mut frame = vec![0u8; stride];
+                frame[lead] = 0x47;
+                buf.extend_from_slice(&frame);
+            }
+            let bad = 1300 * stride;
+            buf[3 * stride..bad].fill(0);
+            assert_eq!(boundary(&buf), None);
+            assert_eq!(boundary_in(&buf), Some((bad + lead, stride)));
+        }
+    }
+
+    /// Nor behind damage: found again off the grid it was on, a run of 0x47
+    /// in the arrival stamps is not the packets.
+    #[test]
+    fn a_boundary_behind_damage_is_not_the_arrival_stamp() {
+        for stamp in [0usize, 1] {
+            let mut buf = vec![0u8; 5000];
+            for _ in 0..40 {
+                let mut frame = [0u8; M2TS_PACKET];
+                frame[stamp] = 0x47;
+                frame[4] = 0x47;
+                buf.extend_from_slice(&frame);
+            }
+            assert_eq!(sync_on(&buf, M2TS_PACKET), Some(5004), "{stamp}");
+        }
+    }
+
+    /// A packet in the middle of a section sent twice, as the standard lets
+    /// any be, leaves the section whole.
+    #[test]
+    fn a_packet_sent_twice_does_not_spoil_its_section() {
+        let len = 400usize;
+        let mut sec = vec![0x4E, 0xB0 | ((len - 3) >> 8) as u8, (len - 3) as u8];
+        sec.extend((3..len - 4).map(|i| i as u8));
+        let crc = crc32(&sec);
+        sec.extend_from_slice(&crc.to_be_bytes());
+        let mut body = vec![0u8];
+        body.extend_from_slice(&sec);
+        let mut reader = SectionReader::default();
+        let mut got = Vec::new();
+        for (k, part) in body.chunks(PACKET - 4).enumerate() {
+            let mut p = [0xFFu8; PACKET];
+            p[..4].copy_from_slice(&[0x47, if k == 0 { 0x40 } else { 0 }, 0x12, 0x10 | k as u8]);
+            p[4..4 + part.len()].copy_from_slice(part);
+            reader.feed(&p, |s| got.push(s.to_vec()));
+            reader.feed(&p, |s| got.push(s.to_vec()));
+        }
+        assert_eq!(got, [sec]);
     }
 
     #[test]
@@ -5825,11 +5944,20 @@ mod tests {
         let at = std::env::temp_dir().join("smartcut-clock-after.ts");
         std::fs::write(&at, &out).expect("write the sample");
         let input = crate::input::Input::plain(&at.to_string_lossy());
-        let snap = snapshot_at(&input, 0, 1).expect("a reading");
+        let after = || {
+            let snap = snapshot_at(&input, 0, 1).expect("a reading");
+            assert!(snap.tot.is_some());
+            snap.clock_after.expect("a picture and a clock to read it by")
+        };
+        assert!((after() - 1.4).abs() < 1e-3, "{}", after());
+        // Nor hours out for one flipped bit in the reading in front of it.
+        for bit in 0..33 {
+            let mut flipped = out.clone();
+            flipped[25 * PACKET + 6 + bit / 8] ^= 0x80 >> (bit % 8);
+            std::fs::write(&at, &flipped).expect("write the sample");
+            assert!((after() - 1.4).abs() < 1.0, "{bit}: {}", after());
+        }
         let _ = std::fs::remove_file(&at);
-        assert!(snap.tot.is_some());
-        let after = snap.clock_after.expect("a picture and a clock to read it by");
-        assert!((after - 1.4).abs() < 1e-3, "{after}");
     }
 
     #[test]

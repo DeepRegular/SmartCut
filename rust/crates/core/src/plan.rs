@@ -291,7 +291,19 @@ fn coarse_tick(video: &VideoInfo) -> Option<f64> {
 /// tenths of a second are read, once a recording, and decide it: on a
 /// millisecond every one, and off the rate by more than the container's own
 /// clock would put them.
+///
+/// And at the rate they come at, as the declared one, where the average is
+/// not it: see [`rate_the_pictures_keep`].
 pub(crate) fn on_its_own_clock(src: &crate::Source) -> std::borrow::Cow<'_, VideoInfo> {
+    let video = on_the_clock_kept(src);
+    match rate_the_pictures_keep(src, &video) {
+        Some(rate) => std::borrow::Cow::Owned(VideoInfo { base_rate: rate, ..video.into_owned() }),
+        None => video,
+    }
+}
+
+/// [`on_its_own_clock`], the clock alone.
+fn on_the_clock_kept(src: &crate::Source) -> std::borrow::Cow<'_, VideoInfo> {
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -446,31 +458,157 @@ fn phase_near(points: &[AccessPoint], t: f64) -> f64 {
 /// only most of them: two entry points close together are a whole number of
 /// either apart, and an encoder that puts one at every change of scene has as
 /// many of those as of the long ones that tell the two.
+///
+/// Where the recording declares its average as well, [`on_its_own_clock`] has
+/// put the rate its pictures were found to come at in its place.
 fn pictures_apart(video: &VideoInfo, points: &[AccessPoint], tick: f64) -> f64 {
     let fd = video.frame_duration();
     let declared = 1.0 / video.base_rate;
-    if video.variable_rate
-        || video.pulldown
-        || !(declared.is_finite() && declared < fd && declared > fd * 0.9)
-    {
-        return fd;
-    }
-    let on = |step: f64| {
-        points
-            .windows(2)
-            .filter(|w| {
-                let gap = w[1].time - w[0].time;
-                (gap - (gap / step).round() * step).abs() < 1.1 * tick
-            })
-            .count()
+    let stands = || {
+        let average = points_on(points, fd, tick);
+        stand_on(points, declared, tick).is_some_and(|n| n > average)
     };
-    let gaps = points.len().saturating_sub(1);
-    let stand = on(declared);
-    if stand * 3 >= gaps * 2 && stand > on(fd) {
+    if !video.variable_rate && !video.pulldown && finer(declared, fd) && stands() {
         declared
     } else {
         fd
     }
+}
+
+/// Whether pictures `step` apart come closer than `fd`, and not as the fields
+/// of its frames do.
+fn finer(step: f64, fd: f64) -> bool {
+    step.is_finite() && fd.is_finite() && step < fd && step > fd * 0.51
+}
+
+/// How many of the gaps between entry points are whole numbers of `step`.
+fn points_on(points: &[AccessPoint], step: f64, tick: f64) -> usize {
+    let on = |w: &&[AccessPoint]| {
+        let gap = w[1].time - w[0].time;
+        (gap - (gap / step).round() * step).abs() < 1.1 * tick
+    };
+    points.windows(2).filter(on).count()
+}
+
+/// [`points_on`], where that is two in three of them or more.
+fn stand_on(points: &[AccessPoint], step: f64, tick: f64) -> Option<usize> {
+    let gaps = points.len().saturating_sub(1);
+    Some(points_on(points, step, tick)).filter(|&n| n > 0 && n * 3 >= gaps * 2)
+}
+
+/// The rate the pictures of a recording at a constant one come at, where its
+/// average is under it and nothing declares it: 0 where they come at none
+/// that [`pictures_apart`] may use. `None` where there is nothing to say,
+/// which is nearly everywhere: on a fine clock, on an average every entry
+/// point stands on, beside a declared rate that is the pictures' own.
+///
+/// **A remux of an MP4 with a gap in it into Matroska or .flv declares its
+/// average**, and nothing of the rate its pictures come at is left but where
+/// they stand. So the rates recordings are made at are asked of the entry
+/// points in the same way as a declared one is, **and then of the pictures**:
+/// an entry point every second stands on 24, 25 and 30 alike, and on 15 where
+/// the pictures come ten a second. The first half a second of them says which
+/// it is, or that it is none of those.
+fn rate_the_pictures_keep(src: &crate::Source, video: &VideoInfo) -> Option<f64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let fd = video.frame_duration();
+    let tick = coarse_tick(video)?;
+    let points = &src.points;
+    // One gap is a whole number of some rate's frames by chance too often.
+    // And where the pictures come at no rate, the declared one is what
+    // [`on_the_varying_pictures`] goes by.
+    if video.pulldown || video.variable_rate || points.len() < 3 {
+        return None;
+    }
+    let average = points_on(points, fd, tick);
+    let declared = 1.0 / video.base_rate;
+    let stands = |step: f64| finer(step, fd) && stand_on(points, step, tick).is_some_and(|n| n > average);
+    if average + 1 == points.len() || (declared > fd * 0.9 && stands(declared)) {
+        return None;
+    }
+    let usual = USUAL_RATES.iter().map(|(n, d)| d / n);
+    let mut steps: Vec<f64> = usual.chain([declared]).filter(|&s| stands(s)).collect();
+    if steps.is_empty() {
+        return None;
+    }
+    // And the average, where most of them stand on it: one gap a splice left
+    // a tick or two short fits the rate next to it, 30 beside 29.97, and is
+    // all that speaks for that one.
+    steps.extend(stand_on(points, fd, tick).map(|_| fd));
+    type Key = (String, u64);
+    static SEEN: OnceLock<Mutex<HashMap<Key, f64>>> = OnceLock::new();
+    let key: Key = (src.input.url.clone(), walked_as(src));
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(known) = seen.lock().ok().and_then(|s| s.get(&key).copied()) {
+        return Some(known);
+    }
+    // Not kept where the pictures could not be read: that may pass.
+    let first = points[0].time;
+    let Some(starts) = picture_starts(src, first, first + (12.5 * fd).max(0.5)) else {
+        return Some(0.0);
+    };
+    let step = step_of(&starts, &steps, points, tick).filter(|&step| step < fd);
+    let found = step.map_or(0.0, |step| 1.0 / step);
+    if let Ok(mut seen) = seen.lock() {
+        seen.insert(key, found);
+    }
+    Some(found)
+}
+
+/// Which of `steps` the pictures that begin at `starts` come at, if one: the
+/// usual gap between them, measured over all of those, and of two as near as
+/// 29.97 and 30 the one the entry points do not run away from: what each was
+/// rounded by is gone from the sum of the gaps, and what the rate is out by
+/// is not.
+fn step_of(starts: &[f64], steps: &[f64], points: &[AccessPoint], tick: f64) -> Option<f64> {
+    let gaps: Vec<f64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+    let mut sorted = gaps.clone();
+    sorted.sort_by(f64::total_cmp);
+    let middle = *sorted.get(sorted.len() / 2)?;
+    let near: Vec<f64> = gaps.iter().copied().filter(|g| (g - middle).abs() < 1.6 * tick).collect();
+    if near.len() * 3 < gaps.len() * 2 {
+        return None;
+    }
+    let apart = near.iter().sum::<f64>() / near.len() as f64;
+    // What the first and the last were rounded by, over all of them.
+    let slack = (tick / near.len() as f64).max(apart * 5e-3);
+    let off = |step: f64| -> f64 {
+        let gaps = points.windows(2).map(|w| w[1].time - w[0].time);
+        let over = gaps.map(|gap| gap - (gap / step).round() * step);
+        over.filter(|over| over.abs() < 1.1 * tick).sum::<f64>().abs()
+    };
+    let likely = steps.iter().copied().filter(|s| (s - apart).abs() <= slack);
+    likely.min_by(|&a, &b| off(a).total_cmp(&off(b)))
+}
+
+/// The rates recordings are made at, slowest first.
+const USUAL_RATES: [(f64, f64); 14] = [
+    (15.0, 1.0),
+    (20.0, 1.0),
+    (24000.0, 1001.0),
+    (24.0, 1.0),
+    (25.0, 1.0),
+    (30000.0, 1001.0),
+    (30.0, 1.0),
+    (48.0, 1.0),
+    (50.0, 1.0),
+    (60000.0, 1001.0),
+    (60.0, 1.0),
+    (100.0, 1.0),
+    (120000.0, 1001.0),
+    (120.0, 1.0),
+];
+
+/// How far apart the pictures come, in seconds, on a recording at a constant
+/// rate whose clock is a coarse one, where that is not a frame of the average
+/// it states: see [`pictures_apart`]. For the window, whose cut ends a picture
+/// past the last one it takes, and for the clock an output is written on.
+/// `None` everywhere else, where the average is as good.
+pub fn picture_step(src: &crate::Source) -> Option<f64> {
+    let video = &on_its_own_clock(src);
+    let step = pictures_apart(video, &src.points, coarse_tick(video)?);
+    (step < video.frame_duration()).then_some(step)
 }
 
 /// The ranges, with every bound that sits on a picture moved to just ahead
@@ -751,12 +889,57 @@ fn fields_of_one(first: Option<f64>, at: Option<f64>, fd: f64) -> bool {
     }
 }
 
+/// Which of the pictures read, `coded` in decode order with whether each came
+/// as a field, are the second field of a frame.
+///
+/// By [`fields_of_one`], and then again where that cannot tell: the B pictures
+/// of a run come one after another, so where the **first** field of one was
+/// lost the second is half a frame before the next picture's first, as a pair
+/// is. Read as one, every B picture up to the next reference began on its
+/// second field, and the one after the damage was not there to be found.
+/// The fields that follow one another by half a frame are an odd number then;
+/// and they begin half a frame out of step with the frames beside them, which
+/// tells it from a run whose last field was lost. Not asked of the last run,
+/// which the read may have ended in the middle of, nor where the frames
+/// beside it are not in step themselves: film holds every other picture for
+/// three fields.
+fn second_fields(coded: &[(f64, bool)], fd: f64) -> Vec<bool> {
+    let mut second = vec![false; coded.len()];
+    // Where each run begins, and how many fields it has.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, &(t, field)) in coded.iter().enumerate().filter(|(_, c)| c.1) {
+        let before = i.checked_sub(1).filter(|&j| coded[j].1).map(|j| (j, coded[j].0));
+        second[i] = field && before.is_some_and(|(j, b)| !second[j] && fields_of_one(Some(b), Some(t), fd));
+        match runs.last_mut() {
+            Some(run) if before.is_some_and(|(_, b)| t > b && fields_of_one(Some(b), Some(t), fd)) => run.1 += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    let whole = |run: &&(usize, usize)| run.1.is_multiple_of(2);
+    for (k, &(from, long)) in runs.iter().enumerate() {
+        if long < 3 || long.is_multiple_of(2) || k + 1 == runs.len() || second[from] {
+            continue;
+        }
+        let out_of_step = |run: &(usize, usize)| {
+            let frames = (coded[from].0 - coded[run.0].0) / fd;
+            (frames - frames.floor() - 0.5).abs() < 0.2
+        };
+        let beside = [runs[..k].iter().rev().find(whole), runs[k + 1..].iter().find(whole)];
+        if beside.iter().any(Option::is_some) && beside.into_iter().flatten().all(out_of_step) {
+            for (n, second) in second[from..from + long].iter_mut().enumerate() {
+                *second = n > 0 && n.is_multiple_of(2);
+            }
+        }
+    }
+    second
+}
+
 /// The stored times of the pictures that begin between `lo` and `hi`, read
 /// off the recording's packets, in order. Empty where none does, or where one
 /// has no time to say so by (a DVD's); `None` where the recording could not
 /// be read just now, which may pass, and which is not remembered as the
 /// other two are ([`plan_range_on`]).
-fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
+pub(crate) fn picture_starts(src: &crate::Source, lo: f64, hi: f64) -> Option<Vec<f64>> {
     picture_starts_hearing(src, lo, hi, None)
 }
 
@@ -830,6 +1013,8 @@ fn picture_starts_hearing(
     // sound a frame late. Only where one is met is anything more read: see
     // below.
     let mut read: Vec<(f64, Option<f64>, bool)> = Vec::new();
+    // Whether each came as a field: see [`second_fields`].
+    let mut coded: Vec<(f64, bool)> = Vec::new();
     let mut stray_met = false;
     let mut past_stop = crate::index::PastStop::default();
     let mut reading = ictx.read_packets();
@@ -840,6 +1025,7 @@ fn picture_starts_hearing(
             }
             continue;
         }
+        let mut in_a_field = false;
         if !opened {
             if !packet.is_key() {
                 // **Not read on past `hi` waiting for a key picture,** by
@@ -889,6 +1075,7 @@ fn picture_starts_hearing(
             let field = packet.data().is_some_and(|d| {
                 crate::bitstream::is_field_picture(d, codec, framing, shape.as_ref())
             });
+            in_a_field = field;
             let at = packet.pts().map(|p| p as f64 * tb - src.start_time);
             let second = field && half_open.is_some_and(|first| fields_of_one(first, at, fd));
             half_open = (field && !second).then_some(at);
@@ -923,6 +1110,7 @@ fn picture_starts_hearing(
         if second_half {
             if let Some(t) = pts {
                 read.push((t, dts, false));
+                coded.push((t, true));
             }
             continue;
         }
@@ -937,6 +1125,14 @@ fn picture_starts_hearing(
         };
         stray_met |= read.last().is_some_and(|&(before, _, _)| crate::index::far_from(t, before));
         read.push((t, dts, true));
+        coded.push((t, in_a_field));
+    }
+    // Asked again with what came after each. Not where a time is damage: a
+    // field with one is out of step with its own frame.
+    if !stray_met {
+        for (picture, second) in read.iter_mut().zip(second_fields(&coded, fd)) {
+            picture.2 = !second;
+        }
     }
     // What a picture met here is judged by: the pictures decoded after it,
     // as many as the walk asks of (or the end of the recording), bounded by
@@ -1037,10 +1233,15 @@ pub(crate) fn picture_on_screen(src: &crate::Source, t: f64) -> Option<f64> {
     if !(fd.is_finite() && fd > 0.0) || !t.is_finite() {
         return None;
     }
+    shown_at(video, &picture_starts(src, t - 2.0 * fd, t + fd)?, t)
+}
+
+/// [`picture_on_screen`] among the pictures read round `t`.
+fn shown_at(video: &VideoInfo, starts: &[f64], t: f64) -> Option<f64> {
+    let fd = video.frame_duration();
     // A bound already on a picture -- two ticks ahead of it on a coarse
     // clock -- is that picture's.
     let ahead = (3.0 * video.time_base).min(fd / 3.0).max(fd * 1e-3);
-    let starts = picture_starts(src, t - 2.0 * fd, t + fd)?;
     let on = starts.iter().rev().find(|&&p| p <= t + ahead)?;
     // A picture is shown for three fields at the most; one further back
     // than that is not the one on screen, whatever was read.
@@ -1059,6 +1260,11 @@ pub(crate) fn picture_after(src: &crate::Source, t: f64, slack: f64) -> Option<f
     if !(fd.is_finite() && fd > 0.0) || !t.is_finite() {
         return None;
     }
+    first_after(video, &picture_starts(src, t - fd, reach_after(fd, t))?, t, slack)
+}
+
+/// How far past `t` [`picture_after`] looks.
+fn reach_after(fd: f64, t: f64) -> f64 {
     // **Two frames, with room for the clock.** A recorder's 1080i of a film
     // (PAFF) holds a picture for two whole frames every few pictures, and
     // the picture after one that a crossing ended on the first frame of is
@@ -1069,10 +1275,46 @@ pub(crate) fn picture_after(src: &crate::Source, t: f64, slack: f64) -> Option<f
     // and 71). A quarter of a frame more holds a coarse clock's rounding and
     // still stops short of the next picture of one held longer, which is
     // left to the caller's arithmetic, as it was.
-    let reach = t + 2.25 * fd;
-    let starts = picture_starts(src, t - fd, reach)?;
+    t + 2.25 * fd
+}
+
+/// [`picture_after`] among the pictures read round `t`.
+fn first_after(video: &VideoInfo, starts: &[f64], t: f64, slack: f64) -> Option<f64> {
     let next = starts.iter().find(|&&p| p > t + slack)?;
-    (*next <= reach).then(|| as_a_bound(video, *next))
+    (*next <= reach_after(video.frame_duration(), t)).then(|| as_a_bound(video, *next))
+}
+
+/// [`picture_on_screen`] at `on` and [`picture_after`] of `t` and `slack`, in
+/// that order, for an `on` at `t` or up to a frame before it. Each what the
+/// other two answer, and off one read of the recording where one serves both.
+///
+/// It does where both would read from the same entry point, which is nearly
+/// everywhere. Within two frames after one they may not, and then each is
+/// read by itself: from further back, what is met on the way can change what
+/// is said of the pictures near `t`.
+pub(crate) fn picture_on_and_after(
+    src: &crate::Source,
+    on: f64,
+    t: f64,
+    slack: f64,
+) -> (Option<f64>, Option<f64>) {
+    let video = &src.video;
+    let fd = video.frame_duration();
+    let entry = |t: f64| crate::index::entry_before(&src.points, t, 1e-6).map(|p| p.time);
+    let (first, second) = (on - 2.0 * fd, t - fd);
+    let one = fd.is_finite()
+        && fd > 0.0
+        && t.is_finite()
+        && on <= t
+        && on >= t - fd
+        && entry(first) == entry(second);
+    if !one {
+        return (picture_on_screen(src, on), picture_after(src, t, slack));
+    }
+    let Some(starts) = picture_starts(src, first, reach_after(fd, t)) else {
+        return (None, None);
+    };
+    (shown_at(video, &starts, on), first_after(video, &starts, t, slack))
 }
 
 /// `cuts` with each that ends in a dropout, on a recording that keeps to a
@@ -1134,11 +1376,11 @@ fn picture_over_a_hole(src: &crate::Source, a: f64, b: f64, fd: f64, slack: f64)
     if to - b <= slack {
         return None;
     }
-    let mut sound = Sound {
-        b: b - slack,
-        fd,
-        tracks: src.audios.iter().map(Track::of).collect(),
+    let hearing = |from: f64| {
+        let tracks = src.audios.iter().map(Track::of).collect();
+        Sound { b: b - slack, fd, from, tracks }
     };
+    let mut sound = hearing(from);
     let starts = picture_starts_hearing(src, from - slack, to + slack, Some(&mut sound))?;
     let (up, next) = around(&starts, b - slack)?;
     // A picture with a repeated field is up for a frame and a half.
@@ -1147,8 +1389,55 @@ fn picture_over_a_hole(src: &crate::Source, a: f64, b: f64, fd: f64, slack: f64)
     if !hole || up < a - slack || seam {
         return None;
     }
-    let entered = (after > 1).then_some(from);
-    (sound.stretch(&starts).is_none() || sound.stops(up + fd, next, entered)).then_some(next)
+    if sound.stretch(&starts).is_none() {
+        return Some(next);
+    }
+    // An entry point close before the stretch is past where the sound may have
+    // stopped: with GOPs of a quarter of a second, a break that began just
+    // before the entry point was not in what was read, and the stretch was
+    // taken for a still. Only here, at a long stretch, is it read again from
+    // ahead of where a break that counts can begin, by the measure it is
+    // judged by ([`breaks_from`]): with less read for a stretch of five
+    // seconds, it was a still or a dropout by where the entry points lay. And
+    // once more from further back ([`SOUND_LOST`]) where even there nothing
+    // was heard before the middle of the stretch: that is sound that had
+    // stopped long before, or that only begins, and what begins is kept.
+    let (lo, half) = (up + fd, (next - up - fd) / 2.0);
+    let near = lo - breaks_from(lo, next) + GATHERED;
+    let mut place = after - 1;
+    for further in [Some(near), Some(SOUND_LOST), None] {
+        // Not heard again, there is nothing to tell by.
+        if !sound.heard().any(|at| at >= next) {
+            return None;
+        }
+        if sound.stops(lo, next) {
+            return Some(next);
+        }
+        let back = heard_from(&src.points, &src.joins, up, lo - further?, slack);
+        let lost = further == Some(SOUND_LOST);
+        if back >= place || (lost && sound.heard().any(|at| at < lo + half)) {
+            continue;
+        }
+        place = back;
+        sound = hearing(src.points[place].time);
+        // A picture with no time ends the read, and what was heard with it:
+        // nothing says the sound stopped, then.
+        picture_starts_hearing(src, sound.from - slack, to + slack, Some(&mut sound))?;
+    }
+    None
+}
+
+/// The last entry point at or before `since`, by its place among `points`,
+/// but none behind the first one the recording has before the stretch the
+/// picture up through which began at `up`.
+///
+/// That is, not across a recorder's seam. The sound is not known to have run
+/// up to the first entry point after one, as it is not at the recording's
+/// own: a track that begins a second late there has lost nothing.
+fn heard_from(points: &[AccessPoint], joins: &[Seam], up: f64, since: f64, slack: f64) -> usize {
+    let joined = joins.iter().rev().find(|s| s.ends.min(s.time) <= up).map(|s| s.time);
+    let opens = joined.map_or(0, |at| points.partition_point(|p| p.time < at - slack));
+    points.partition_point(|p| p.time <= since).saturating_sub(1).max(opens)
 }
 
 /// The longest stretch with no picture taken for a dropout by its length
@@ -1164,10 +1453,23 @@ const SHORT_STRETCH: f64 = 0.2;
 /// second the sound of the stretch itself was there but for a tenth or two.
 const SOUND_BEHIND: f64 = 1.0;
 
+/// How long before a stretch with no pictures sound that is not there is
+/// looked for: lost for longer than that, it is no longer told from a track
+/// that begins.
+const SOUND_LOST: f64 = 10.0;
+
 /// How far the first sound met can be past the entry point a read began at
 /// with none of it lost: a multiplexer gathers a low-rate track's frames into
 /// packets of up to a third of a second.
 const GATHERED: f64 = 0.35;
+
+/// The earliest a break in the sound beside the stretch `lo`..`hi` can begin
+/// and still be the stretch's own: as one as long as the stretch does that
+/// ends [`SOUND_BEHIND`] before it, but no further back than [`SOUND_LOST`].
+/// What [`Sound::stops`] judges by, and what is read for it.
+fn breaks_from(lo: f64, hi: f64) -> f64 {
+    lo - (SOUND_BEHIND + hi - lo).min(SOUND_LOST)
+}
 
 /// The pictures of `starts`, in order, either side of `b`.
 fn around(starts: &[f64], b: f64) -> Option<(f64, f64)> {
@@ -1180,6 +1482,10 @@ fn around(starts: &[f64], b: f64) -> Option<(f64, f64)> {
 struct Sound {
     b: f64,
     fd: f64,
+    /// The entry point the read began at. A track's last packets before a
+    /// pause can be sent when it resumes: with nothing read of the time
+    /// between, they say nothing of what the others sent there.
+    from: f64,
     tracks: Vec<Track>,
 }
 
@@ -1196,52 +1502,28 @@ impl Track {
         Track { stream: audio.stream_index, tb: audio.time_base, at: Vec::new(), lasts: Vec::new() }
     }
 
-    /// Whether the sound stopped at the stretch `lo`..`hi`, for half as long
-    /// or more and by more than one frame lost; `None` of a track that has no
-    /// sound on both sides to tell by -- one that ended before, or had not
-    /// begun. `entered` is the entry point the read began at, where that is
-    /// not the recording's first.
-    ///
-    /// By the times the packets are stamped with, so a packet that arrives
-    /// late is no hole and a silent programme, sent like any other, is none
-    /// either. And by the longest hole, not by all of them together: a codec
-    /// that sends nothing in a silence (Opus with DTX) leaves one of under
-    /// half a second after another.
-    fn stops(&self, lo: f64, hi: f64, entered: Option<f64>) -> Option<bool> {
-        let mut at = self.at.clone();
-        at.sort_by(f64::total_cmp);
-        let (first, last) = (*at.first()?, *at.last()?);
-        if last < hi {
-            return None;
-        }
-        let long = |from: f64, to: f64| {
-            to > lo - SOUND_BEHIND && from < hi && to - from >= (hi - lo) / 2.0
-        };
-        // None since the entry point: where it stopped was not read.
-        if let Some(from) = entered.filter(|from| first - from > GATHERED) {
-            return Some(long(from, first));
-        }
-        if first >= hi {
-            return None;
-        }
-        // The usual packet. Not each one's own length: an .mp4 has the one
-        // before a hole last as long as the hole.
+    /// How long its usual packet lasts. Not each one's own length: an .mp4 has
+    /// the one before a hole last as long as the hole.
+    fn frame(&self) -> f64 {
         let middle = |mut of: Vec<f64>| {
             of.retain(|&d| d > 0.0);
             of.sort_by(f64::total_cmp);
             of.get(of.len().saturating_sub(1) / 2).copied()
         };
-        let steps = middle(at.windows(2).map(|w| w[1] - w[0]).collect())?;
-        let frame = middle(self.lasts.clone()).map_or(steps, |l| l.min(steps));
-        Some(at.windows(2).any(|w| w[1] - w[0] > 2.6 * frame && long(w[0] + frame, w[1])))
+        let mut at = self.at.clone();
+        at.sort_by(f64::total_cmp);
+        let steps = middle(at.windows(2).map(|w| w[1] - w[0]).collect());
+        let lasts = middle(self.lasts.clone());
+        steps.into_iter().chain(lasts).reduce(f64::min).unwrap_or(0.0)
     }
 }
 
 impl Sound {
     fn take(&mut self, stream: usize, packet: &ffmpeg_next::Packet, start: f64) {
         let Some(track) = self.tracks.iter_mut().find(|t| t.stream == stream) else { return };
-        if let Some(pts) = packet.pts() {
-            track.at.push(pts as f64 * track.tb - start);
+        let at = packet.pts().map(|pts| pts as f64 * track.tb - start);
+        if let Some(at) = at.filter(|&at| at >= self.from) {
+            track.at.push(at);
             track.lasts.push(packet.duration() as f64 * track.tb);
         }
     }
@@ -1259,11 +1541,56 @@ impl Sound {
         self.tracks.iter().all(|track| track.at.iter().filter(|&&at| at >= t).count() >= 4)
     }
 
-    /// Whether every track that can tell ([`Track::stops`]) stopped at the
-    /// stretch `lo`..`hi`, and one can.
-    fn stops(&self, lo: f64, hi: f64, entered: Option<f64>) -> bool {
-        let mut told = self.tracks.iter().filter_map(|t| t.stops(lo, hi, entered)).peekable();
-        told.peek().is_some() && told.all(|stopped| stopped)
+    /// When each packet of it that was met begins, by track.
+    fn heard(&self) -> impl Iterator<Item = f64> + '_ {
+        self.tracks.iter().flat_map(|t| t.at.iter().copied())
+    }
+
+    /// Whether the sound stopped at the stretch `lo`..`hi`: whether there is a
+    /// time **no track** was heard in, half as long as the stretch or more and
+    /// more than one frame, that ends [`SOUND_BEHIND`] before the stretch at
+    /// the earliest. One longer than the stretch may not begin earlier than one
+    /// as long as it could ([`breaks_from`]), unless it takes in half of the
+    /// stretch: sound gone for five seconds and back before a still is another
+    /// loss, and the still's own is whole.
+    ///
+    /// Of all the tracks together: a second one that runs on has its sound
+    /// whole, and a broadcast that goes from one to the other at a commercial
+    /// sends every second of it. And only where a track was heard on both
+    /// sides: sound that begins there, or ends, did not break off, nor did one
+    /// track that ends where another begins, whose last packets FFmpeg writes
+    /// at the end of a `.ts`.
+    ///
+    /// By the times the packets are stamped with, so a packet that arrives
+    /// late is no hole and a silent programme, sent like any other, is none
+    /// either. And by the longest hole, not by all of them together: a codec
+    /// that sends nothing in a silence (Opus with DTX) leaves one of under
+    /// half a second after another.
+    fn stops(&self, lo: f64, hi: f64) -> bool {
+        let packets = |t: &Track| {
+            let frame = t.frame();
+            t.at.iter().map(|&at| (at, frame)).collect::<Vec<_>>()
+        };
+        let mut heard: Vec<(f64, f64)> = self.tracks.iter().flat_map(packets).collect();
+        heard.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut from, mut spare) = (f64::INFINITY, 0.0);
+        let resumed = |from: f64, to: f64| {
+            let both = |t: &Track| t.at.iter().any(|&at| at < from) && t.at.iter().any(|&at| at >= to);
+            self.tracks.iter().any(both)
+        };
+        heard.iter().any(|&(at, frame)| {
+            let (gap, half) = (at - from, (hi - lo) / 2.0);
+            let there = at.min(hi) - from.max(lo) >= half;
+            let beside = gap >= half
+                && from < hi
+                && at > lo - SOUND_BEHIND
+                && from > breaks_from(lo, hi);
+            let broke = gap > 1.6 * spare && (there || beside) && resumed(from, at);
+            if from.is_infinite() || at + frame > from {
+                (from, spare) = (at + frame, frame);
+            }
+            broke
+        })
     }
 }
 
@@ -2321,42 +2648,78 @@ mod tests {
                 .collect();
             Track { stream: 1, tb: 1.0, lasts: vec![frame; at.len()], at }
         };
+        let sound = |tracks| Sound { b: 12.1, fd: 0.04, from: 10.0, tracks };
         let (lo, hi) = (12.0, 12.6);
-        let stops = |out: &[(f64, f64)]| track(out).stops(lo, hi, Some(10.0));
+        let stops = |out: &[(f64, f64)]| sound(vec![track(out)]).stops(lo, hi);
         // Whole, with one frame lost, with a hole far shorter than the stretch.
-        assert_eq!(stops(&[]), Some(false));
-        assert_eq!(stops(&[(12.2, 12.22)]), Some(false));
-        assert_eq!(stops(&[(12.1, 12.3)]), Some(false));
+        assert!(!stops(&[]));
+        assert!(!stops(&[(12.2, 12.22)]));
+        assert!(!stops(&[(12.1, 12.3)]));
         // Sent with it, a little before it, all of it before; long before.
-        assert_eq!(stops(&[(12.0, 12.6)]), Some(true));
-        assert_eq!(stops(&[(11.6, 12.15)]), Some(true));
-        assert_eq!(stops(&[(11.3, 11.9)]), Some(true));
-        assert_eq!(stops(&[(10.2, 10.8)]), Some(false));
-        assert_eq!(stops(&[(12.7, 13.3)]), Some(false));
+        assert!(stops(&[(12.0, 12.6)]));
+        assert!(stops(&[(11.6, 12.15)]));
+        assert!(stops(&[(11.3, 11.9)]));
+        assert!(!stops(&[(10.2, 10.8)]));
+        assert!(!stops(&[(12.7, 13.3)]));
+        // One far longer, over before it, and on into it.
+        assert!(!stops(&[(10.3, 11.8)]));
+        assert!(!stops(&[(10.3, 12.2)]));
+        assert!(stops(&[(10.3, 12.4)]));
+        // Whether it counts, and what is read for it, by one measure.
+        assert!((breaks_from(lo, hi) - 10.4).abs() < 1e-9);
+        assert!((breaks_from(12.0, 17.0) - 6.0).abs() < 1e-9);
+        assert!((breaks_from(100.0, 160.0) - 90.0).abs() < 1e-9);
         // One that sends nothing in a silence.
         let dtx: Vec<_> = (0..20).map(|n| (10.05 + 0.4 * n as f64, 10.41 + 0.4 * n as f64)).collect();
-        assert_eq!(track(&dtx).stops(11.0, 19.0, Some(10.0)), Some(false));
+        assert!(!sound(vec![track(&dtx)]).stops(11.0, 19.0));
         // An .mp4's packet before the hole, as long as the hole.
         let mut held = track(&[(12.0, 12.6)]);
         held.lasts[93] = 0.6;
-        assert_eq!(held.stops(lo, hi, Some(10.0)), Some(true));
-        // Ended before; not begun, from the recording's first entry point on
-        // and from a later one, where it may have been lost.
-        assert_eq!(stops(&[(11.0, 30.0)]), None);
-        assert_eq!(track(&[(0.0, 13.0)]).stops(lo, hi, None), None);
-        assert_eq!(track(&[(0.0, 12.5)]).stops(lo, hi, Some(11.9)), Some(true));
-        assert_eq!(track(&[(0.0, 12.1)]).stops(lo, hi, Some(11.9)), Some(false));
-        // Every track that can tell has to say so, and one has to.
-        let sound = |tracks| Sound { b: 12.1, fd: 0.04, tracks };
+        assert!(sound(vec![held]).stops(lo, hi));
+        // One that ends there, or begins: before it, in it or with its end.
+        assert!(!stops(&[(11.0, 30.0)]));
+        for begins in [11.5, 12.3, 12.6] {
+            assert!(!stops(&[(0.0, begins)]));
+        }
+        // Two tracks: lost together, a third that ended before; one lost.
         let hole = || track(&[(11.7, 12.3)]);
-        assert!(sound(vec![hole(), hole(), track(&[(11.0, 30.0)])]).stops(lo, hi, Some(10.0)));
-        assert!(!sound(vec![hole(), track(&[])]).stops(lo, hi, Some(10.0)));
-        assert!(!sound(vec![]).stops(lo, hi, Some(10.0)));
+        assert!(sound(vec![hole(), hole(), track(&[(11.0, 30.0)])]).stops(lo, hi));
+        assert!(!sound(vec![hole(), track(&[])]).stops(lo, hi));
+        assert!(!sound(vec![]).stops(lo, hi));
+        // From one track to another just before it, there and back too, and
+        // where the second one was lost with the first.
+        let (to, by) = (track(&[(0.0, 11.7)]), track(&[(11.7, 30.0)]));
+        assert!(!sound(vec![to, by]).stops(lo, hi));
+        // The last of the first one's packets not met.
+        let (to, by) = (track(&[(0.0, 11.7)]), track(&[(11.3, 30.0)]));
+        assert!(!sound(vec![to, by]).stops(lo, hi));
+        let (to, by) = (track(&[(10.8, 11.7)]), track(&[(0.0, 10.8), (11.7, 30.0)]));
+        assert!(!sound(vec![to, by]).stops(lo, hi));
+        assert!(sound(vec![track(&[(11.0, 12.3)]), track(&[(0.0, 12.3)])]).stops(lo, hi));
         // Length alone: six pictures missing at 29.97, and seven.
         let fd = 1001.0 / 30000.0;
-        let sound = Sound { b: 5.0 + fd, fd, tracks: Vec::new() };
+        let sound = Sound { b: 5.0 + fd, fd, from: 0.0, tracks: Vec::new() };
         assert_eq!(sound.stretch(&[5.0, 5.0 + 7.0 * fd]), None);
         assert!(sound.stretch(&[5.0, 5.0 + 8.0 * fd]).is_some());
+    }
+
+    /// Read from ahead of where a break that counts can end, and from no
+    /// further than the recorder's seam before it.
+    #[test]
+    fn the_sound_before_a_stretch_is_read_from_far_enough_back() {
+        let fd = 1001.0 / 30000.0;
+        let mut points = points(60, fd);
+        for (i, p) in points.iter_mut().enumerate() {
+            p.time = i as f64 * 0.25;
+        }
+        let from = |joins: &[Seam], up: f64, ago: f64| heard_from(&points, joins, up, up - ago, 1e-3);
+        assert_eq!(from(&[], 10.2, 1.35), 35);
+        assert_eq!(from(&[], 10.2, 10.0), 0);
+        assert_eq!(from(&[], 1.1, 1.35), 0);
+        let seam = |time: f64, ends: f64| Seam { at: 1, time, ends };
+        assert_eq!(from(&[seam(5.0, 5.0), seam(9.5, 9.4)], 10.2, 1.35), 38);
+        assert_eq!(from(&[seam(5.0, 5.0), seam(12.0, 12.0)], 10.2, 1.35), 35);
+        assert_eq!(from(&[seam(5.0, 5.0), seam(12.0, 12.0)], 10.2, 10.0), 20);
     }
 
     #[test]
@@ -2371,6 +2734,45 @@ mod tests {
         assert!(!fields_of_one(Some(5.0), Some(5.0 + fd), fd));
         assert!(!fields_of_one(Some(5.0), Some(5.0 + 7.0 * fd), fd));
         assert!(!fields_of_one(Some(5.0), Some(5.0 - fd), fd));
+    }
+
+    /// Six frames as they are decoded, a reference ahead of two B pictures:
+    /// with a field lost, the pictures after it still begin on their first.
+    #[test]
+    fn a_lost_first_field_moves_no_picture_after_it() {
+        let fd = 1001.0 / 30000.0;
+        let order = [3.0, 1.0, 2.0, 6.0, 4.0, 5.0];
+        let whole: Vec<(f64, bool)> =
+            order.iter().flat_map(|&n| [(n * fd, true), ((n + 0.5) * fd, true)]).collect();
+        let begin = |coded: &[(f64, bool)]| -> Vec<f64> {
+            let second = second_fields(coded, fd);
+            let first = coded.iter().zip(second).filter(|(_, second)| !second);
+            first.map(|(c, _)| (c.0 / fd * 2.0).round() / 2.0).collect()
+        };
+        assert_eq!(begin(&whole), order);
+        // Not in the last run, which a read may end in the middle of.
+        for lost in 0..whole.len() - 4 {
+            let mut coded = whole.clone();
+            coded.remove(lost);
+            let mut want = order.to_vec();
+            if lost % 2 == 0 {
+                want[lost / 2] += 0.5;
+            }
+            assert_eq!(begin(&coded), want, "field {lost}");
+        }
+        // Film in fields: every other picture is held for three.
+        let mut at = 0.0;
+        let film: Vec<(f64, bool)> = (0..20)
+            .flat_map(|n| {
+                let first = at;
+                at += [1.0, 1.5][n % 2] * fd;
+                [(first, true), (first + fd / 2.0, true)]
+            })
+            .collect();
+        assert!(second_fields(&film, fd).iter().enumerate().all(|(i, &s)| s == (i % 2 == 1)));
+        // Frames among them.
+        let frames = [(0.0, false), (fd, false), (2.0 * fd, true), (2.5 * fd, true), (3.0 * fd, false)];
+        assert_eq!(second_fields(&frames, fd), [false, false, false, true, false]);
     }
 
     /// No copy goes across an edit, or on into what one hides at the end, and
@@ -2597,11 +2999,60 @@ mod tests {
         // Two entry points are enough, one says nothing.
         assert_eq!(pictures_apart(&slow, &uneven[3..5], 1e-3), 1.0 / slow.base_rate);
         assert_eq!(pictures_apart(&slow, &uneven[..1], 1e-3), slow.frame_duration());
+        // The average declared too, as a remux of it into Matroska has it.
+        let remux = VideoInfo { frame_rate: 28.1, base_rate: 28.1, ..video.clone() };
+        assert_eq!(pictures_apart(&remux, &uneven, 1e-3), remux.frame_duration());
+        let found = VideoInfo { base_rate: 1.0 / fd, ..remux };
+        assert!((pictures_apart(&found, &uneven, 1e-3) - fd).abs() < 1e-12);
         // Not where they stand on the average as well, or no rate is stated.
         video.frame_rate = 1.0 / fd - 1e-3;
         assert_eq!(pictures_apart(&video, &points, 1e-3), video.frame_duration());
         video.base_rate = 0.0;
         assert_eq!(pictures_apart(&video, &points, 1e-3), video.frame_duration());
+    }
+
+    /// An entry point every second stands on most rates there are: the
+    /// pictures tell which it is, and that it is none of the usual ones.
+    #[test]
+    fn the_pictures_say_which_rate_the_entry_points_stand_on() {
+        let ms = |t: f64| (t * 1e3).round() / 1e3;
+        let all: Vec<f64> = USUAL_RATES.iter().map(|(n, d)| d / n).collect();
+        let mut keys = points(40, 1.0);
+        for (n, d) in USUAL_RATES {
+            let fd = d / n;
+            for every in [(n / d).round(), (n / d * 2.0).round(), 7.0] {
+                for (i, p) in keys.iter_mut().enumerate() {
+                    p.time = ms(i as f64 * every * fd);
+                }
+                let steps: Vec<f64> =
+                    all.iter().copied().filter(|&s| stand_on(&keys, s, 1e-3).is_some()).collect();
+                let many = (0.5 / fd) as usize + 1;
+                let mut starts: Vec<f64> = (0..many).map(|i| ms(i as f64 * fd)).collect();
+                assert_eq!(step_of(&starts, &steps, &keys, 1e-3), Some(fd), "{n}/{d} {every}");
+                // One of them missing.
+                starts.remove(3);
+                assert_eq!(step_of(&starts, &steps, &keys, 1e-3), Some(fd), "{n}/{d} {every}");
+            }
+        }
+        for (i, p) in keys.iter_mut().enumerate() {
+            p.time = i as f64;
+        }
+        for rate in [5.0, 8.0, 10.0, 12.0, 12.5, 18.0, 40.0] {
+            let starts: Vec<f64> = (0..rate as usize / 2 + 1).map(|i| ms(i as f64 / rate)).collect();
+            assert_eq!(step_of(&starts, &all, &keys, 1e-3), None, "{rate}");
+        }
+        // At 29.97, each gap a tick off a true 30's but for one.
+        let own = 1001.0 / 30000.0;
+        for (i, p) in keys.iter_mut().enumerate() {
+            p.time = ms(i as f64 * 30.0 * own - if i < 20 { 0.0 } else { 0.002 });
+        }
+        let starts: Vec<f64> = (0..16).map(|i| ms(i as f64 * own)).collect();
+        assert!(points_on(&keys, 1.0 / 30.0, 1e-3) > points_on(&keys, own, 1e-3));
+        assert_eq!(step_of(&starts, &[1.0 / 30.0, own], &keys, 1e-3), Some(own));
+        // 2:3, which is at no one of them, and nothing to go by.
+        let film: Vec<f64> = (0..12).map(|i| ms((i * 5 / 2) as f64 / 59.94)).collect();
+        assert_eq!(step_of(&film, &all, &keys, 1e-3), None);
+        assert_eq!(step_of(&film[..1], &all, &keys, 1e-3), None);
     }
 
     /// After a picture held for three fields the next ones sit half a frame

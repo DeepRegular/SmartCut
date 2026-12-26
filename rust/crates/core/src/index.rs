@@ -264,7 +264,7 @@ pub fn walk(
     // shown, and whether a key was.
     let mut edits: Vec<f64> = Vec::new();
     let (mut run, mut run_key) = (false, false);
-    let mut half_open = false;
+    let mut pairs = FieldPairs::default();
     // Whether any picture came as a field, which takes `shown` out of
     // [`closest`]'s hands; see there.
     let mut in_fields = false;
@@ -351,9 +351,10 @@ pub fn walk(
             let field = p
                 .data()
                 .is_some_and(|d| bitstream::is_field_picture(d, &codec, framing, shape.as_ref()));
-            let second = field && half_open;
-            half_open = field && !second;
             in_fields |= field;
+            let at = p.pts().map(|pts| pts as f64 * time_base - start_time);
+            let (second, was_first) = pairs.step(field, at, video.frame_duration());
+            shown.extend(was_first);
             second
         };
         // Every packet, a second field with no time of its own as well: the
@@ -488,7 +489,16 @@ pub fn walk(
     // Over the pictures' own span, not the container's: a recording whose
     // sound runs past its last picture would otherwise read as thinner than
     // it is. A span of nothing gives no rate at all rather than infinity.
+    //
+    // **From the first of them, where they begin well after the sound** (a
+    // call whose camera came on late): over the time before it too, six
+    // seconds re-encoded 30 s into such a recording came out at 36 dB for 46.
+    // The part of a second any broadcast opens on is left in, as it was, and
+    // so is what is under a twentieth of the whole.
+    let first = shown.iter().copied().fold(f64::INFINITY, f64::min);
+    let late = end.filter(|&end| first > (end / 20.0).max(1.0)).map_or(0.0, |_| first);
     let bit_rate = end
+        .map(|end| end - late)
         .filter(|span| *span > 0.0)
         .map(|span| video_bytes as f64 * 8.0 / span)
         .filter(|r| r.is_finite() && *r > 0.0);
@@ -1740,6 +1750,52 @@ fn covers(times: &[f64], duration: Option<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Which of the fields a recording is coded in, one to a packet, are the
+/// second of their frame: counted in twos, in the order they are decoded.
+///
+/// **And set right where the count is out.** Reception that loses one field
+/// of a frame leaves its other alone, and by the count alone every pair after
+/// it is made of two frames' halves: the recording's last picture was taken to
+/// begin on its second field, and its length read half a frame long. Two
+/// fields that are not half a frame apart are no pair -- or are one of which a
+/// time is damaged -- and the field after them says which: half a frame from
+/// the second, it is that one's other half. A recording with every field in
+/// its place is never asked.
+#[derive(Default)]
+struct FieldPairs {
+    /// The field waiting for its other half, by its time if it has one.
+    open: Option<Option<f64>>,
+    /// The time of the last one called a second, not half a frame from its
+    /// first.
+    doubted: Option<f64>,
+}
+
+impl FieldPairs {
+    /// Takes the next picture, coded as a field or not, shown at `at` where it
+    /// states a time. Whether it is a second field, and the time of the one
+    /// before it where that turns out to have been a first.
+    fn step(&mut self, field: bool, at: Option<f64>, fd: f64) -> (bool, Option<f64>) {
+        // No recording codes more than thirty frames a second as fields, and
+        // one stating sixty counts those.
+        let near = |a: f64, b: f64| (a - b).abs() < 0.75 * fd.max(1.0 / 31.0);
+        let was_first = self.doubted.take().filter(|&d| field && at.is_none_or(|t| near(d, t)));
+        if was_first.is_some() {
+            self.open = None;
+            return (true, was_first);
+        }
+        let first = self.open.take();
+        let second = field && first.is_some();
+        if second {
+            // Seconds apart, one of the two is damage: they were a pair.
+            self.doubted =
+                at.filter(|&t| first.flatten().is_some_and(|f| !near(f, t) && !far_from(t, f)));
+        } else if field {
+            self.open = Some(at);
+        }
+        (second, None)
+    }
+}
+
 /// How far past a clip's last entry point [`tail_end`] reads before giving
 /// up: several seconds of the fastest disc stream, where the last GOP is a
 /// second or two.
@@ -1765,7 +1821,7 @@ fn tail_end(
     let codec = video.codec.as_str();
     let framing = video.framing;
     let mut shape = video.field_shape;
-    let mut half_open = false;
+    let mut pairs = FieldPairs::default();
     let mut opened = false;
     let mut shown = f64::NEG_INFINITY;
     let mut reading = ictx.read_packets();
@@ -1796,8 +1852,9 @@ fn tail_end(
             let field = p
                 .data()
                 .is_some_and(|d| bitstream::is_field_picture(d, codec, framing, shape.as_ref()));
-            let second = field && half_open;
-            half_open = field && !second;
+            let at = p.pts().map(|pts| pts as f64 * video.time_base - start_time);
+            let (second, was_first) = pairs.step(field, at, video.frame_duration());
+            shown = was_first.map_or(shown, |t| shown.max(t));
             second
         };
         if second_half {
@@ -1941,6 +1998,12 @@ pub fn seek_to_entry(
 /// one entry point in 49 of a 4K broadcast: a still in its GOP was grey, and
 /// `--verify` of a right cut opening there said "26 frame(s) do not match".
 /// Four bytes on is the packet itself, and its place is stated as before.
+///
+/// **Packets of 204 bytes likewise**, which end on sixteen of error
+/// correction: libavformat states a packet's place sixteen ahead of it, and
+/// looks from sixteen ahead of that. One packet in eight has a 0x47 there.
+/// Asked only of a stream libavformat itself reads in packets of 204: two
+/// bytes of a damaged or a last packet of 188 are no sign of one.
 pub(crate) fn seek_byte(ictx: &mut ff::format::context::Input, pos: i64) -> bool {
     // Stream index -1 with AVSEEK_FLAG_BYTE means "the timestamp is a byte
     // offset": libavformat repositions the file and flushes what it had
@@ -1959,7 +2022,7 @@ pub(crate) fn past_stamp(ictx: &mut ff::format::context::Input) -> bool {
     if ictx.format().name() != "mpegts" {
         return true;
     }
-    let mut head = [0u8; 3 * 192 + 5];
+    let mut head = [0u8; 3 * 204 + 17];
     // SAFETY: the context is open, and `head` holds what is asked for. What
     // is read here is read again out of the reader's own buffer.
     unsafe {
@@ -1973,33 +2036,52 @@ pub(crate) fn past_stamp(ictx: &mut ff::format::context::Input) -> bool {
         }
         let got = ff::ffi::avio_read(pb, head.as_mut_ptr(), head.len() as i32).max(0) as usize;
         let mut past = 0;
-        if opens_on_a_stamp(&head[..got]) {
+        let mut size = 0i64;
+        let asked = ff::ffi::av_opt_get_int(
+            (*ictx.as_mut_ptr()).priv_data,
+            c"ts_packetsize".as_ptr(),
+            0,
+            &mut size,
+        );
+        if let Some(ahead) = ahead_of_a_packet(&head[..got], asked >= 0 && size == 204) {
             // The end of the packet before, which that search goes back to
             // (`mpegts_resync`: by a packet of 192 from 188 on).
-            let mut before = [0u8; 4];
-            let hides = head[..4].contains(&0x47)
-                || (pos >= 4
-                    && ff::ffi::avio_seek(pb, pos - 4, 0) >= 0
-                    && ff::ffi::avio_read(pb, before.as_mut_ptr(), 4) == 4
-                    && before.contains(&0x47));
-            past = if hides { 4 } else { 0 };
+            let mut before = [0u8; 16];
+            let hides = head[..ahead].contains(&0x47)
+                // Its one other rule: from a 0x80 it goes to a 0x47 twelve
+                // bytes on without looking. Stamps of a recording that may be
+                // copied once begin so for 0.6 s in every 40.
+                || (head[0] == 0x80 && head.get(12) == Some(&0x47))
+                || (pos >= ahead as i64
+                    && ff::ffi::avio_seek(pb, pos - ahead as i64, 0) >= 0
+                    && ff::ffi::avio_read(pb, before.as_mut_ptr(), ahead as i32) == ahead as i32
+                    && before[..ahead].contains(&0x47));
+            past = if hides { ahead as i64 } else { 0 };
         }
         ff::ffi::avio_seek(pb, pos + past, 0) >= 0
     }
 }
 
-/// Whether these bytes open on the arrival stamp of a 192-byte packet. See
-/// [`seek_byte`].
-fn opens_on_a_stamp(head: &[u8]) -> bool {
+/// How many bytes ahead of a packet these stand: the four of a 192-byte
+/// packet's arrival stamp, the sixteen libavformat places a 204-byte one
+/// early by. `None` on a packet itself, and where neither. `corrected` is
+/// whether the stream is one of 204. See [`seek_byte`].
+fn ahead_of_a_packet(head: &[u8], corrected: bool) -> Option<usize> {
     let runs = |from: usize, step: usize| {
         head.len() > from && head[from..].iter().step_by(step).all(|&b| b == 0x47)
     };
-    head.len() > 4 && runs(4, 192) && !runs(0, 188)
+    if runs(0, 188) || (corrected && runs(0, 204)) {
+        None
+    } else if runs(4, 192) {
+        Some(4)
+    } else {
+        (corrected && runs(16, 204)).then_some(16)
+    }
 }
 
 #[cfg(test)]
 mod stamp_tests {
-    use super::opens_on_a_stamp;
+    use super::ahead_of_a_packet;
     use crate::input::ReadPackets;
 
     #[test]
@@ -2018,21 +2100,38 @@ mod stamp_tests {
             all.truncate(3 * 192 + 5);
             all
         };
-        assert!(opens_on_a_stamp(&packets(Some([0x10, 0x47, 0x04, 0xca]))));
-        assert!(opens_on_a_stamp(&packets(Some([0x47, 0x47, 0x04, 0x47]))));
-        assert!(opens_on_a_stamp(&packets(Some([0x0f, 0x6b, 0x11, 0x94]))));
+        assert_eq!(ahead_of_a_packet(&packets(Some([0x10, 0x47, 0x04, 0xca])), false), Some(4));
+        assert_eq!(ahead_of_a_packet(&packets(Some([0x47, 0x47, 0x04, 0x47])), false), Some(4));
+        assert_eq!(ahead_of_a_packet(&packets(Some([0x0f, 0x6b, 0x11, 0x94])), false), Some(4));
         // Packets of 188 bytes, a 0x47 in the first one's header or not.
-        assert!(!opens_on_a_stamp(&packets(None)));
+        assert_eq!(ahead_of_a_packet(&packets(None), false), None);
         let mut plain = packets(None);
         plain[4] = 0x47;
         plain[196] = 0x47;
         plain[388] = 0x47;
         plain[580] = 0x47;
-        assert!(!opens_on_a_stamp(&plain));
+        assert_eq!(ahead_of_a_packet(&plain, false), None);
         // The file's last packet, and less than one.
-        assert!(opens_on_a_stamp(&packets(Some([0x47, 0, 0, 0]))[..192]));
-        assert!(!opens_on_a_stamp(&[0x47, 0, 0, 0]));
-        assert!(!opens_on_a_stamp(&[]));
+        assert_eq!(ahead_of_a_packet(&packets(Some([0x47, 0, 0, 0]))[..192], false), Some(4));
+        assert_eq!(ahead_of_a_packet(&[0x47, 0, 0, 0], false), None);
+        assert_eq!(ahead_of_a_packet(&[], false), None);
+        // Packets of 204 bytes, from the correction of the one before and
+        // from the packet itself.
+        let mut long = Vec::new();
+        for k in 0..4u8 {
+            long.push(0x10);
+            long.extend([0x47; 16]);
+            long.extend([k; 187]);
+        }
+        assert_eq!(ahead_of_a_packet(&long[..3 * 204 + 17], true), Some(16));
+        assert_eq!(ahead_of_a_packet(&long[..3 * 204 + 17], false), None);
+        long.drain(..16);
+        assert_eq!(ahead_of_a_packet(&long[..3 * 204 + 17], true), None);
+        // The last packet of a 188-byte recording, a few bytes behind it.
+        let mut last = vec![0x47; 188];
+        last.extend([0; 9]);
+        last[4] = 0;
+        assert_eq!(ahead_of_a_packet(&last, false), None);
     }
 
     /// A 0x47 in any of the eight bytes ahead of a packet, and the packet is
@@ -2069,25 +2168,36 @@ mod stamp_tests {
             p.resize(188, k);
             packets.push(p);
         }
-        let mut clean = Vec::new();
-        for p in &packets {
-            clean.extend([0x10, 0, 0, 0]);
-            clean.extend(p);
-        }
         let at = std::env::temp_dir().join(format!("stamps-{}.m2ts", std::process::id()));
+        let met = |bytes: &[u8], pos: usize| {
+            std::fs::write(&at, bytes).unwrap();
+            let mut ictx = crate::input::demux(&at.to_string_lossy()).unwrap();
+            assert!(super::seek_byte(&mut ictx, pos as i64));
+            let first = ictx.read_packets().next();
+            first.map(|(_, p)| (p.position(), p.data().map(|d| d[0])))
+        };
+        let stamped: Vec<u8> = packets.iter().flat_map(|p| [&[0x10, 0, 0, 0][..], p].concat()).collect();
+        // Sixteen bytes behind each packet, and its place that far ahead.
+        let corrected: Vec<u8> = packets.iter().flat_map(|p| [p, &[0x10; 16][..]].concat()).collect();
         for unit in [20, UNITS - 1] {
-            let pos = (2 + 2 * usize::from(unit) + 1) * 192;
-            for ahead in 0..=8 {
-                let mut bytes = clean.clone();
-                if ahead > 0 {
-                    bytes[pos + 4 - ahead] = 0x47;
+            let n = 2 + 2 * usize::from(unit) + 1;
+            for (clean, pos, sync) in
+                [(&stamped, n * 192, n * 192 + 4), (&corrected, n * 204 - 16, n * 204)]
+            {
+                let want = Some((pos as isize, Some(unit)));
+                for ahead in 0..=2 * (sync - pos) {
+                    let mut bytes = clean.clone();
+                    if ahead > 0 {
+                        bytes[sync - ahead] = 0x47;
+                    }
+                    assert_eq!(met(&bytes, pos), want, "a 0x47 {ahead} byte(s) ahead of {sync}");
                 }
-                std::fs::write(&at, &bytes).unwrap();
-                let mut ictx = crate::input::demux(&at.to_string_lossy()).unwrap();
-                assert!(super::seek_byte(&mut ictx, pos as i64));
-                let met = ictx.read_packets().next().map(|(_, p)| (p.position(), p.data().map(|d| d[0])));
-                assert_eq!(met, Some((pos as isize, Some(unit))), "a 0x47 {ahead} byte(s) ahead");
             }
+            // A stamp from 0x80 on, and a 0x47 twelve bytes after that.
+            let mut bytes = stamped.clone();
+            bytes[n * 192] = 0x80;
+            bytes[n * 192 + 12] = 0x47;
+            assert_eq!(met(&bytes, n * 192), Some(((n * 192) as isize, Some(unit))), "a stamp from 0x80 on");
         }
         let _ = std::fs::remove_file(&at);
     }
@@ -3142,6 +3252,46 @@ mod tests {
     fn by_time(mut points: Vec<AccessPoint>) -> Vec<AccessPoint> {
         points.sort_by(|a, b| a.time.total_cmp(&b.time));
         points
+    }
+
+    /// Fields in the order they are decoded, by frame number, and which of
+    /// them are taken for the beginning of a picture.
+    #[test]
+    fn a_lost_field_puts_no_other_pair_out() {
+        let fd = 1001.0 / 30000.0;
+        let begin = |fields: &[Option<f64>], fd: f64| -> Vec<f64> {
+            let (mut pairs, mut out) = (FieldPairs::default(), Vec::new());
+            for &n in fields {
+                let at = n.map(|n| n * 1001.0 / 30000.0);
+                let (second, was_first) = pairs.step(true, at, fd);
+                out.extend(was_first);
+                out.extend(at.filter(|_| !second));
+            }
+            out.iter().map(|t| (t / 1001.0 * 60000.0).round() / 2.0).collect()
+        };
+        let order = [3.0, 1.0, 2.0, 6.0, 4.0, 5.0, 9.0, 7.0, 8.0];
+        let whole: Vec<Option<f64>> = order.iter().flat_map(|&n| [Some(n), Some(n + 0.5)]).collect();
+        assert_eq!(begin(&whole, fd), order);
+        // A rate stated in fields.
+        assert_eq!(begin(&whole, fd / 2.0), order);
+        // Whichever is lost, the last pictures begin on their first fields.
+        for lost in 0..12 {
+            let mut fields = whole.clone();
+            fields.remove(lost);
+            assert_eq!(begin(&fields, fd)[6..], order[6..], "field {lost}");
+        }
+        // No times on the second ones, and one time that is damage.
+        let bare: Vec<_> = order.iter().flat_map(|&n| [Some(n), None]).collect();
+        assert_eq!(begin(&bare, fd), order);
+        for hit in 0..whole.len() {
+            let mut fields = whole.clone();
+            fields[hit] = Some(4000.0);
+            let mut want = order.to_vec();
+            if hit % 2 == 0 {
+                want[hit / 2] = 4000.0;
+            }
+            assert_eq!(begin(&fields, fd), want, "field {hit}");
+        }
     }
 
     /// An IBBP stream at 30 fps in decode order (I/P shown three frames on,

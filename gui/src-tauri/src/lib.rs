@@ -378,6 +378,10 @@ struct SourceInfo {
     /// two such gaps -- and end the selection on the point itself, which is
     /// where the cutter copies up to. See [`smartcut_core::VideoInfo::closest`].
     closest: f64,
+    /// How far apart its pictures come, in seconds, where that is not a frame
+    /// of the average it states and its clock is a coarse one; 0 where it is.
+    /// See [`smartcut_core::plan::picture_step`].
+    step: f64,
     /// The tick of the clock the pictures' times were kept in, in seconds: a
     /// thousandth on Matroska, WebM, an MP4 counting in 1000ths, and what was
     /// remuxed out of one of them. Where it is coarse against a
@@ -1260,6 +1264,7 @@ async fn open_outline(path: String) -> Result<SourceInfo, String> {
             variable: false,
             least_gap: o.video.frame_duration(),
             closest: 0.0,
+            step: 0.0,
             time_base: tick_of(o.video.time_base),
             has_audio: o.audio.is_some(),
             audio_channels: o.audio.as_ref().map_or(0, |a| a.channels),
@@ -1583,6 +1588,7 @@ fn info_of(src: &Source) -> SourceInfo {
         variable: src.video.variable_rate,
         least_gap: src.video.least_gap(),
         closest: if src.video.closest.is_finite() { src.video.closest.max(0.0) } else { 0.0 },
+        step: smartcut_core::plan::picture_step(src).unwrap_or(0.0),
         // The clock the pictures' times were kept in, not the container's: a
         // Matroska remuxed to .mp4 keeps them on whole milliseconds, the cut
         // settles its bounds by that, and the window has to call the picture
@@ -2551,8 +2557,25 @@ async fn clip_gone(path: String) -> bool {
 
 fn clip_gone_now(path: &str) -> bool {
     let named = std::path::Path::new(path);
-    if named.exists() {
-        return false;
+    // Gone only where the answer is that nothing of the name is there. A
+    // question that was not answered -- a share that is down, which a CIFS
+    // one says as "Host is down", a kind std has no name for; a folder that
+    // may not be looked into -- is not a file that has gone: the open says
+    // what is wrong. A name inside an image is asked about as a folder that
+    // is a file (`NotADirectory`), and goes on to the image below.
+    match std::fs::metadata(named) {
+        Ok(_) => return false,
+        // Windows files these two under "not found" as well: a computer that
+        // does not answer (53), a share it does not have (67).
+        Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(53 | 67)) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotADirectory
+                | std::io::ErrorKind::InvalidFilename
+                | std::io::ErrorKind::InvalidInput
+        ) => {}
+        Err(_) => return false,
     }
     if let Some((clip, _)) = path.rsplit_once('@') {
         if std::path::Path::new(clip).exists() {
@@ -3259,7 +3282,7 @@ async fn cross_play(
                 // no console, and the picture half plays on regardless. Its
                 // own name: the cut editor hears `audio-error`, and a seam's
                 // failure is not the editor's to report.
-                let _ = audio_app.emit("cross-audio-error", e.to_string());
+                let _ = audio_app.emit("cross-audio-error", format!("{e:#}"));
             }
         })
     });
@@ -3804,6 +3827,11 @@ fn index_clip_now(
 /// ways of reading one; see [`one_read`].
 fn clip_info_of(path: &str, src: &Source, cached: bool, seconds: f64) -> ClipInfo {
     let rates = smartcut_core::fit::rates(src);
+    // The sound as `--fit` prices it, and what 収める and the gauge go by:
+    // lossless sound that states no rate is what the file holds beyond the
+    // rest. Every other track is as it was. Arithmetic on what the walk
+    // counted; nothing is read but the file's length.
+    let priced = smartcut_core::fit::priced(src);
     // Where its bytes lie, for [`disc_room`] to price the stretches kept by.
     let profile = std::sync::Arc::new(smartcut_core::fit::Profile::of(src));
     {
@@ -3828,9 +3856,9 @@ fn clip_info_of(path: &str, src: &Source, cached: bool, seconds: f64) -> ClipInf
         audio_channels: src.audio.as_ref().map_or(0, |a| a.channels),
         audio_sample_rate: src.audio.as_ref().map_or(0, |a| a.sample_rate),
         audio_bits: src.audio.as_ref().map_or(0, |a| a.bits),
-        audio_tracks: audio_tracks_of(&src.audios),
+        audio_tracks: audio_tracks_of(&priced),
         video_rate: rates.video,
-        audio_rate: rates.audio,
+        audio_rate: priced.iter().map(smartcut_core::fit::audio_rate).sum(),
         can_shrink: rates.can_shrink,
         index_name: src.index_name.to_string(),
         points: src.points.len(),
@@ -4471,7 +4499,8 @@ async fn clip_plan(
 
 /// The cuts of a clip of the list, each that ends in a stretch with no
 /// pictures run on to the picture after it, as a run is about to write it:
-/// one for each sent, in order. See `smartcut_core::plan::cuts_over_holes`.
+/// in order, and one for each sent where those sent are apart, as the list
+/// keeps them (cuts that touch come back as one). See `smartcut_core::plan::cuts_over_holes`.
 ///
 /// `opened`: of the recording open in the editor as it was opened, for its own
 /// ✂ (`lookForHole` in main.js), which asks at every OUT put down and must not
@@ -7307,6 +7336,10 @@ struct Checked {
     worst_db: Option<f64>,
     unlike: usize,
     first_unlike: Option<f64>,
+    /// Pictures at the very instant of the one before, not so in the source
+    /// (`verify::Report::doubled`), and the output time of the first.
+    doubled: usize,
+    first_doubled: Option<f64>,
     damaged: usize,
     damaged_in_source: usize,
     seconds: f64,
@@ -7345,6 +7378,10 @@ struct VerifyStop(AtomicBool);
 /// were copied: 環境設定 can be changed while a run is going, and a check
 /// planned by the answer in force by then -- a row or two after the change --
 /// held the file to a plan it was not written by and called it wrong.
+///
+/// A join written as its sound alone has no entry: nothing of it was planned,
+/// and that is how the check tells it from a join crossed by a transition,
+/// which the window sends with the same `compare`.
 static PLANNED_WITH: Mutex<std::collections::BTreeMap<String, Option<f64>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
@@ -7449,9 +7486,17 @@ async fn verify_output(
         // that put it there, and the next export to that name puts its own
         // in. Read and left, one was kept per output for as long as the
         // window was open.
-        let clean_join = locked(&PLANNED_WITH)
-            .remove(&output)
-            .unwrap_or_else(prefs::clean_join);
+        let planned = locked(&PLANNED_WITH).remove(&output);
+        // Whether there are pictures to have planned: whatever is lined up,
+        // and a join crossed by a transition as well, whose pictures are not
+        // lined up but whose plans still say where each recording's own end
+        // -- a file cut by `ffmpeg -t -c copy` holds pictures past the length
+        // it states. Without them its last picture went uncounted and the
+        // sound was called ahead of the pictures; the command line plans it.
+        // Not a cut of the sound alone.
+        let pictured = compare != smartcut_core::verify::Compare::Nothing
+            || (clips.len() > 1 && planned.is_some());
+        let clean_join = planned.unwrap_or_else(prefs::clean_join);
         // Or not planned at all, where the export was written by other plans
         // than its own in the end. See [`REPLANNED`].
         // Taken out as that is, and for its reason: these are whole plans.
@@ -7470,8 +7515,8 @@ async fn verify_output(
             // The plan the export wrote by, worked out the way `export` works
             // it out: where each range really begins and ends, and which of
             // its pictures are held to coming back bit for bit. Only where
-            // the pictures are lined up at all.
-            let plan = if compare == smartcut_core::verify::Compare::Nothing {
+            // there are pictures (`pictured`).
+            let plan = if !pictured {
                 Vec::new()
             } else if let Some(again) = &replanned {
                 again[n].clone()
@@ -7506,6 +7551,27 @@ async fn verify_output(
             };
             sources.push(src);
             plans.push(plan);
+        }
+        // A clip made over into the master's shape is copied nowhere,
+        // whatever its plan says, and is read to the length it states and no
+        // further. Held to a copy that takes what lies past it as well -- the
+        // last picture of a file cut by `ffmpeg -t -c copy` -- a right join
+        // was said to have its sound a tenth of a second late.
+        if let Some(m) = master.filter(|&m| sources.len() > 1 && m < sources.len()) {
+            for (n, plan) in plans.iter_mut().enumerate() {
+                if n == m || !smartcut_core::conform::fit(&sources[m], &sources[n]).video {
+                    continue;
+                }
+                let end = sources[n].duration;
+                for p in plan.iter_mut() {
+                    if end > 0.0 && p.t_in < end {
+                        p.t_out = p.t_out.min(end);
+                    }
+                    for s in &mut p.segments {
+                        s.kind = smartcut_core::plan::SegmentKind::Reencode;
+                    }
+                }
+            }
         }
         let pieces: Vec<smartcut_core::verify::Piece> = sources
             .iter()
@@ -7589,6 +7655,8 @@ async fn verify_output(
             worst_db: report.worst_db,
             unlike: report.unlike,
             first_unlike: report.first_unlike,
+            doubled: report.doubled,
+            first_doubled: report.first_doubled,
             damaged: report.damaged,
             damaged_in_source: report.damaged_in_source,
             seconds: report.seconds,
@@ -7766,7 +7834,11 @@ async fn export_joined(
         // landing between the two -- after every recording of a long list
         // was opened -- planned the two halves of one range by two rules.
         let clean_join = prefs::clean_join();
-        locked(&PLANNED_WITH).insert(output.clone(), clean_join);
+        if sound_only {
+            locked(&PLANNED_WITH).remove(&output);
+        } else {
+            locked(&PLANNED_WITH).insert(output.clone(), clean_join);
+        }
         let plans: Vec<Vec<smartcut_core::RangePlan>> = if sound_only {
             sources.iter().map(|_| Vec::new()).collect()
         } else {
@@ -8955,16 +9027,21 @@ async fn subtitle_at(
         let state = app.state::<Subs>();
         let mut guard = locked(&state.0);
         if guard.as_ref().is_none_or(|s| s.id != id) {
-            let opened = app.state::<Opened>();
-            let src = locked(&opened.0);
-            let src = src.as_ref().ok_or("no file open")?;
+            // Copied, and the lock let go before the reader is built: a DVD's
+            // reads its palette off the disc. An open landing meanwhile drops
+            // this reader after its own recording is in (see `open_now`).
+            let src = {
+                let opened = app.state::<Opened>();
+                let held = locked(&opened.0);
+                held.as_ref().ok_or("no file open")?.clone()
+            };
             *guard = Some(Subtitles {
                 id,
-                reader: smartcut_core::subs::Reader::open(src, id).map_err(|e| e.to_string())?,
+                reader: smartcut_core::subs::Reader::open(&src, id).map_err(|e| format!("{e:#}"))?,
             });
         }
         let subs = guard.as_mut().expect("just built");
-        let shown = subs.reader.at(time).map_err(|e| e.to_string())?;
+        let shown = subs.reader.at(time).map_err(|e| format!("{e:#}"))?;
         Ok(shown.map(|shown| match shown {
             smartcut_core::subs::Shown::Text { plane, runs } => Overlay {
                 width: plane.0,
@@ -9202,18 +9279,31 @@ fn write_whole(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     // a name is at most 255 bytes, and a sidecar named after a recording with
     // a long Japanese title -- three bytes a character -- fits with a few to
     // spare and did not fit with twenty more, so it could not be saved at all.
-    let temp = path.with_file_name(format!(
-        ".smartcut-{}-{}.part",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    //
+    // And another number where the name is taken: a process id is not one of a
+    // kind -- in the Flatpak every window started from the menu has the same
+    // few -- and one name left behind by a crash failed the next save.
+    let taken = || {
+        path.with_file_name(format!(
+            ".smartcut-{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    };
     // Made new rather than opened: a name that is already there -- left by
     // somebody else in a shared folder, as a link to a file of the user's --
-    // is not written through.
-    let made = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
+    // is not written through. Taken by making it, not by finding it free, or
+    // two windows of one number saving at once were both given it.
+    let mut temp = taken();
+    let mut opened = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp);
+    for _ in 0..100 {
+        if !matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            break;
+        }
+        temp = taken();
+        opened = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp);
+    }
+    let made = opened
         // On the disc before it is named: renamed while its bytes were still
         // only in memory, a power cut could leave the name over an empty
         // file, the project emptied after all.
@@ -9290,7 +9380,7 @@ async fn read_keyframes(path: String) -> Result<Option<Vec<u32>>, String> {
 /// These are found by name beside a recording and read without anybody
 /// asking. A pipe of that name held the reading thread for good, and a file
 /// of gigabytes was read into memory whole.
-fn read_mark_file(path: &str) -> std::io::Result<String> {
+fn mark_bytes(path: &str) -> std::io::Result<Vec<u8>> {
     const MOST: u64 = 64 << 20;
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() || meta.len() > MOST {
@@ -9299,7 +9389,20 @@ fn read_mark_file(path: &str) -> std::io::Result<String> {
             tr!("マークのファイルとして読めません", "not readable as a mark file"),
         ));
     }
-    std::fs::read_to_string(path).map(without_mark)
+    std::fs::read(path)
+}
+
+/// [`mark_bytes`] as text, for the files that are read as text whole.
+fn read_mark_file(path: &str) -> std::io::Result<String> {
+    String::from_utf8(mark_bytes(path)?)
+        .map(without_mark)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, not_utf8()))
+}
+
+/// What is said of a file that is not UTF-8: one an editor saved as UTF-16,
+/// or damage. In the user's words rather than std's sentence about streams.
+fn not_utf8() -> &'static str {
+    tr!("文字コードが UTF-8 ではありません", "not UTF-8 text")
 }
 
 /// Text without the byte-order mark an editor can put at its head (Notepad's
@@ -9333,13 +9436,22 @@ async fn read_cue(path: String) -> Result<Vec<f64>, String> {
 }
 
 fn read_keyframes_now(path: &str) -> Result<Option<Vec<u32>>, String> {
-    let body = match read_mark_file(path) {
+    let body = match mark_bytes(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    // Only the numbers are wanted, as in [`read_cue`]: a comment above them in
+    // Shift_JIS is a line passed over, not a file that cannot be read. UTF-16
+    // has a zero in every number and is still refused, or it would read as a
+    // list with nothing in it.
+    let body = match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(e) if !e.as_bytes().contains(&0) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        Err(_) => return Err(not_utf8().to_string()),
+    };
     Ok(Some(
-        body.lines().filter_map(|l| l.trim().parse::<u32>().ok()).collect(),
+        without_mark(body).lines().filter_map(|l| l.trim().parse::<u32>().ok()).collect(),
     ))
 }
 
@@ -9419,7 +9531,10 @@ async fn read_project(path: String) -> Result<String, String> {
         }
         std::fs::read_to_string(&path)
             .map(without_mark)
-            .map_err(|e| trf!("開けません: {} ({})", "Cannot open: {} ({})", path, e))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::InvalidData => trf!("開けません: {} ({})", "Cannot open: {} ({})", path, not_utf8()),
+                _ => trf!("開けません: {} ({})", "Cannot open: {} ({})", path, e),
+            })
     })
     .await
 }
@@ -9600,6 +9715,15 @@ fn queue_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 /// the job ran a stranger's list. `held` is the queue's paths, read under the
 /// same lock; see [`queued_paths`].
 fn free_in(dir: &std::path::Path, stem: &str, ext: &str, held: &[std::path::PathBuf]) -> Result<String, String> {
+    // Cut short where the name would be longer than a name can be (255 bytes;
+    // on Windows as many UTF-16 units): a project named to the limit could be
+    // queued once, and the `-2` of the second time was "File name too long".
+    let long = |s: &str| if cfg!(windows) { s.encode_utf16().count() } else { s.len() };
+    let mut stem = stem;
+    while long(stem) + long(ext) + "-999.".len() > 255 {
+        let Some((at, _)) = stem.char_indices().next_back() else { break };
+        stem = &stem[..at];
+    }
     for n in 1..1000 {
         let name = if n == 1 {
             format!("{stem}.{ext}")
@@ -9702,7 +9826,9 @@ fn queue_copy_now(app: &tauri::AppHandle, path: &str) -> Result<String, String> 
     let dir = queue_dir(app)?;
     let batch = batch_dir(app)?;
     let at = with_queue_lock(&batch, || free_in(&dir, &stem, &ext, &queued_paths(&batch)?))?;
-    std::fs::copy(from, &at).map_err(|e| {
+    // The contents and not the file's own permissions, which `fs::copy` takes
+    // along: a read-only project left a read-only copy in the queue's folder.
+    std::fs::read(from).and_then(|body| std::fs::write(&at, body)).map_err(|e| {
         // The name taken for it goes back: an empty project in the queue's
         // folder is nobody's.
         let _ = std::fs::remove_file(&at);
@@ -10095,8 +10221,35 @@ fn batch_live(app: tauri::AppHandle) -> bool {
     let Ok(dir) = batch_dir(&app) else {
         return false;
     };
-    beating(&dir.join("batch.beat"))
-        .is_some_and(|(_, at)| now_secs().saturating_sub(at) < BATCH_BEAT)
+    let now = now_secs();
+    beating(&dir.join("batch.beat")).is_some_and(|(whose, at)| {
+        beat_stands(at, now) || (at > now && whose.is_some_and(is_a_smartcut))
+    })
+}
+
+/// Whether process `pid` is this program, where the system says: Linux.
+///
+/// For one question only: a beat far ahead of the clock ([`beat_stands`]) is
+/// a tool gone before the clock was set back, or one that is up and has yet
+/// to say so by the new time, for the ten seconds until its next beat. A
+/// second one started over the second kind would write the queue twice. By
+/// the file's name and not its path: an AppImage has a path of its own each
+/// time it is started.
+fn is_a_smartcut(pid: u32) -> bool {
+    let name = |pid: &str| {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let exe = exe.file_name()?.to_string_lossy().into_owned();
+        Some(exe.strip_suffix(" (deleted)").map(str::to_owned).unwrap_or(exe))
+    };
+    cfg!(target_os = "linux") && name("self").is_some_and(|own| name(&pid.to_string()) == Some(own))
+}
+
+/// Whether a beat written for `at` is still one to believe. Written up to two
+/// minutes ahead by a tool on its way up (see [`run`]); further ahead than that
+/// is a clock that has been set back since, and a tool long gone was then
+/// "running" until the clock had caught up.
+fn beat_stands(at: u64, now: u64) -> bool {
+    now.saturating_sub(at) < BATCH_BEAT && at.saturating_sub(now) <= 120 + BATCH_BEAT
 }
 
 /// Start the batch tool: this same program, with `--batch`.
@@ -11551,6 +11704,89 @@ mod tests {
         std::fs::write(&at, b"\xEF\xBB\xBF12\r\n34\r\n").unwrap();
         assert_eq!(read_keyframes_now(&at.to_string_lossy()).unwrap(), Some(vec![12, 34]));
         let _ = std::fs::remove_file(&at);
+    }
+
+    /// A comment in Shift_JIS above the numbers is passed over; a UTF-16 file
+    /// is refused rather than read as an empty list.
+    #[test]
+    fn a_mark_file_in_another_code_page_keeps_its_numbers() {
+        let mut at = std::env::temp_dir();
+        at.push(format!("smartcut-sjis-{}.keyframe", std::process::id()));
+        std::fs::write(&at, b"# \x98\x5e\x89\xe6\r\nfps 0\r\n12\r\n34\r\n").unwrap();
+        assert_eq!(read_keyframes_now(&at.to_string_lossy()).unwrap(), Some(vec![12, 34]));
+        std::fs::write(&at, b"\xFF\xFE1\x002\x00\r\x00\n\x00").unwrap();
+        assert!(read_keyframes_now(&at.to_string_lossy()).is_err());
+        assert!(read_mark_file(&at.to_string_lossy()).is_err());
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// A temporary left under this process's own next name does not fail the
+    /// save, and is left alone.
+    #[test]
+    fn a_temporary_left_behind_does_not_fail_a_save() {
+        let mut root = std::env::temp_dir();
+        root.push(format!("smartcut-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for n in 0..60 {
+            std::fs::write(root.join(format!(".smartcut-{}-{n}.part", std::process::id())), b"x").unwrap();
+        }
+        let at = root.join("p.scproj");
+        write_whole(&at, b"{}").unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"{}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 61);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A project named to the limit can be queued more than once.
+    #[test]
+    fn a_long_name_is_queued_twice() {
+        let mut root = std::env::temp_dir();
+        root.push(format!("smartcut-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stem = "録".repeat(82);
+        let a = free_in(&root, &stem, "scproj", &[]).unwrap();
+        let b = free_in(&root, &stem, "scproj", &[]).unwrap();
+        assert!(a != b && b.ends_with("-2.scproj"));
+        // One that fits with room is given as it is.
+        assert!(free_in(&root, "録画", "scproj", &[]).unwrap().ends_with("録画.scproj"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tool on its way up is believed, and one from before the clock was
+    /// set back is not.
+    #[test]
+    fn a_beat_far_ahead_of_the_clock_is_not_believed() {
+        assert!(beat_stands(1000, 1000) && beat_stands(1000, 1029) && beat_stands(1120, 1000));
+        assert!(!beat_stands(1000, 1030) && !beat_stands(40000, 1000));
+        // But one that is up is, whatever the clock says (`batch_live`).
+        #[cfg(target_os = "linux")]
+        assert!(is_a_smartcut(std::process::id()) && !is_a_smartcut(1) && !is_a_smartcut(u32::MAX));
+    }
+
+    /// A folder that may not be looked into is not a recording that has gone;
+    /// a missing file is, and a title inside an image is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_not_answered_is_not_a_file_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut root = std::env::temp_dir();
+        root.push(format!("smartcut-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shut = root.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(shut.join("a.ts"), b"").unwrap();
+        std::fs::write(root.join("disc.iso"), b"").unwrap();
+        let gone = |p: std::path::PathBuf| clip_gone_now(&p.to_string_lossy());
+        assert!(gone(root.join("b.ts")));
+        assert!(!gone(root.join("disc.iso/BDMV/STREAM/00001.m2ts")));
+        assert!(!gone(shut.join("a.ts@0-10")));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        let hidden = gone(shut.join("a.ts"));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!hidden);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Only indexes, and only those written or read in the last ten minutes,

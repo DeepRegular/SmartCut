@@ -219,14 +219,19 @@ impl Input {
     /// and this does not is not this module's business to reject.
     pub fn parse(spec: &str) -> Result<Input> {
         let path = Path::new(spec);
-        if path.is_file() {
+        // Each name asked of the system once, whatever is asked about it: on
+        // a share that has gone away every question waits for its own answer.
+        let met = std::fs::metadata(path).ok();
+        if met.as_ref().is_some_and(|m| m.is_file()) {
             return Ok(joined(Input::plain(spec)));
         }
+        let bare = spec.strip_prefix("file:");
+        let met_bare = bare.and_then(|rest| std::fs::metadata(rest).ok());
         // `file:` and a file is that file to libavformat, and has to be the
         // same file here: under the name as written, nothing on disk answered
         // to it, and an output naming the recording itself passed
         // [`Input::refuse_as_output`] and was created over it.
-        if let Some(rest) = spec.strip_prefix("file:").filter(|r| Path::new(r).is_file()) {
+        if let Some(rest) = bare.filter(|_| met_bare.as_ref().is_some_and(|m| m.is_file())) {
             // Read for recordings joined end to end as the bare name is: the
             // refusal ([`Input::tangled`]) and a join the walk confirms
             // ([`Input::rejoin`]) are asked of it either way, and with the
@@ -237,6 +242,21 @@ impl Input {
                 file: PathBuf::from(rest),
                 ..Input::plain(spec)
             }));
+        }
+        // **A pipe is refused before anything opens it.** A recording is opened
+        // several times over and read out of order, and a pipe gives its
+        // bytes once: the second open of a named one (`mkfifo`, or a shell's
+        // `<(...)`) waited for ever for a writer that had gone, and one on
+        // the standard input answered that its data was invalid.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            if [&met, &met_bare].into_iter().flatten().any(|m| m.file_type().is_fifo()) {
+                bail!(
+                    "{spec} is a pipe, which can be read only once, and a recording is read \
+                     several times: write it to a file first, and open that"
+                );
+            }
         }
         // A name that says which sectors it plays is a DVD title, and nothing
         // else in this program produces one. Asked after the file test, so
@@ -410,10 +430,21 @@ impl Input {
     /// end to end ([`crate::restamp::cat_of`]), which 0.9.1 and before read
     /// on the clock the file states, one recording on top of the other.
     /// `None` -- nothing added to any key -- for every other recording.
+    ///
+    /// **But one that opens on a stamp hiding its first packet**
+    /// ([`opens_hidden`]), which 0.9.22 and before read from its second
+    /// picture or so on: they timed it from there, a tenth of a second late,
+    /// and an index they kept would now cut that much beside the place.
     pub fn cache_salt(&self) -> Option<String> {
-        split_restamp(&self.url)
+        let joined = split_restamp(&self.url)
             .filter(|(table, _)| table.found())
-            .map(|(table, _)| table.encode())
+            .map(|(table, _)| table.encode());
+        let mut head = Vec::with_capacity(OPENING_BYTES);
+        let read = self.open().map(|r| r.take(OPENING_BYTES as u64).read_to_end(&mut head));
+        if !matches!(read, Ok(Ok(_))) || !opens_hidden(&head) {
+            return joined;
+        }
+        Some(joined.unwrap_or_default() + PAST_THE_STAMP)
     }
 
     /// The file this is, where it is a file of its own read on the clock it
@@ -2447,7 +2478,161 @@ fn open_with(
             return open_through_head(Path::new(local), &as_local(url), opts);
         }
     }
-    Ok(Demux::plain(input_stoppable(&as_local(url), opts)?))
+    let again = opts.clone();
+    let name = as_local(url);
+    match input_stoppable(&name, opts) {
+        Ok(ictx) if first_packet_hidden(&ictx, &name) => drop(ictx),
+        // One so short that every packet of it was hidden is no recording
+        // to libavformat at all.
+        Err(e) if e != ff::Error::Exit && opens_on_a_stamp(&name) => {}
+        opened => return Ok(Demux::plain(opened?)),
+    }
+    Ok(Demux::plain(input_past_the_stamp(&name, again)?))
+}
+
+/// What [`Input::cache_salt`] ends with for a recording that opens on a stamp
+/// hiding its first packet.
+pub(crate) const PAST_THE_STAMP: &str = " past the first stamp";
+
+/// The most of a recording's head read to see how it opens.
+const OPENING_BYTES: usize = 3 * 192 + 5;
+
+/// Whether these bytes open on an arrival stamp that hides its packet from
+/// libavformat: a 0x47 in it, the byte a packet opens on.
+///
+/// **A read from the first byte then starts wrong, and stays so.** The stamps
+/// that follow within 2.4 ms hold the same byte in the same place, so every
+/// packet up to there was misread -- the tables and the first key picture
+/// among them: 55 packets of a Blu-ray clip, whose first three pictures and
+/// 0.1 s of sound were in no cut of it, the rest of its first GOP written with
+/// nothing to decode it from. One `.m2ts` in 256 opens so.
+/// [`crate::index::seek_byte`] is the same for a read that starts elsewhere,
+/// and says what the 0x80 is.
+fn opens_hidden(head: &[u8]) -> bool {
+    let runs = |from: usize, step: usize| {
+        head.len() > from && head[from..].iter().step_by(step).all(|&b| b == 0x47)
+    };
+    runs(4, 192)
+        && !runs(0, 188)
+        && (head[..4].contains(&0x47) || (head[0] == 0x80 && head.get(12) == Some(&0x47)))
+}
+
+/// Puts `pb`, at the start of its stream and not read yet, on the first
+/// packet where [`opens_hidden`]; answers the format to open it as, which
+/// libavformat is not to look for from there, or null with `pb` at the start
+/// again. What is read here is read again out of the buffer.
+///
+/// # Safety
+/// `pb` is open.
+unsafe fn past_the_first_stamp(pb: *mut ff::ffi::AVIOContext) -> *const ff::ffi::AVInputFormat {
+    let mut head = [0u8; OPENING_BYTES];
+    let got = ff::ffi::avio_read(pb, head.as_mut_ptr(), head.len() as c_int).max(0) as usize;
+    let hidden = opens_hidden(&head[..got]);
+    ff::ffi::avio_seek(pb, if hidden { 4 } else { 0 }, SEEK_SET);
+    if hidden { ff::ffi::av_find_input_format(c"mpegts".as_ptr()) } else { ptr::null() }
+}
+
+/// Whether the open of `name` as `ictx` met [`opens_hidden`]. Asked only of a
+/// stream in packets of 192 bytes: `ictx` is left as it is.
+fn first_packet_hidden(ictx: &ff::format::context::Input, name: &str) -> bool {
+    if ictx.format().name() != "mpegts" {
+        return false;
+    }
+    let mut size = 0i64;
+    // SAFETY: the context is open, and its option is only read.
+    let asked = unsafe {
+        ff::ffi::av_opt_get_int((*ictx.as_ptr()).priv_data, c"ts_packetsize".as_ptr(), 0, &mut size)
+    };
+    asked >= 0 && size == 192 && opens_on_a_stamp(name)
+}
+
+/// [`opens_hidden`] of the file `name`, read through a reader of its own that
+/// takes no more than the look needs.
+fn opens_on_a_stamp(name: &str) -> bool {
+    let mut head = [0u8; OPENING_BYTES];
+    // SAFETY: the reader is closed here, and `head` holds what is asked for.
+    unsafe {
+        let Ok(mut pb) = reader_on(name, ff::ffi::AVIO_FLAG_DIRECT as c_int, None) else {
+            return false;
+        };
+        let got = ff::ffi::avio_read(pb, head.as_mut_ptr(), head.len() as c_int).max(0) as usize;
+        ff::ffi::avio_closep(&mut pb);
+        opens_hidden(&head[..got])
+    }
+}
+
+/// A reader of `name`, under the rule [`open_with`] opens a recording by. The
+/// caller's to close.
+///
+/// # Safety
+/// Nothing to keep but that.
+unsafe fn reader_on(
+    name: &str,
+    flags: c_int,
+    stop: Option<&ff::ffi::AVIOInterruptCB>,
+) -> Result<*mut ff::ffi::AVIOContext, ff::Error> {
+    let named = CString::new(name).map_err(|_| ff::Error::InvalidData)?;
+    let mut opts: *mut ff::ffi::AVDictionary = ptr::null_mut();
+    set(&mut opts, "protocol_whitelist", protocols_for(name));
+    let mut pb: *mut ff::ffi::AVIOContext = ptr::null_mut();
+    let res = ff::ffi::avio_open2(
+        &mut pb,
+        named.as_ptr(),
+        ff::ffi::AVIO_FLAG_READ as c_int | flags,
+        stop.map_or(ptr::null(), |s| s as *const _),
+        &mut opts,
+    );
+    ff::ffi::av_dict_free(&mut opts);
+    if res < 0 { Err(ff::Error::from(res)) } else { Ok(pb) }
+}
+
+/// [`input_stoppable`] from the first packet on, past its stamp.
+fn input_past_the_stamp(path: &str, opts: ff::Dictionary) -> Result<ff::format::context::Input, ff::Error> {
+    let name = CString::new(path).map_err(|_| ff::Error::InvalidData)?;
+    let watched = STOP_READS.try_with(|s| s.try_borrow().ok().is_some_and(|f| f.is_some())).unwrap_or(false);
+    let stop = ff::ffi::AVIOInterruptCB {
+        callback: if watched { Some(open_interrupted) } else { None },
+        opaque: ptr::null_mut(),
+    };
+    let failed = |e: ff::Error| {
+        if watched && asked_to_stop() {
+            READS_STOPPED.with(|s| s.set(true));
+            read_cut();
+            return ff::Error::Exit;
+        }
+        e
+    };
+    // SAFETY: what is opened here is closed on every way out, by the context
+    // once it is its own.
+    unsafe {
+        let opening = Opening::new();
+        let mut pb = reader_on(path, 0, Some(&stop)).map_err(failed)?;
+        let mut ps = ff::ffi::avformat_alloc_context();
+        if ps.is_null() {
+            ff::ffi::avio_closep(&mut pb);
+            return Err(ff::Error::Other { errno: ff::util::error::ENOMEM });
+        }
+        let format = past_the_first_stamp(pb);
+        (*ps).interrupt_callback = stop;
+        (*ps).pb = pb;
+        let mut opts = opts.disown();
+        let res = ff::ffi::avformat_open_input(&mut ps, name.as_ptr(), format, &mut opts);
+        ff::Dictionary::own(opts);
+        if res < 0 {
+            // libavformat has freed the context and left the i/o alone.
+            ff::ffi::avio_closep(&mut pb);
+            return Err(failed(ff::Error::from(res)));
+        }
+        // The context's own from here on, to close with it.
+        (*ps).flags &= !(ff::ffi::AVFMT_FLAG_CUSTOM_IO as c_int);
+        let res = ff::ffi::avformat_find_stream_info(ps, ptr::null_mut());
+        drop(opening);
+        if res < 0 || (watched && asked_to_stop()) {
+            ff::ffi::avformat_close_input(&mut ps);
+            return Err(failed(ff::Error::from(res)));
+        }
+        Ok(ff::format::context::Input::wrap(ps))
+    }
 }
 
 /// What libavformat asks while it opens a file on a thread that
@@ -2933,7 +3118,7 @@ fn restamped(
         if generate_pts {
             set(&mut opts, "fflags", "+genpts");
         }
-        let err = ff::ffi::avformat_open_input(&mut ctx, ptr::null(), ptr::null_mut(), &mut opts);
+        let err = ff::ffi::avformat_open_input(&mut ctx, ptr::null(), past_the_first_stamp(pb), &mut opts);
         ff::ffi::av_dict_free(&mut opts);
         if err < 0 {
             // `avformat_open_input` has freed the context and left the i/o
@@ -3203,7 +3388,8 @@ fn open_through_head(path: &Path, name: &str, opts: ff::Dictionary) -> Result<De
         }
         let opening = Opening::new();
         let mut opts = opts.disown();
-        let res = ff::ffi::avformat_open_input(&mut ps, name.as_ptr(), ptr::null_mut(), &mut opts);
+        let format = past_the_first_stamp(pb);
+        let res = ff::ffi::avformat_open_input(&mut ps, name.as_ptr(), format, &mut opts);
         ff::Dictionary::own(opts);
         if res < 0 {
             // libavformat has freed the context and left the i/o alone.
@@ -4026,6 +4212,147 @@ mod tests {
         let rest = late.rest();
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].1.pts(), Some(6268));
+    }
+
+    /// A `.m2ts` whose first stamps hold a 0x47 -- or a 0x80 with one twelve
+    /// bytes on -- hands over its first packet, as one whose stamps do not;
+    /// and its kept work is told apart from an older version's.
+    #[test]
+    fn a_first_stamp_does_not_hide_its_packet() {
+        crate::init().ok();
+        fn table(pid: u8, mut body: Vec<u8>) -> Vec<u8> {
+            body.extend(crate::si::crc32(&body).to_be_bytes());
+            let mut p = [&[0x47, 0x40, pid, 0x10, 0][..], &body].concat();
+            p.resize(188, 0xFF);
+            p
+        }
+        // One programme, its one stream of private data in units of a packet.
+        let named = |stream: u8| table(0, vec![0, 0xB0, 13, stream, 1, 0xC1, 0, 0, 0, 1, 0xE0, 0x20]);
+        let mut packets = vec![
+            named(0),
+            table(0x20, vec![2, 0xB0, 18, 0, 1, 0xC1, 0, 0, 0xE1, 0x01, 0xF0, 0, 6, 0xE1, 0x01, 0xF0, 0]),
+        ];
+        for k in 0..60u8 {
+            let mut p = vec![0x47, 0x41, 0x01, 0x10 | (k & 15), 0, 0, 1, 0xBD, 0, 178, 0x80, 0x80, 5];
+            p.extend([0x21, 0, 0x21 | k << 1, 0, 1]);
+            p.resize(188, k);
+            packets.push(p);
+        }
+        let at = std::env::temp_dir().join(format!("first-stamp-{}.m2ts", std::process::id()));
+        let spec = at.to_string_lossy().to_string();
+        let met = |stamp: [u8; 4], packets: &[Vec<u8>]| {
+            // The clock goes on: the byte is there for the first few.
+            let stamps = std::iter::repeat_n(stamp, 8).chain(std::iter::repeat([0x10, 0, 0, 0]));
+            let bytes: Vec<u8> = packets.iter().zip(stamps).flat_map(|(p, s)| [&s[..], p].concat()).collect();
+            std::fs::write(&at, &bytes).unwrap();
+            let read = |mut ictx: Demux| {
+                let first = ictx.read_packets().next();
+                first.map(|(_, p)| (p.position(), p.data().map(|d| d[0])))
+            };
+            let through = open_through_head(&at, &spec, ff::Dictionary::new()).unwrap();
+            let salted = Input::parse(&spec).unwrap().cache_salt().is_some();
+            (read(demux(&spec).unwrap()), read(through), salted)
+        };
+        let want = Some((2 * 192, Some(0)));
+        // Eight packets, every one of them behind such a stamp.
+        assert_eq!(met([0x10, 0x47, 0, 0], &packets[..8]), (want, want, true));
+        assert_eq!(met([0x10, 0, 0, 0], &packets), (want, want, false));
+        for n in 0..4 {
+            let mut stamp = [0x10, 0, 0, 0];
+            stamp[n] = 0x47;
+            assert_eq!(met(stamp, &packets), (want, want, true), "a 0x47 at {n}");
+        }
+        assert_eq!(met([0x80, 0, 0, 0], &packets), (want, want, false));
+        // The table's own ninth byte, the first of the stream's number.
+        packets[0] = named(0x47);
+        assert_eq!(met([0x80, 0, 0, 0], &packets), (want, want, true));
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// The open past a first stamp is stopped wherever the stop comes, in the
+    /// open before it, in the look or in itself, and says so; and leaves
+    /// nothing open behind it.
+    #[test]
+    fn an_open_past_a_first_stamp_is_stopped() {
+        crate::init().ok();
+        let pat = section(0x00, 1, &[0x00, 0x00, 0xE0, 0x1F, 0x18, 0x20, 0xE1, 0x00]);
+        let map = pmt(&[(0x1B, 0x1011), (0x0F, 0x1100)]);
+        let mut ts = Vec::new();
+        for k in 0..400u32 {
+            let p = if k % 2 == 0 { section_packet(0, &pat) } else { section_packet(0x100, &map) };
+            ts.extend(if k < 8 { [0x10, 0x47, 0, k as u8] } else { [0x10, 0x48, 0, k as u8] });
+            ts.extend_from_slice(&p[4..]);
+        }
+        let path = std::env::temp_dir().join(format!("smartcut-stamp-stop-{}.m2ts", std::process::id()));
+        std::fs::write(&path, &ts).unwrap();
+        let name = path.to_str().unwrap();
+        // Of this file alone: other tests open theirs meanwhile.
+        #[cfg(target_os = "linux")]
+        let held = || {
+            let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            fds.filter(|f| std::fs::read_link(f.path()).is_ok_and(|to| to == path)).count()
+        };
+        let whole = open(name, false).map(|d| d.nb_streams()).unwrap();
+        let (mut at, mut stopped) = (0u32, 0);
+        loop {
+            let asked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let seen = asked.clone();
+            let _reads = stop_reads_when(move || {
+                seen.set(seen.get() + 1);
+                seen.get() > at
+            });
+            match open(name, false) {
+                Ok(d) => {
+                    assert_eq!(d.nb_streams(), whole);
+                    assert!(!reads_stopped());
+                    // Never asked as often as that: every place was tried.
+                    if asked.get() <= at {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    assert!(reads_stopped(), "stopped at question {at} and not said");
+                    stopped += 1;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            assert_eq!(held(), 0, "left open by a stop at question {at}");
+            at += 1;
+            assert!(at < 100_000);
+        }
+        assert!(stopped > 2, "{stopped} of {at}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Packets of 188 bytes with a 0x47 where a stamp's packet would be, and
+    /// a head too short to tell.
+    #[test]
+    fn only_a_stamp_hides_a_packet() {
+        let mut plain = vec![0u8; OPENING_BYTES];
+        plain.iter_mut().step_by(188).for_each(|b| *b = 0x47);
+        plain.iter_mut().skip(4).step_by(192).for_each(|b| *b = 0x47);
+        assert!(!opens_hidden(&plain));
+        assert!(!opens_hidden(&[]) && !opens_hidden(&[0x47; 4]));
+        let mut stamped = vec![0u8; OPENING_BYTES];
+        stamped.iter_mut().skip(4).step_by(192).for_each(|b| *b = 0x47);
+        assert!(!opens_hidden(&stamped));
+        stamped[2] = 0x47;
+        assert!(opens_hidden(&stamped));
+    }
+
+    /// A named pipe is refused, not opened: opening one waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_unopened() {
+        let at = std::env::temp_dir().join(format!("smartcut-pipe-{}.ts", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        if !std::process::Command::new("mkfifo").arg(&at).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let name = at.to_string_lossy().into_owned();
+        let said = [name.clone(), format!("file:{name}")].map(|n| Input::parse(&n).unwrap_err().to_string());
+        let _ = std::fs::remove_file(&at);
+        assert!(said.iter().all(|s| s.contains("is a pipe")), "{said:?}");
     }
 
     /// A DVD folder's piece as a `concatf` line: what `av_get_token` would

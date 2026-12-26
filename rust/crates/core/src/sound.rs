@@ -327,7 +327,11 @@ fn run(
         false,
         shape.src.on_a_ts,
         many,
-        Some(&crate::cut::SoundFile { pcm: file_pcm(output), holds: &holds }),
+        Some(&crate::cut::SoundFile {
+            pcm: file_pcm(output),
+            holds: &holds,
+            ts: crate::carry::family(output) == "ts",
+        }),
         None,
     )?;
     // A recording joined on whose sound is written another way cannot be
@@ -550,7 +554,19 @@ fn run(
              or a QuickTime file"
         ));
     }
-    if holds == 0 {
+    // Nor does a program stream answer for AAC and its like, or for linear PCM
+    // that is not its own, or a QuickTime file for the two its muxer writes
+    // into an MP4 alone: the muxer's bare "Invalid argument" at the header was
+    // all that was said.
+    let no_place = match family {
+        "ps" if crate::audio::uncompressed(declared) => {
+            !matches!(declared, ff::codec::Id::PCM_S16BE | ff::codec::Id::PCM_DVD)
+        }
+        "ps" => !crate::carry::holds(family, &crate::carry::name_of(declared)),
+        "mov" => matches!(declared, ff::codec::Id::FLAC | ff::codec::Id::OPUS),
+        _ => false,
+    };
+    if holds == 0 || no_place {
         // Signed eight bit samples are the one PCM a Matroska file turns
         // away, and the same samples at 24 bit are not.
         let wide = if declared == ff::codec::Id::PCM_S8 && octx.format().name() == "matroska" {
@@ -558,6 +574,20 @@ fn run(
         } else {
             ""
         };
+        if unreadable_in(octx.format().name(), declared) {
+            return Err(anyhow!(
+                "{output}: {declared:?} sound written into a .{} cannot be read back. Name the \
+                 file {} or .mka, which keep it as it is, or write it as linear PCM with \
+                 --audio-codec lpcm",
+                octx.format().name(),
+                match declared {
+                    ff::codec::Id::FLAC => ".flac",
+                    ff::codec::Id::AAC => ".m4a",
+                    ff::codec::Id::VORBIS => ".ogg",
+                    _ => ".opus",
+                }
+            ));
+        }
         // Linear PCM has no file named for it the way a codec has, and a
         // recording's PCM nobody asked to change is refused here with no
         // note before it (see `plan_audio`): the files that do hold it.
@@ -622,7 +652,14 @@ fn run(
         // See `crate::audio::settled_shape`.
         unsafe {
             let p = ost.parameters().as_mut_ptr();
-            if (*p).ch_layout.nb_channels != i32::from(setup.channels) {
+            // And linear PCM that names no channels the ordinary layout for its
+            // count, as the picture writer gives it (`unnamed` in
+            // [`crate::cut`]): a .mkv's into an .mp4 stopped on a bare
+            // "Invalid argument".
+            let unnamed = (*p).ch_layout.order == ff::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC
+                && (crate::audio::uncompressed(setup.target)
+                    || matches!(setup.target, ff::codec::Id::PCM_F64LE | ff::codec::Id::PCM_F64BE));
+            if (*p).ch_layout.nb_channels != i32::from(setup.channels) || unnamed {
                 ff::ffi::av_channel_layout_uninit(&mut (*p).ch_layout);
                 ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, i32::from(setup.channels));
             }
@@ -2459,12 +2496,10 @@ fn take_range(
                 && unsafe { ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index, ts, ff::ffi::AVSEEK_FLAG_BACKWARD) } >= 0;
             if !sought {
                 // Read as the first time, which is what there is.
-                let target = ((landing + src.start_time) * f64::from(ff::ffi::AV_TIME_BASE)) as i64;
-                ictx.seek(target, ..target)?;
+                crate::cut::seek_by_clock(&mut ictx, src, landing)?;
             }
         } else if landing > 0.0 {
-            let target = ((landing + src.start_time) * f64::from(ff::ffi::AV_TIME_BASE)) as i64;
-            ictx.seek(target, ..target)?;
+            crate::cut::seek_by_clock(&mut ictx, src, landing)?;
         } else {
             sound_from_head(&mut ictx, &src.input.url, track.stream_index)?;
         }
@@ -2688,11 +2723,9 @@ fn take_range(
             // asked for above (a clock in samples, an Ogg file's: the stamps
             // are taken as they are), it is asked for now, once, so the parser
             // has every packet in order; what is laid is as it was.
-            if track.codec == "vorbis" && lengths.vorbis_last.is_none() {
-                lengths.own(&packet);
-            }
-            let vorbis_own = lengths.vorbis_last.take().filter(|&own| own > 0.0);
-            if t >= range.1 {
+            let vorbis_own = if track.codec == "vorbis" { lengths.block(&packet) } else { None };
+            // See [`crate::cut::ON_THE_END`].
+            if t >= range.1 - crate::cut::ON_THE_END {
                 // **Not on a frame whose stamp alone is past the range**: one
                 // frame of a recording knocked seconds ahead by a damaged
                 // header, a gap after the frame before it and the frame after
@@ -2763,7 +2796,14 @@ fn take_range(
             // one. `at` is where the frame is counted from.
             let whole = dur;
             let own = lengths.again(&packet).filter(|&own| own > 0.0);
-            let (dur, at, long, sounds) = match own.and_then(|own| before_it.frame_before_a_hole(dur, own * held)) {
+            // Of Vorbis by its own rule: see [`crate::cut::Stated`].
+            let alone = match vorbis_own {
+                Some(block) if packet.duration() > 0 => {
+                    crate::cut::Stated::block_before_a_hole(dur, block, in_tb)
+                }
+                _ => own.and_then(|own| before_it.frame_before_a_hole(dur, own * held)),
+            };
+            let (dur, at, long, sounds) = match alone {
                 Some(one) => {
                     let at = t.max(range.0);
                     (((t + dur).min(range.1) - at).max(one), at, true, one)
@@ -3529,6 +3569,9 @@ pub(crate) fn put_back(packet: &mut ff::Packet, by: f64, tb: f64) {
 /// packet of sound over when the next one begins, so the frames in the last
 /// one before a dropout of more than five seconds had not been handed over
 /// yet, and up to 0.17 s of kept sound in front of the dropout was left out.
+/// At a few pictures a second the wait is counted in pictures
+/// ([`crate::cut::GONE_QUIET`]), and a track not met yet is waited for as
+/// well: see [`crate::cut::SoundRead`].
 ///
 /// None of these moves where an ordinary read ends: it ends on the first frame
 /// of the track past the range, long before the pictures are past it.
@@ -3539,8 +3582,12 @@ pub(crate) struct TrackStop {
     pictures: Option<f64>,
     /// How far the pictures have been read ahead of the track's frames.
     lead: f64,
-    /// The track's last frame, and the pictures' time when it was read.
-    heard: Option<(f64, f64)>,
+    /// The track's last frame, and the pictures' time and count when it was
+    /// read.
+    heard: Option<(f64, f64, usize)>,
+    /// The first picture's time, and how many have been read.
+    first: Option<f64>,
+    count: usize,
     /// Whether the read waits for a track gone quiet. The preview's do not:
     /// its meter asks many times a second.
     waits: bool,
@@ -3555,9 +3602,19 @@ impl TrackStop {
     /// is over.
     pub(crate) fn picture(&mut self, t: Option<f64>, end: f64) -> bool {
         let Some(t) = t else { return false };
+        let first = *self.first.get_or_insert(t);
+        self.count += 1;
         let stop = end + 5.0 + self.lead;
         if self.past.ends(t, stop, t >= stop) {
-            return !self.waits || !self.heard.is_some_and(|(at, when)| at < end && t - when <= GONE);
+            // On to where the cut with pictures would give the track up.
+            let near = t <= end + crate::cut::LAGGING;
+            let slow = near && t - first >= crate::cut::SLOW * self.count as f64;
+            let quiet = self.count <= crate::cut::GONE_QUIET;
+            let waited = self.heard.map_or(slow && quiet, |(at, when, count)| {
+                at < end
+                    && (t - when <= GONE || (near && self.count - count <= crate::cut::GONE_QUIET))
+            });
+            return !(self.waits && waited);
         }
         if t < stop {
             self.pictures = Some(self.pictures.map_or(t, |p| p.max(t)));
@@ -3569,7 +3626,7 @@ impl TrackStop {
     pub(crate) fn sound(&mut self, t: Option<f64>) {
         if let (Some(p), Some(t)) = (self.pictures, t) {
             self.lead = self.lead.max((p - t).min(crate::index::OUT_OF_PLACE));
-            self.heard = Some((t, p));
+            self.heard = Some((t, p, self.count));
         }
     }
 }
@@ -4123,7 +4180,16 @@ fn silent_frame(
         got.extend(packet.data().filter(|d| !d.is_empty()).map(<[u8]>::to_vec));
     }
     let middle = got.len() / 2;
-    got.into_iter().nth(middle).map(|bytes| (bytes, size as f64 / f64::from(rate)))
+    got.into_iter().nth(middle).map(|mut bytes| {
+        // Its spare bytes, which the recording's own next frame points back
+        // into: see [`crate::audio::hush_mp3_spare`].
+        if id == ff::codec::Id::MP3 {
+            crate::audio::hush_mp3_spare(&mut bytes);
+            // And as many of them as that frame may point back over.
+            crate::audio::room_after_mp3(&mut bytes);
+        }
+        (bytes, size as f64 / f64::from(rate))
+    })
 }
 
 /// `raw`, a raw AAC frame of ours, brought up to about `to` bytes (never
@@ -4261,20 +4327,27 @@ impl Lengths {
 
     pub(crate) fn of(&mut self, packet: &ff::Packet, tb: f64, said: f64) -> f64 {
         let Some(par) = self.par.as_ref() else { return said };
-        let rate = unsafe { (*par.as_ptr()).sample_rate };
+        let (rate, id) = (unsafe { (*par.as_ptr()).sample_rate }, par.id());
         if rate <= 0 {
             return said;
         }
         if tb * f64::from(rate) <= 1.0 {
             use ff::codec::Id;
             // Not of the three [`Lengths::again`] leaves out.
-            if whole_in_ticks(tb, rate) || matches!(par.id(), Id::VORBIS | Id::TRUEHD | Id::MLP) {
+            if whole_in_ticks(tb, rate) || matches!(id, Id::VORBIS | Id::TRUEHD | Id::MLP) {
                 return said;
             }
             return self.own(packet).map_or(said, |own| unrounded(said, own, tb));
         }
         let Some(exact) = self.own(packet) else { return said };
-        if (exact - said).abs() < tb {
+        // A Matroska TrueHD frame comes with no length, and `said` is then
+        // the spacing averaged over the track's first 256: a hole in the
+        // sound within its first 0.2 s made that 10 ms of a frame of 0.83,
+        // and a range of 3.7 s came out 47 s of sound.
+        let guessed = packet.duration() <= 0
+            && matches!(id, ff::codec::Id::TRUEHD | ff::codec::Id::MLP)
+            && packet.data().is_some_and(one_mlp_frame);
+        if guessed || (exact - said).abs() < tb {
             exact
         } else {
             said
@@ -4337,6 +4410,15 @@ impl Lengths {
 }
 
 impl Lengths {
+    /// The length of the Vorbis block in `packet`, asked once of each packet
+    /// in order: what reading its length has already found, where it has.
+    pub(crate) fn block(&mut self, packet: &ff::Packet) -> Option<f64> {
+        if self.vorbis_last.is_none() {
+            self.own(packet);
+        }
+        self.vorbis_last.take().filter(|&own| own > 0.0)
+    }
+
     /// [`Lengths::own`] asked a second time of a packet: not of Vorbis, whose
     /// parser keeps the block before and would answer as if the packet had
     /// followed itself, nor of TrueHD and MLP, whose MP4 samples hold several
@@ -4358,6 +4440,13 @@ impl Drop for Lengths {
             unsafe { ff::ffi::av_vorbis_parse_free(&mut self.vorbis) };
         }
     }
+}
+
+/// Whether a TrueHD or MLP packet holds one access unit and no more: its
+/// first two bytes state the unit's length, in 16-bit words, below a check
+/// nibble.
+fn one_mlp_frame(data: &[u8]) -> bool {
+    data.len() >= 2 && usize::from(u16::from_be_bytes([data[0], data[1]]) & 0x0fff) * 2 == data.len()
 }
 
 /// An ALAC track's frame length, from its magic cookie: libavformat leaves
@@ -4824,6 +4913,9 @@ pub(crate) fn pcm_in(file: ff::codec::Id, target: ff::codec::Id) -> ff::codec::I
 /// takes AAC either way it is framed, and AMR's its two kinds.
 fn answer(fmt: *const ff::ffi::AVOutputFormat, name: &str, id: ff::codec::Id) -> i32 {
     use ff::codec::Id;
+    if unreadable_in(name, id) {
+        return 0;
+    }
     let holds =
         unsafe { ff::ffi::avformat_query_codec(fmt, id.into(), ff::ffi::FF_COMPLIANCE_NORMAL) };
     if holds >= 0 {
@@ -4840,6 +4932,25 @@ fn answer(fmt: *const ff::ffi::AVOutputFormat, name: &str, id: ff::codec::Id) ->
     match takes {
         Some(takes) => i32::from(Id::from(own) == id || takes.contains(&id)),
         None => holds,
+    }
+}
+
+/// Whether the muxer `name` takes `id` and writes a file nothing reads.
+///
+/// libavformat's CAF muxer puts a frame length into the header that it never
+/// worked out for Opus and FLAC: "wrote x.caf" was said of files FFmpeg would
+/// not open again, and of others that stated a length of days or of a year.
+/// AAC it turns away itself, with "Not yet implemented in FFmpeg".
+///
+/// And AAC in a Wave64 is raw frames with nothing between them to say where
+/// each begins: four seconds were written and one could be decoded. Vorbis has
+/// no place there for its headers either, and not one of its packets could.
+fn unreadable_in(name: &str, id: ff::codec::Id) -> bool {
+    use ff::codec::Id;
+    match name {
+        "caf" => matches!(id, Id::OPUS | Id::FLAC | Id::AAC),
+        "w64" => matches!(id, Id::AAC | Id::VORBIS),
+        _ => false,
     }
 }
 
@@ -4901,12 +5012,43 @@ mod tests {
     fn a_container_of_its_own_codec_does_not_hold_aac() {
         use ffmpeg_next::codec::Id;
         let _ = ffmpeg_next::init();
-        for name in ["x.flac", "x.opus", "x.ogg", "x.amr"] {
+        for name in ["x.flac", "x.opus", "x.ogg", "x.amr", "x.caf", "x.w64"] {
             assert!(!super::file_holds(name, Id::AAC), "{name}");
         }
+        for id in [Id::OPUS, Id::FLAC] {
+            assert!(!super::file_holds("x.caf", id) && super::file_holds("x.mka", id));
+        }
+        assert!(super::file_holds("x.caf", Id::AC3) && super::file_holds("x.caf", Id::PCM_S16BE));
+        assert!(!super::file_holds("x.w64", Id::VORBIS) && super::file_holds("x.w64", Id::AC3));
         for name in ["x.aac", "x.m4a", "x.mp4", "x.mka"] {
             assert!(super::file_holds(name, Id::AAC), "{name}");
         }
+    }
+
+    /// A TrueHD frame a Matroska file hands over with no length is as long
+    /// as it says it is, whatever the spacing measured over a hole came to;
+    /// a packet of several units keeps what was measured.
+    #[test]
+    fn a_truehd_frame_of_no_length_is_not_the_measured_average() {
+        use ffmpeg_next as ff;
+        crate::init().unwrap();
+        let mut par = ff::codec::Parameters::new();
+        // SAFETY: plain fields of parameters this test owns.
+        unsafe {
+            let p = par.as_mut_ptr();
+            (*p).codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            (*p).codec_id = ff::ffi::AVCodecID::AV_CODEC_ID_TRUEHD;
+            (*p).sample_rate = 48_000;
+            (*p).frame_size = 40;
+        }
+        let mut lengths = super::Lengths::new(Some(par));
+        let one = ff::Packet::copy(&[0xa0, 0x04, 0, 0, 0, 0, 0, 0]);
+        assert!((lengths.of(&one, 0.001, 0.0107) - 40.0 / 48_000.0).abs() < 1e-12);
+        let two = ff::Packet::copy(&[0xa0, 0x02, 0, 0, 0xa0, 0x02, 0, 0]);
+        assert_eq!(lengths.of(&two, 0.001, 0.0107), 0.0107);
+        let mut said = one.clone();
+        said.set_duration(10);
+        assert_eq!(lengths.of(&said, 0.001, 0.010), 0.010);
     }
 
     #[test]

@@ -1764,7 +1764,9 @@ and the job goes to the end of its queue.
 that builds the index reads every stream back, which is minutes of work nobody
 wants after saying stop, so it does not run — and without an index, a written
 stream is one no programme points at, skipped by the next run's numbering and
-carried into any image made of the disc afterwards.
+carried into any image made of the disc afterwards. Pressed once the index is
+being written, `Stop export` leaves the disc finished in its folder, and the
+image alone is not made.
 
 ### Checking what was written
 

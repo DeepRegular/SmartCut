@@ -127,8 +127,17 @@ fn file(app: &tauri::AppHandle) -> Option<PathBuf> {
     Some(dir.join("windows.json"))
 }
 
+/// Window by window: one entry that is not a window's numbers -- edited by
+/// hand, or written by a later version -- is passed over, and the others keep
+/// their places. It used to take the whole file with it.
 fn read(path: &Path) -> Option<BTreeMap<String, Frame>> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let body = std::fs::read(path).ok()?;
+    let all: BTreeMap<String, serde_json::Value> = serde_json::from_slice(crate::unmarked(&body)).ok()?;
+    Some(
+        all.into_iter()
+            .filter_map(|(role, said)| Some((role, serde_json::from_value(said).ok()?)))
+            .collect(),
+    )
 }
 
 /// Take in what was left last time. Called once, before the first window is
@@ -371,4 +380,33 @@ pub fn save(app: &tauri::AppHandle) {
 /// owner left it is not a window to move into the middle of the screen.
 pub fn placed(role: &str) -> bool {
     locked(&PLACED).contains(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_entry_does_not_take_the_others() {
+        let mut at = std::env::temp_dir();
+        at.push(format!("smartcut-windows-{}.json", std::process::id()));
+        std::fs::write(
+            &at,
+            b"\xEF\xBB\xBF{\"main\":{\"width\":1180.0,\"height\":760.0,\"x\":5,\"y\":6,\"maximized\":false},\
+              \"editor\":{\"width\":1e400},\"batch\":{\"x\":99999999999,\"width\":900}}",
+        )
+        .unwrap();
+        // A number JSON cannot hold is the whole file's failure still.
+        assert!(read(&at).is_none());
+        std::fs::write(
+            &at,
+            b"\xEF\xBB\xBF{\"main\":{\"width\":1180.0,\"height\":760.0,\"x\":5,\"y\":6,\"maximized\":false},\
+              \"batch\":{\"x\":99999999999,\"width\":900}}",
+        )
+        .unwrap();
+        let all = read(&at).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all["main"].place(), Some((5, 6)));
+        let _ = std::fs::remove_file(&at);
+    }
 }

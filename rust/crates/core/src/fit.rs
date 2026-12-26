@@ -177,6 +177,75 @@ pub fn rates(src: &Source) -> Rates {
     }
 }
 
+/// The recording's tracks, each stating what it is priced at where it
+/// states nothing itself and what its codec is worth says nothing either.
+///
+/// **Lossless sound is not carried at a rate a codec is worth.** TrueHD and
+/// DTS-HD state none, and by [`worth`] are 64 kbit/s a channel and the DTS
+/// core's rate: an MPEG-2 Blu-ray's 5.1 TrueHD was priced at 384 kbit/s for
+/// the 1.5 to 5 Mbit/s it is, and what was fitted to a disc came out 10 to
+/// 17% larger than the disc. Where the pictures were counted, what such tracks take is what
+/// the file holds beyond everything else in it: never under the codec's
+/// figure, nor over the samples themselves.
+///
+/// For what goes into a transport stream. Any other file is priced as one
+/// that is, which is more than its sound takes, and is held to the
+/// recording's own rate besides.
+pub fn priced(src: &Source) -> Vec<crate::AudioInfo> {
+    let mut tracks = src.audios.clone();
+    let silent = |a: &crate::AudioInfo| lossless(&a.codec) && a.bit_rate.is_none_or(|r| r == 0);
+    if !tracks.iter().any(silent) {
+        return tracks;
+    }
+    let counted = src.video.bit_rate.filter(|r| r.is_finite() && *r > 0.0);
+    let (pictures, sound) = if src.on_a_ts { (TS_FRAMING, 1.1) } else { (1.0, 1.0) };
+    // A disc's packets carry four bytes more, which `Profile` knows by.
+    let packets = if on_a_disc(src) { 192.0 / 188.0 } else { 1.0 };
+    let said: f64 = tracks.iter().filter(|a| !silent(a)).map(audio_rate).sum();
+    // Over the pictures' own span, as the index counted them, where they
+    // begin well after the sound ([`crate::index::walk`]).
+    let first = src.points.first().map_or(0.0, |p| p.time);
+    let late = if first > (src.duration / 20.0).max(1.0) { first } else { 0.0 };
+    let counted = counted.map(|v| if late > 0.0 { v * (src.duration - late).max(0.0) / src.duration } else { v });
+    let left = counted
+        .map(|v| (file_rate(src) / packets - v * written_scale(src) * pictures) / sound - said);
+    share_out(&mut tracks, silent, left);
+    tracks
+}
+
+/// `left` bits a second over the tracks `silent` picks, by what their samples
+/// weigh. A track keeps its own price where nothing is known.
+fn share_out(
+    tracks: &mut [crate::AudioInfo],
+    silent: impl Fn(&crate::AudioInfo) -> bool,
+    left: Option<f64>,
+) {
+    let samples = |a: &crate::AudioInfo| {
+        f64::from(a.sample_rate) * f64::from(a.channels) * f64::from(a.bits.max(16))
+    };
+    let all: f64 = tracks.iter().filter(|a| silent(a)).map(samples).sum();
+    let Some(left) = left.filter(|l| l.is_finite() && all > 0.0) else {
+        return;
+    };
+    for a in tracks.iter_mut().filter(|a| silent(a)) {
+        let most = samples(a);
+        let rate = (left * most / all).min(most).max(audio_rate(a));
+        a.bit_rate = Some(rate as usize);
+    }
+}
+
+/// Codecs that keep every sample, whose rate is the material's. DTS states
+/// its rate where it is only the core.
+fn lossless(codec: &str) -> bool {
+    matches!(codec, "truehd" | "mlp" | "dts" | "flac" | "alac" | "wavpack" | "tta" | "ape" | "tak")
+}
+
+/// Whether the recording is in a disc's packets of 192 bytes.
+fn on_a_disc(src: &Source) -> bool {
+    let name = src.input.file.to_string_lossy().to_ascii_lowercase();
+    src.on_a_ts && (src.input.range.is_some() || name.ends_with(".m2ts") || name.ends_with(".mts"))
+}
+
 /// What the pictures take of a file whose pictures were never counted.
 ///
 /// A tenth off for everything else is what it comes to in a transport
@@ -245,7 +314,21 @@ pub fn audio_rate(a: &crate::AudioInfo) -> f64 {
 
 /// What a track's codec is ordinarily carried at, at its channels.
 pub(crate) fn worth(a: &crate::AudioInfo) -> usize {
-    ff::decoder::find_by_name(&a.codec).map_or(0, |c| crate::cut::derived_bit_rate(c.id(), a.channels))
+    codec_named(&a.codec).map_or(0, |id| crate::cut::derived_bit_rate(id, a.channels))
+}
+
+/// The codec a track's name says it is.
+///
+/// Not by the decoder's name alone: libav's for DTS is "dca". A stereo track
+/// turned into DTS was priced at its own 192 kbit/s for the 768 it is written
+/// at, and a DTS-HD track, which states no rate, at its samples: 6.9 Mbit/s
+/// for the 2 of one measured here, and an MPEG-2 recording with it was
+/// refused a disc it fits on with its pictures at three quarters.
+fn codec_named(name: &str) -> Option<ff::codec::Id> {
+    match name {
+        "dts" => Some(ff::codec::Id::DTS),
+        name => ff::decoder::find_by_name(name).map(|c| c.id()),
+    }
 }
 
 /// Whether a track's rate is one libav read off its first few frames, which
@@ -297,8 +380,8 @@ pub struct SoundAsked {
 /// linear PCM came out a gigabyte and more past the disc it was fitted to.
 pub fn rates_as_written(src: &Source, asked: &SoundAsked) -> Rates {
     let mut r = rates(src);
-    r.audio = src
-        .audios
+    let tracks = if asked.to_ts { priced(src) } else { src.audios.clone() };
+    r.audio = tracks
         .iter()
         .filter(|a| !asked.dropped.contains(&a.stream_index))
         .map(|a| written_rate(a, asked))
@@ -352,13 +435,7 @@ fn written_rate(a: &crate::AudioInfo, asked: &SoundAsked) -> f64 {
         let paid = u32::from(channels) + if asked.to_ts { u32::from(channels % 2) } else { 0 };
         return f64::from(rate) * f64::from(paid) * f64::from(bits);
     }
-    // Not by the decoder's name alone: libav's for DTS is "dca", and a stereo
-    // track turned into DTS was priced at its own 192 kbit/s for the 768 it
-    // is written at.
-    let id = match target {
-        "dts" => Some(ff::codec::Id::DTS),
-        name => ff::decoder::find_by_name(name).map(|c| c.id()),
-    };
+    let id = codec_named(target);
     let ordinary = id.map_or(0, |id| crate::cut::derived_bit_rate(id, channels));
     if let Some(b) = asked.bit_rate {
         // One the encoder will not open at is written at what the codec is
@@ -403,7 +480,11 @@ pub fn estimate(src: &Source, keeps: &[(f64, f64)], going: Going) -> Estimate {
     } else {
         Profile::of(src).busier(keeps)
     };
-    let mut out = estimate_kept(rates(src), seconds, busier, going);
+    let mut rates = rates(src);
+    if going == Going::Disc {
+        rates.audio = priced(src).iter().map(audio_rate).sum();
+    }
+    let mut out = estimate_kept(rates, seconds, busier, going);
     // **A cut into a file carries things a disc has no room for**, and the
     // largest of them by far is the data broadcast: the pages behind the blue
     // button are between a hundredth and a fifth of what a broadcast spends,
@@ -493,10 +574,7 @@ impl Profile {
     pub fn of(src: &Source) -> Profile {
         let framing = if !src.on_a_ts {
             1.0
-        } else if src.input.range.is_some() || {
-            let name = src.input.file.to_string_lossy().to_ascii_lowercase();
-            name.ends_with(".m2ts") || name.ends_with(".mts")
-        } {
+        } else if on_a_disc(src) {
             // A disc's packets are 192 bytes, as written.
             FRAMING
         } else {
@@ -890,6 +968,31 @@ mod tests {
         assert_eq!(audio_rate(&mkv), 48_000.0);
         // LATM is only ever in a transport stream.
         assert_eq!(audio_rate(&track("aac_latm", 2, Some(30_000))), 192_000.0);
+    }
+
+    /// TrueHD states no rate: what the file holds beyond the rest is its.
+    #[test]
+    fn lossless_sound_takes_what_the_file_has_left() {
+        let silent = |a: &crate::AudioInfo| lossless(&a.codec) && a.bit_rate.is_none();
+        let mut t = [track("truehd", 6, None), track("ac3", 6, Some(448_000)), track("truehd", 2, None)];
+        share_out(&mut t, silent, Some(4_000_000.0));
+        assert_eq!(t[0].bit_rate, Some(3_000_000));
+        assert_eq!(t[1].bit_rate, Some(448_000));
+        assert_eq!(t[2].bit_rate, Some(1_000_000));
+        // No more than its samples, no less than it was priced at, and as it
+        // was where nothing is known.
+        for (left, want) in [(Some(9e6), Some(4_608_000)), (Some(-1e6), Some(384_000)), (None, None)] {
+            let mut t = [track("truehd", 6, None)];
+            share_out(&mut t, silent, left);
+            assert_eq!(t[0].bit_rate, want);
+        }
+        // DTS-HD is no less than its core, and not all of its samples.
+        assert_eq!(audio_rate(&track("dts", 6, None)), 1_536_000.0);
+        for (left, want) in [(2e6, 2_000_000), (1e6, 1_536_000)] {
+            let mut t = [track("dts", 6, None)];
+            share_out(&mut t, silent, Some(left));
+            assert_eq!(t[0].bit_rate, Some(want));
+        }
     }
 
     /// What is written afresh follows a low rate and not a silent opening's.

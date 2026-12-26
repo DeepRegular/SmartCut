@@ -471,13 +471,19 @@ const TRAIL: f64 = 3.0;
 
 /// How much further than [`TRAIL`] a read goes for a sound track that the file
 /// stores far behind its pictures. See [`SoundRead`].
-const LAGGING: f64 = 600.0;
+pub(crate) const LAGGING: f64 = 600.0;
 
 /// How recently, in the pictures' decode time, a sound track has to have been
 /// read for [`SoundRead`] to count it as still arriving: a Matroska cluster of
 /// a slow recording holds many seconds of pictures between two runs of its
 /// sound.
 const STILL_ARRIVING: f64 = 30.0;
+
+/// And how many pictures have to have passed since, whatever time they span:
+/// [`STILL_ARRIVING`] is six pictures of a slide show with one every five
+/// seconds. No fewer than these pass in it at ten a second or more, so at any
+/// ordinary rate the time alone decides.
+pub(crate) const GONE_QUIET: usize = 300;
 
 /// Where a segment's read of each sound track has got to, and where the
 /// pictures had got to when it last moved.
@@ -491,41 +497,59 @@ const STILL_ARRIVING: f64 = 30.0;
 /// out with 4 s of sound, `--keep 3-20` with 3 of 17). So a read past its
 /// end goes on while a track that is not done is more than [`TRAIL`]
 /// behind the pictures **and still arriving** -- read within
-/// [`STILL_ARRIVING`] of the pictures' decode time now -- up to [`LAGGING`]
-/// past the end. A track
+/// [`STILL_ARRIVING`] of the pictures' decode time now, or within
+/// [`GONE_QUIET`] pictures -- up to [`LAGGING`] past the end. A track
 /// that stopped for good does not hold the read, nor one not met at all
 /// since the seek, and ordinary interleaving never lags by [`TRAIL`]: there
 /// the read stops at the same packet as it always did.
-struct SoundRead {
+///
+/// **A slow recording ([`SLOW`]) waits for a track it has not met, too.** An
+/// ffmpeg slide show of a picture every five seconds, written on a busy
+/// machine, had its sound in bursts up to 128 s behind its pictures. Given up
+/// between two of them, `--keep 237.3-360.7` came out with 40 s of silence in
+/// it; a range whose first burst had not come by its end lost its head, or
+/// was refused as having no sound. There are few pictures to read past, and
+/// no more than [`GONE_QUIET`] from where the read began are: held to
+/// [`LAGGING`] alone, every segment of a 5 fps recording behind the end of a
+/// track that stopped early read ten minutes of it (120 MB) for nothing.
+pub(crate) struct SoundRead {
     /// Per track: the time of its last packet read, and the pictures'
-    /// decode time when it was read.
-    at: Vec<Option<(f64, f64)>>,
+    /// decode time and count when it was read.
+    at: Vec<Option<(f64, f64, usize)>>,
     /// The pictures' decode time as far as the read has got.
     pictures: Option<f64>,
+    /// How many of them have been read.
+    count: usize,
+    /// Whether the recording is slow: see [`SLOW`].
+    slow: bool,
 }
 
 impl SoundRead {
-    fn new(tracks: usize) -> Self {
-        SoundRead { at: vec![None; tracks], pictures: None }
+    pub(crate) fn new(tracks: usize, src: &Source) -> Self {
+        let slow = src.video.frame_duration() >= SLOW;
+        SoundRead { at: vec![None; tracks], pictures: None, count: 0, slow }
     }
 
-    fn heard(&mut self, k: usize, t: f64) {
+    pub(crate) fn heard(&mut self, k: usize, t: f64) {
         if let Some(p) = self.pictures {
-            self.at[k] = Some((t, p));
+            self.at[k] = Some((t, p, self.count));
         }
     }
 
-    fn seen(&mut self, picture: f64) {
+    pub(crate) fn seen(&mut self, picture: f64) {
         self.pictures = Some(picture);
+        self.count += 1;
     }
 
     /// Whether a read past its end by more than [`TRAIL`] at the picture
     /// decoded at `picture` goes on for a sound track.
-    fn lags(&mut self, done: &[bool], picture: f64, seg_end: f64) -> bool {
-        self.seen(picture);
+    pub(crate) fn lags(&self, done: &[bool], picture: f64, seg_end: f64) -> bool {
         picture <= seg_end + TRAIL + LAGGING
             && self.at.iter().zip(done).any(|(a, &d)| {
-                !d && a.is_some_and(|(t, when)| picture - t > TRAIL && picture - when <= STILL_ARRIVING)
+                !d && a.map_or(self.slow && self.count <= GONE_QUIET, |(t, when, count)| {
+                    picture - t > TRAIL
+                        && (picture - when <= STILL_ARRIVING || self.count - count <= GONE_QUIET)
+                })
             })
     }
 }
@@ -765,7 +789,7 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
         return (from, to);
     }
     // The cutter's own slack for a bound on a picture.
-    let tol = fd * 1e-3;
+    let tol = edge_slack(fd);
     let slack = on_a_picture_slack(video);
     let near_a_seam = |t: f64| src.joins.iter().any(|s| s.time > t - 2.0 * fd && s.time < t + 2.25 * fd);
     let own = |s: &Segment| s.kind == SegmentKind::Reencode && s.retouch.is_none();
@@ -782,12 +806,6 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     // at 30 fps, picture 95): that picture was written and the sound laid
     // from the one after, a frame ahead of the pictures for the whole range.
     let after = |t: f64| crate::plan::picture_after(src, just_under(t - tol), 0.0).map(|p| p + ahead);
-    // The first picture to begin at `t` or after it, as the re-encode takes
-    // it (`t >= start - tol`), where that is between pictures.
-    let next = |t: f64| -> Option<f64> {
-        let p = after(t)?;
-        (p - t > slack && p - t < least).then_some(p)
-    };
     // A recording of stills keeps the picture on screen where the range
     // opens, from where [`still_up_from`] puts it, wherever there is one:
     // after the first picture. And its end is where the last picture stops:
@@ -867,8 +885,43 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     // so its sound does.
     if plan.segments.last().is_some_and(own) && (stills || !near_a_seam(to)) && to < src.duration {
         if !stills {
-            if let Some(q) = next(to) {
+            // **Not to a picture past a missing one.** At a constant rate the
+            // cutter shows the last picture for its own length or up to the
+            // range's end ([`held_to_the_end`]), so a range ended where a
+            // picture was dropped ends there, and so does its sound: run on
+            // to the picture after the hole, the next range's sound opened a
+            // picture late, 33 ms of what was cut away before it and two AAC
+            // frames of its own head gone. With no picture missing, the next
+            // one begins where the last one's length ends.
+            //
+            // Told as `held` tells it of the range's start: MPEG-2 film
+            // holds a picture for three fields. Nor asked where whole frames
+            // are repeated (film at 59.94p), which hold it for three frames.
+            // No picture on screen there at all is a hole of two or more.
+            //
+            // Both pictures off one read ([`crate::plan::picture_on_and_after`]).
+            let repeats = video.pulldown
+                || matches!(video.codec.as_str(), "mpeg1video" | "mpeg2video" | "vc1");
+            let steady = !video.variable_rate && !(repeats && fd < 1.0 / 40.0);
+            let (last, q) = if steady {
+                let look = (3.0 * video.time_base).min(fd / 3.0).max(fd * 1e-3);
+                let (last, q) =
+                    crate::plan::picture_on_and_after(src, to - tol - look - 1e-9, just_under(to - tol), 0.0);
+                (last, q.map(|p| p + ahead))
+            } else {
+                (None, after(to))
+            };
+            let reach = if repeats { 1.75 } else { 1.5 } * fd;
+            let over = |q: f64| steady && last.is_none_or(|last| q - last > reach);
+            if let Some(q) = q.filter(|&q| q - to > slack && q - to < least && !over(q)) {
                 to = q;
+            } else if let Some(last) = last.filter(|_| !repeats && q.is_some_and(over)) {
+                // Ended part-way through the last picture before the hole,
+                // which the cutter still shows for its whole length.
+                let end = last + ahead + fd;
+                if end - to > slack && end - to < least {
+                    to = end;
+                }
             }
         } else if let Some(unit) = unit {
             // Where the last picture stops: a whole number of fields from a
@@ -1502,8 +1555,13 @@ struct AudioTrack {
     /// The lengths its last few packets were stated at. See [`Stated`].
     stated: Stated,
     /// Where the track's last frame read by the segment's loop ended, on the
-    /// recording's clock. See [`put_back_together`].
+    /// recording's clock (its first one's start where the file is no transport
+    /// stream); `None` until it has read one. See [`put_back_together`] and
+    /// [`sound_stored_ahead`].
     came: Option<f64>,
+    /// Where the reel's track (the reel by its [`Source`]'s address) begins
+    /// or is over, once [`sound_stored_ahead`] has come to that.
+    known: Option<(usize, f64, f64)>,
     /// Where the last frame handed to the re-encoder reaches, on the
     /// recording's clock: what `end_doubted` measures a re-encoded track's
     /// frame against, `end` being the copy's. See `past_end` in
@@ -2266,19 +2324,24 @@ impl Writer {
         // at or after it, each a tick or more later than the one before --
         // and it is taken only there, so a recording the lead-in already
         // suited is written exactly as it was.
-        let past = match self.first_shown {
-            _ if self.depth <= 0 => next_in_display,
-            _ if self.shown.len() as i64 >= self.depth => self.shown[0],
+        let gone = self.shown.len() as i64;
+        let back = |depth: i64| match self.first_shown {
+            _ if depth <= 0 => next_in_display,
+            _ if gone >= depth => self.shown[(gone - depth) as usize],
             // Before `depth` pictures have gone, as many ticks before the
             // first as are missing: still climbing, still early.
-            Some(first) => first - (self.depth - self.shown.len() as i64),
-            None => next_in_display - self.depth,
+            Some(first) => first - (depth - gone),
+            None => next_in_display - depth,
         };
+        let past = back(self.depth);
+        // Where pictures come as fields, each frame of `depth` is two of
+        // them. See below.
+        let past_fields = back(2 * self.depth);
         if self.first_shown.is_none() {
             self.first_shown = Some(next_in_display);
         }
         self.shown.push_back(next_in_display);
-        while self.shown.len() as i64 > self.depth.max(0) {
+        while self.shown.len() as i64 > 2 * self.depth.max(0) {
             self.shown.pop_front();
         }
         // **A program stream of MPEG-1/MPEG-2 is given the MPEG model's own
@@ -2324,6 +2387,14 @@ impl Writer {
         };
         if crowds(dts) {
             dts = settle(lead.min(past));
+            // Counted in fields where they are what is handed over, or a
+            // field right after a P frame's pair had no room: a recorder's
+            // 1080i that lost the second field of one B frame and the first
+            // of the next went out without the field between them, and what
+            // was predicted from it was wrong to the next entry point.
+            if crowds(dts) && (e.fields < 2 * self.sub || self.pending.iter().any(|p| p.fields < 2 * self.sub)) {
+                dts = settle(lead.min(past_fields));
+            }
         }
         // Where the two cannot both be met the picture has nowhere to go: its
         // display position is behind one already written, which is what a
@@ -2881,9 +2952,11 @@ impl Writer {
         // Not counted where the frame is one of the sound the cut took
         // away, claimed only because the track looked behind: see
         // `cut_away` in [`take_audio`]. Left out, it is what the cut asked
-        // for, and nothing was lost.
+        // for, and nothing was lost. Nor a frame an edit list hides, which no
+        // player sounds: a clip split in two with nothing taken out was said
+        // to have lost 48.
         if clashes {
-            if !cut_away {
+            if !cut_away && !crate::hidden_by_edit(&packet) {
                 self.audio[track].dropped += 1;
             }
             // **At the same instant as the last frame written, the instant is
@@ -4656,6 +4729,13 @@ fn take_audio(
         }
         _ => writer.audio[audio.track].frame_secs,
     };
+    // A block of Vorbis is as long as it and the block before make it, so its
+    // own length is asked of every packet, in order, whatever becomes of it.
+    let block = if audio.info.codec == "vorbis" {
+        writer.lengths_of(&src.input.url, audio.in_index).block(&packet)
+    } else {
+        None
+    };
     // What the packets before this one were stated at. See [`Stated`].
     let stated = writer.audio[audio.track].stated;
     writer.audio[audio.track].stated.saw(dur);
@@ -4672,12 +4752,19 @@ fn take_audio(
     let stills_end = comes_as_stills(&src.video)
         && !src.video.variable_rate
         && audio.range_out < seg.end - on_a_picture_slack(&src.video);
+    //
+    // **Nor into a frame that begins right on the range's end**, to the bit
+    // or not: the frame at 35.52 s of 48 kHz sound is stamped 1704960, which
+    // times 1/48000 is 35.519999999999996, and `--keep 34-35.52` had 21 ms of
+    // what was cut away at full level at its end, behind the fade-out too.
+    // Not between two segments of a range, the next of which takes a frame
+    // from `seg.start` on.
     let seg_end = if seg.end < audio.planned_out {
         seg.end
     } else if stills_end {
-        audio.range_out
+        audio.range_out - ON_THE_END
     } else {
-        audio.range_out.max(seg.end)
+        audio.range_out.max(seg.end) - ON_THE_END
     };
     let past_end = t >= seg_end;
 
@@ -4784,8 +4871,9 @@ fn take_audio(
     // opening in the first half of a dropout claimed the frame in front of
     // it, sound the cut took away, up to seconds from before the range: laid
     // there, or refused as clashing with the range before and said to be
-    // lost. Vorbis, whose own length depends on the block before, is left as
-    // it is, and so are TrueHD and MLP, whose MP4 samples hold several frames.
+    // lost. Vorbis, whose blocks are of two sizes, is asked by a rule of its
+    // own ([`Stated::block_before_a_hole`]); TrueHD and MLP, whose MP4 samples
+    // hold several frames, are left as they are.
     let range_end = if comes_as_stills(&src.video)
         && !src.video.variable_rate
         && audio.range_out < audio.planned_out - on_a_picture_slack(&src.video)
@@ -4805,7 +4893,12 @@ fn take_audio(
     } else {
         0.0
     };
-    let alone = stated.frame_before_a_hole(dur, own);
+    let alone = match block {
+        Some(block) if packet.duration() > 0 && !past_end && (t + dur > range_end || opens_early) => {
+            Stated::block_before_a_hole(dur, block, audio.in_tb)
+        }
+        _ => stated.frame_before_a_hole(dur, own),
+    };
     let long = alone.is_some();
     let sounds = alone.unwrap_or(dur);
     let claimed = if first_segment {
@@ -5119,6 +5212,17 @@ impl Stated {
         let (one, past) = if usual.is_finite() { (own.max(usual), 1.5) } else { (own, 4.0) };
         (dur > past * one).then_some(one)
     }
+
+    /// The same of a block of Vorbis, whose own length `own` is read with the
+    /// block before it in hand. **Only well past it**: a block after one of
+    /// the other size is stated up to 2.25 times its own length by what wrote
+    /// the recording, with nothing missing. Left out altogether, a range of
+    /// an `.mp4` ending inside a dropout counted the rest of the dropout into
+    /// where its sound reaches, and the next range's opened up to that much
+    /// late (0.73 s of a 2 s dropout). As `--verify` asks it.
+    pub(crate) fn block_before_a_hole(dur: f64, own: f64, tb: f64) -> Option<f64> {
+        (own > 0.0 && dur > own + 1.5 * tb && dur > 2.5 * own).then_some(own)
+    }
 }
 
 #[cfg(test)]
@@ -5157,6 +5261,20 @@ mod stated_tests {
         assert_eq!(after(&[], 2.0 * f, f), None);
         assert_eq!(after(&[], 5.0 * f, f), Some(f));
         assert_eq!(after(&[f; 3], 5.0 * f, 0.0), None);
+    }
+
+    /// A Vorbis block after one of the other size is no dropout; a block
+    /// stated over two lost ones is.
+    #[test]
+    fn a_vorbis_dropout_is_told_from_a_change_of_blocks() {
+        let rate = 48_000.0;
+        let (short, mixed, long) = (128.0 / rate, 576.0 / rate, 1024.0 / rate);
+        for (stated, own) in [(short, short), (mixed, mixed), (long, long), (long, mixed), (2.25 * short, short)] {
+            assert_eq!(Stated::block_before_a_hole(stated, own, 1.0 / rate), None);
+        }
+        assert_eq!(Stated::block_before_a_hole(3.0 * long, long, 1.0 / rate), Some(long));
+        assert_eq!(Stated::block_before_a_hole(2.0, short, 1.0 / rate), Some(short));
+        assert_eq!(Stated::block_before_a_hole(1.0, 0.0, 1.0 / rate), None);
     }
 
     /// A chunk's short last packet does not make the packet it is.
@@ -7122,13 +7240,33 @@ fn seek_to(ictx: &mut crate::input::Demux, src: &Source, time: f64) -> Result<()
             return Ok(());
         }
     }
-    let target = if landing <= 0.0 {
-        crate::input::head_seek(ictx)
-    } else {
-        ((landing + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64
-    };
-    ictx.seek(target, ..target).context("seek failed")?;
-    Ok(())
+    if landing <= 0.0 {
+        let target = crate::input::head_seek(ictx);
+        ictx.seek(target, ..target).context("seek failed")?;
+        return Ok(());
+    }
+    seek_by_clock(ictx, src, landing)
+}
+
+/// Seek to `landing`, past the recording's start: by the clock, or by the
+/// byte of the entry point there where that cannot be done.
+///
+/// **libavformat looks for a time in a transport stream by reading stamps
+/// here and there in the file, and gives up where it finds none**: thirty
+/// megabytes with four holes of noughts in them, 128 KB each (a copy off a
+/// failing disk, an unfinished download), refused every cut from five seconds
+/// on with "seek failed", ranges with no hole in them included. The walk has
+/// been through the file and knows the bytes.
+pub(crate) fn seek_by_clock(ictx: &mut crate::input::Demux, src: &Source, landing: f64) -> Result<()> {
+    let target = ((landing + src.start_time) * ff::ffi::AV_TIME_BASE as f64) as i64;
+    let Err(e) = ictx.seek(target, ..target) else { return Ok(()) };
+    if src.byte_seekable && ictx.format().name() == "mpegts" {
+        let at = crate::index::entry_before(&src.points, landing, 1e-6).map_or(0, |p| p.pos);
+        if at >= 0 && crate::index::seek_byte(ictx, at) {
+            return Ok(());
+        }
+    }
+    Err(e).context("seek failed")
 }
 
 /// Which of a DVD's subtitle streams a segment's read still waits on: each
@@ -8025,6 +8163,181 @@ fn put_back_together<'a, I>(
     track.came = time(packet).map(|(t, dur)| t + dur);
 }
 
+/// Whether a field coded on its own, shown at `t`, can be the other half of
+/// the frame whose first field was shown at `first`: half a frame on, or on
+/// the same stamp.
+///
+/// **Not the field that happens to come next.** Fields were paired by
+/// counting them, and where reception had lost the first field of one frame
+/// of a recorder's 1080i, its second was put with the next frame's first and
+/// every pair after it was a field out, its second field stamped beside a
+/// picture shown frames away: 181 of 602 pictures misplaced, in a cut that
+/// played back and forth to its end.
+fn one_frame(first: f64, t: f64, fd: f64) -> bool {
+    (t - first).abs() < 0.75 * fd
+}
+
+#[cfg(test)]
+mod one_frame_tests {
+    #[test]
+    fn a_field_whose_other_half_was_lost_opens_no_pair() {
+        let fd = 1001.0 / 30000.0;
+        for start in [0.0, 5.005, 7200.0 * 1.001] {
+            assert!(super::one_frame(start, start + fd / 2.0, fd));
+            assert!(super::one_frame(start, start, fd));
+            // On a millisecond clock.
+            assert!(super::one_frame((start * 1e3).round() / 1e3, ((start + fd / 2.0) * 1e3).round() / 1e3, fd));
+            // The frame after, the B pictures ahead of it, the next P.
+            for frames in [1.0, -1.0, 3.0, -2.0, -2.5, 2.5] {
+                assert!(!super::one_frame(start, start + frames * fd, fd), "{frames}");
+            }
+        }
+    }
+}
+
+/// Pictures further apart than this are a slow recording, whose encoder can
+/// hold them back past what a muxer waits. See [`sound_stored_ahead`].
+pub(crate) const SLOW: f64 = 0.1;
+
+/// Sound this far past the pictures read beside it, in seconds, was stored
+/// ahead of its own: more than any muxer's interleaving comes to.
+const AHEAD: f64 = 1.0;
+
+/// The segment's sound that the file stores in front of where the segment's
+/// read began: what it holds from the segment's start up to `met`, the first
+/// frame that read came to (infinite where it came to none).
+///
+/// **A read is sought by the pictures, and a slow recording can keep its
+/// sound far ahead of them.** x264 holds dozens of pictures back, and at one
+/// picture every five seconds libavformat's muxer stops waiting for them
+/// after ten seconds of sound: an ffmpeg slide show in `.mkv` had its first
+/// 49.8 s of sound in front of its second picture. A copy that began at the
+/// key picture of 30 s read none of its own, and `--keep 20-60` came out
+/// with 15 s of silence in the middle and nothing said. [`SoundRead`] is for
+/// the other way round. The sound-only writer seeks again by the track, and
+/// so does this.
+///
+/// Asked only where the read met no frame before the segment's own start:
+/// with its sound beside its pictures the seek lands ahead of both. And then
+/// only where the frame it did meet is more than [`AHEAD`] past the pictures
+/// read by then (`pictures`), or the recording varies or is slow ([`SLOW`]):
+/// one that holds a picture for half a minute states an ordinary rate all the
+/// same. A hole in the sound has nothing in it to find, and what is written
+/// does not change; the second read ends at the segment's own pictures.
+#[allow(clippy::too_many_arguments)]
+fn sound_stored_ahead(
+    audio: &AudioCtx,
+    src: &Source,
+    seg: &Segment,
+    first_segment: bool,
+    met: f64,
+    pictures: Option<f64>,
+    writer: &mut Writer,
+    done: &mut bool,
+) -> Result<()> {
+    if *done || met <= seg.start || !src.joins.is_empty() {
+        return Ok(());
+    }
+    // Next to where the read's pictures have got to there is a hole in the
+    // sound, which has nothing in it to find.
+    let ahead = met.is_finite() && met - pictures.unwrap_or(seg.start) > AHEAD;
+    if !(ahead || src.video.variable_rate || src.video.frame_duration() >= SLOW) {
+        return Ok(());
+    }
+    if std::env::var("SMARTCUT_DEBUG").is_ok() {
+        crate::say!("  sound looked for ahead of the pictures: met {met:.4}, segment from {:.4}", seg.start);
+    }
+    let landing = (seg.start - 0.5).max(0.0);
+    let reel = std::ptr::from_ref(src) as usize;
+    let known = writer.audio.get(audio.track).and_then(|t| t.known);
+    if known.is_some_and(|(of, from, to)| of == reel && (landing < from || landing > to + 1.0)) {
+        return Ok(());
+    }
+    let Ok(mut ictx) = crate::input::demux(&src.input.url) else { return Ok(()) };
+    if landing > 0.0 {
+        let ts = ((landing + src.start_time) / audio.in_tb) as i64;
+        let index = std::os::raw::c_int::try_from(audio.in_index).unwrap_or(-1);
+        // SAFETY: the context is open and nothing else is reading it.
+        let sought = index >= 0
+            && unsafe { ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index, ts, ff::ffi::AVSEEK_FLAG_BACKWARD) } >= 0;
+        // **A Matroska file's reader looks for the track's next frame to the
+        // end of the file**, and an MP4's index has every frame. Where the
+        // track begins only later, or is over, there is nothing to find, and
+        // that is remembered: of a track that stopped early in a two-hour
+        // recording, or began late, the whole file was read for every segment
+        // without it.
+        let format = ictx.format().name().to_string();
+        if format.contains("matroska") || format.contains("mp4") {
+            // SAFETY: the stream is the open context's, and each entry is read
+            // before anything else touches it.
+            let entry = |of_last: bool| unsafe {
+                let st = *(*ictx.as_ptr()).streams.add(audio.in_index);
+                let n = ff::ffi::avformat_index_get_entries_count(st);
+                ff::ffi::avformat_index_get_entry(st, if of_last { n - 1 } else { 0 })
+                    .as_ref()
+                    .map(|e| e.timestamp as f64 * audio.in_tb - src.start_time)
+            };
+            let (from, to) = if sought {
+                (f64::NEG_INFINITY, entry(true).unwrap_or(f64::INFINITY))
+            } else {
+                (entry(false).unwrap_or(f64::INFINITY), f64::INFINITY)
+            };
+            if landing < from || landing > to + 1.0 {
+                if let Some(track) = writer.audio.get_mut(audio.track) {
+                    track.known = Some((reel, from, to));
+                }
+                return Ok(());
+            }
+        }
+        if !sought {
+            return Ok(());
+        }
+    }
+    let video = src.video.stream_index;
+    crate::input::keep_only(&mut ictx, &[video, audio.in_index]);
+    for (stream, packet) in ictx.read_packets() {
+        if stream.index() == video {
+            // The segment's own pictures: from here on its read has been.
+            let shown = packet.pts().filter(|_| packet.is_key());
+            let at = packet.dts().or(shown).map(|p| p as f64 * src.video.time_base - src.start_time);
+            if at.is_some_and(|at| at >= seg.start) {
+                break;
+            }
+            continue;
+        }
+        if stream.index() != audio.in_index {
+            continue;
+        }
+        let Some(t) = packet.pts().map(|p| p as f64 * audio.in_tb - src.start_time) else { continue };
+        // Landed on the last frame before a long hole: nothing was missed.
+        if t >= met || t < landing - LAGGING {
+            break;
+        }
+        *done = take_audio(audio, src, seg, first_segment, packet, None, writer)?;
+        if *done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// [`sound_stored_ahead`] for the tracks a segment's read met no frame of at
+/// all: all of the segment's sound lies in front of its pictures.
+fn rest_of_the_sound(
+    src: &Source,
+    seg: &Segment,
+    ctx: &SegmentCtx,
+    done: &mut [bool],
+    writer: &mut Writer,
+) -> Result<()> {
+    for (audio, done) in ctx.audio.iter().zip(done) {
+        if writer.audio.get(audio.track).is_some_and(|t| t.came.is_none()) {
+            sound_stored_ahead(audio, src, seg, ctx.first, f64::INFINITY, None, writer, done)?;
+        }
+    }
+    Ok(())
+}
+
 /// One sound packet of track `k` read by a segment's loop, through
 /// [`crate::input::LateFrames`] into [`take_audio`], with where the track's
 /// next frame is stamped wherever [`asks_next`] wants it: for a frame held
@@ -8041,6 +8354,7 @@ fn take_sound<'a, I>(
     late: &mut crate::input::LateFrames,
     ahead: &mut std::collections::VecDeque<(ff::format::stream::Stream<'a>, ff::Packet, bool)>,
     packets: &mut poc_seam::Paired<'a, I>,
+    pictures: Option<f64>,
     writer: &mut Writer,
     done: &mut bool,
 ) -> Result<()>
@@ -8048,6 +8362,19 @@ where
     I: Iterator<Item = (ff::format::stream::Stream<'a>, ff::Packet)>,
 {
     let mut packet = packet;
+    // The first frame of the track this segment's read has met.
+    if writer.audio.get(audio.track).is_some_and(|t| t.came.is_none()) {
+        if let Some(met) = packet.pts().map(|p| p as f64 * audio.in_tb - src.start_time) {
+            sound_stored_ahead(audio, src, seg, first_segment, met, pictures, writer, done)?;
+            // [`put_back_together`] keeps it on a transport stream.
+            if !src.on_a_ts {
+                writer.audio[audio.track].came = Some(met);
+            }
+        }
+        if *done {
+            return Ok(());
+        }
+    }
     if src.on_a_ts {
         put_back_together(audio, src, seg, &mut packet, ahead, packets, writer);
     }
@@ -8127,7 +8454,7 @@ fn copy_segment(
     let mut span = Span::default();
     // Where the previous picture went, when it was the first field of a pair
     // and the next one completes it. See where the pair is placed.
-    let mut first_field: Option<i64> = None;
+    let mut first_field: Option<(i64, f64)> = None;
     // The sequence a picture's slices are read by, as the stream restates it
     // in front of each entry point -- not only the one the recording opened
     // on. A cut of a recorder's PAFF recording opens on the encoder's MBAFF
@@ -8279,7 +8606,7 @@ fn copy_segment(
     // in step, and stopping on either would truncate the other.
     let mut audio_done = vec![false; ctx.audio.len()];
     // See [`SoundRead`].
-    let mut heard = SoundRead::new(ctx.audio.len());
+    let mut heard = SoundRead::new(ctx.audio.len(), src);
     let mut caption_done = vec![false; ctx.captions.len()];
     let mut graphics_done = graphics_read(ctx);
     // A recording with no subtitles of this kind is done with them before it
@@ -8340,6 +8667,7 @@ fn copy_segment(
                         &mut late,
                         &mut ahead,
                         &mut packets,
+                        heard.pictures,
                         writer,
                         &mut done,
                     )?;
@@ -8591,6 +8919,14 @@ fn copy_segment(
         // Never in the middle of a field pair, though: half a frame is not a
         // frame, and the access point that ends a copy opens one, so a pair
         // left open here can only be one the fallback below caught partway.
+        //
+        // Nor held back by a field whose other half was lost: the picture
+        // after it opens a frame of its own.
+        first_field = first_field.filter(|&(_, first)| one_frame(first, t, fd));
+        if last_copied && first_field.is_none() {
+            video_done = true;
+            continue;
+        }
         if let Some(until) = seg.copy_until.filter(|_| first_field.is_none()) {
             // **Or where it was read**, for an index kept from before the
             // walk put a damaged key picture back ([`crate::index::strays`]):
@@ -8703,13 +9039,13 @@ fn copy_segment(
             ),
             first_field.take(),
         ) {
-            (true, Some(first)) => {
+            (true, Some((first, _))) => {
                 second_field = true;
                 (first + ctx.grid.sub, ctx.grid.sub)
             }
             (true, None) => {
                 let at = display_base + slot;
-                first_field = Some(at);
+                first_field = Some((at, t));
                 // A field, in the timeline's units, as the second one is.
                 (at, ctx.grid.sub)
             }
@@ -8972,6 +9308,7 @@ fn copy_segment(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
+    rest_of_the_sound(src, seg, ctx, &mut audio_done, writer)?;
     packets.inner().inner().finished()?;
     if !started {
         // **Two things look the same here and only one of them is a seek.**
@@ -10393,6 +10730,40 @@ fn dovi_fallback(params: &ff::codec::Parameters) -> bool {
     }
 }
 
+/// The profile this stream's Dolby Vision record states and what its base
+/// layer is on its own: what two recordings under one record have to share.
+fn dovi_kind(params: &ff::codec::Parameters) -> Option<[u8; 2]> {
+    // SAFETY: the stream's own side data, read while the parameters are held.
+    // The fields are the ones [`dovi_fallback`] reads.
+    unsafe {
+        let p = params.as_ptr();
+        let sd = ff::ffi::av_packet_side_data_get(
+            (*p).coded_side_data,
+            (*p).nb_coded_side_data,
+            ff::ffi::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF,
+        );
+        if sd.is_null() || (*sd).data.is_null() || (*sd).size < 8 {
+            return None;
+        }
+        Some([*(*sd).data.add(2), *(*sd).data.add(7)])
+    }
+}
+
+/// Whether every reel with a part in the output brings Dolby Vision of the
+/// master's own kind. Opened only for a join under a Dolby Vision master.
+fn all_dovi(params: &ff::codec::Parameters, reels: &[Reel], plans: &[Vec<RangePlan>], master: usize) -> bool {
+    let kind = dovi_kind(params);
+    kind.is_some()
+        && reels.iter().zip(plans).enumerate().all(|(n, (reel, plans))| {
+            n == master
+                || plans.is_empty()
+                || open_input(&reel.src.input.url)
+                    .ok()
+                    .and_then(|(ictx, ist)| ictx.stream(ist).map(|s| dovi_kind(&s.parameters())))
+                    == Some(kind)
+        })
+}
+
 /// Take that record off a stream, so it stops claiming what it cannot back up.
 unsafe fn drop_dovi(params: *mut ff::ffi::AVCodecParameters) {
     ff::ffi::av_packet_side_data_remove(
@@ -10535,6 +10906,8 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
     };
     let mut frame = ff::frame::Video::empty();
     let mut picture = false;
+    // Whether any of the pictures brings a Dolby Vision RPU (HEVC only).
+    let mut rpu = false;
     // However many pictures it takes to get one out, which for a stream that
     // reorders is the reorder depth and for anything else is one. Bounded so
     // a stream that never decodes does not turn this into a second pass. The
@@ -10568,6 +10941,12 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
         }
         if hevc {
             hevc_ids_of(&packet, &mut out.hevc_ids);
+            rpu |= out.has_dovi
+                && packet.data().is_some_and(|d| {
+                    crate::bitstream::nal_payloads(d, src.video.framing)
+                        .iter()
+                        .any(|nal| nal.first().is_some_and(|b| (b >> 1) & 0x3F == 62))
+                });
         }
         if out.coded_transfer.is_none() {
             out.coded_transfer = packet
@@ -10623,7 +11002,23 @@ fn signalling_of(src: &Source, opts: &CutOptions) -> Signalling {
     // Whether the encoder will take the Dolby Vision is settled here, once,
     // by asking it -- rather than at the first seam, by which time the
     // output's stream header has been written and cannot be taken back.
-    if out.has_dovi {
+    //
+    // **A record and no RPU on any picture** is a file converted by something
+    // that passed the record on: ffmpeg up to 6 gave it to an iPhone clip it
+    // had encoded afresh. libx265, opened for Dolby Vision, then turned the
+    // first picture without an RPU away ("Invalid data found when processing
+    // input"), and no range with a seam could be cut. The seams are the
+    // plain pictures the rest are, and the record comes off where it can.
+    if out.has_dovi && hevc && picture && !rpu {
+        out.strip_dovi = dovi_fallback(&params);
+        if out.strip_dovi {
+            crate::note_once(
+                "note: this recording says it is Dolby Vision, but its pictures carry no Dolby \
+                 Vision data, so the output does not say so."
+                    .to_string(),
+            );
+        }
+    } else if out.has_dovi {
         out.dovi = true;
         if let Err(e) = open_encoder(&src.video, default_bit_rate(src), &params, opts, &out) {
             out.dovi = false;
@@ -12339,6 +12734,16 @@ fn open_encoder_as(
         if mpeg4_vol.as_ref().is_some_and(|vol| vol.low_delay == Some(true)) {
             (*e).max_b_frames = 0;
         }
+        // **Nor a delayed MPEG-2 seam among low-delay pictures.** Where the
+        // sequence says low delay a decoder shows each picture at once, and
+        // where it does not it holds each I or P picture until the next: a
+        // seam that did not say so lost its last picture where the copy's
+        // header came, and the copy's last was shown twice where the next
+        // seam began. See [`stated_low_delay`].
+        if codec.name() == "mpeg2video" && stated_low_delay(params) {
+            (*e).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            (*e).max_b_frames = 0;
+        }
         // Fewer reference frames than x264's own three (its preset's), and
         // only where the copy after the seam is to be decoded on from it.
         // See [`refs_before`].
@@ -12839,6 +13244,26 @@ mod dnxhd_rate_tests {
 /// [`Grid`].
 const FINE: i64 = 32;
 
+/// How close to a bound a picture may be and be taken to stand on it: a
+/// thousandth of a frame.
+///
+/// **Of four seconds at most.** The frame of a varying recording is its
+/// average, and one that kept 2306 pictures over 24 hours averages one in
+/// 37 s: the last picture of a burst at 30 a second, 33 ms before an entry
+/// point, was within that thousandth of it and left out at the seam.
+fn edge_slack(frame: f64) -> f64 {
+    frame.min(4.0) * 1e-3
+}
+
+/// How close to a range's end, in seconds, a frame of sound that begins there
+/// is taken to begin on it, and so to be past the range.
+pub(crate) const ON_THE_END: f64 = 1e-6;
+
+/// The coarsest unit a varying recording is laid on, in seconds: half of what
+/// keeps pictures a 240th of a second apart from sharing one. See
+/// [`Grid::no_coarser`].
+const COARSEST: f64 = 0.002;
+
 fn needs_source_clock(variable: bool, frame: f64, tick: f64) -> bool {
     variable && frame.is_finite() && frame > 0.0 && tick.is_finite() && tick > 0.0
 }
@@ -12884,13 +13309,75 @@ impl Grid {
         // CFR keeps the nominal grid even when the source tick rounds each
         // timestamp (e.g. 29.97 fps written as 33/34 ms in Matroska).
         // Only pictures classified as varying need the source clock.
-        if !src.on_a_ts && !v.interlaced()
+        let grid = if !src.on_a_ts && !v.interlaced()
             && needs_source_clock(v.variable_rate, v.frame_duration(), v.time_base)
         {
             grid.on_clock(v.time_base, src.duration)
         } else {
             grid
+        };
+        if v.variable_rate { grid.no_coarser(v.time_base, src.duration) } else { grid }
+    }
+
+    /// The grid of a varying recording, with units of [`COARSEST`] at most
+    /// wherever they do not state the recording's own clock already.
+    ///
+    /// **[`FINE`] divides a field of the average, and a recording that stands
+    /// still most of the time averages next to nothing.** Twelve minutes of
+    /// slides, each sliding in at 30 a second (`ffmpeg -vf mpdecimate
+    /// -fps_mode vfr`), come to 0.22 a second and a unit of 73 ms: 40 of the
+    /// 155 pictures of a cut were written on the instant of the one before.
+    /// Bursts of 60 a second averaging 0.57 lost 97 pictures of 293 outright.
+    /// [`Grid::on_clock`] is no help to them: an average with nothing round
+    /// in it, times the clock, is past what an MP4 counts in.
+    ///
+    /// So there the unit is a tick of the recording's own clock, or the
+    /// fewest of them that let the recording's length be stated (see
+    /// [`Grid::held_within`]), or a part of one where the clock is coarse,
+    /// and the field a whole number of those: the average moves by a few
+    /// parts in a hundred at most, and no picture does.
+    /// Averages of about 8 a second and over never come here.
+    fn no_coarser(self, seconds_per_tick: f64, duration: f64) -> Grid {
+        if self.unit() <= COARSEST {
+            return self;
         }
+        let clock = ff::Rational::from(seconds_per_tick).reduce();
+        let (n, d) = (i64::from(clock.numerator()), i64::from(clock.denominator()));
+        let known = seconds_per_tick.is_finite() && seconds_per_tick > 0.0 && n > 0 && d > 0;
+        let (n, d) = if known { (n, d) } else { (1, 90_000) };
+        // A whole number of units to a tick: every picture is where it was.
+        let units = |g: Grid| {
+            let (over, under) = (i128::from(n) * i128::from(g.timescale()), i128::from(d) * i128::from(g.ticks_per_unit()));
+            under > 0 && over % under == 0
+        };
+        if units(self) {
+            return self;
+        }
+        let long = if duration.is_finite() && duration > 0.0 { duration } else { 0.0 };
+        // The finest clock that holds the length, though never one coarser
+        // than [`COARSEST`]: a container that claims years is wrong about it.
+        let most = ((f64::from(i32::MAX) / long.max(1.0)) as i64).max((1.0 / COARSEST) as i64);
+        let whole = (1..=d.min(100_000)).find(|&k| d % k == 0 && d / k <= most);
+        let (ticks, scale) = match whole {
+            Some(k) if n as f64 * k as f64 / d as f64 <= COARSEST => (n, d / k),
+            // A clock coarser than that is divided, as far as the length
+            // lets it be, or the field below would be a tick of it out.
+            Some(1) => {
+                let parts = (n as f64 / d as f64 / COARSEST).ceil() as i64;
+                (n, d * parts.clamp(1, (most / d).max(1)))
+            }
+            _ => (1, most.min(90_000)),
+        };
+        let unit = ticks as f64 / scale as f64;
+        let rate = self.num as f64 / self.den as f64;
+        let sub = (0.5 / rate / unit).round();
+        // Past a picture in days, which is a rate gone wrong, the products
+        // below would not hold.
+        if !(1.0..1e9).contains(&sub) {
+            return self;
+        }
+        let sub = sub as i64;
+        Grid { num: scale, den: 2 * sub * ticks, sub, divisor: Some(2 * sub) }
     }
 
     /// Keep a variable recording's container ticks representable.
@@ -13076,13 +13563,24 @@ impl Grid {
 /// How long a gap may be is read off the entry points, `gaps` being the
 /// longest stretch between two of them in any reel: a hold is inside one, and
 /// a picture is decoded no more than `depth` places before it is shown.
-fn coarser_timescale(scale: i64, clock: f64, frame: f64, depth: i64, gaps: f64, joined: bool) -> Option<i64> {
+fn coarser_timescale(
+    scale: i64,
+    clock: f64,
+    frame: f64,
+    depth: i64,
+    gaps: f64,
+    joined: bool,
+    varying: bool,
+) -> Option<i64> {
     /// The largest offset the reader takes, and half of it to aim for.
     const LIMIT: f64 = (1u32 << 28) as f64;
-    /// A clock no finer than this holds an offset of over four minutes, and
-    /// is that of a constant rate, which no other clock states exactly.
+    /// A constant rate's clock is no finer than this, and no other clock
+    /// states it exactly. A varying recording's can be as coarse and is not
+    /// spared: this holds an offset of over four minutes, and one still of
+    /// 420 s on a clock of 656768 lost 39 pictures of 3434 and put the rest
+    /// up to 418 s wrong.
     const COARSE: i64 = 1_000_000;
-    if scale <= COARSE || !(gaps.is_finite() && gaps > 0.0) {
+    if (scale <= COARSE && !varying) || !(gaps.is_finite() && gaps > 0.0) {
         return None;
     }
     let lead = if frame.is_finite() { 1.5 * depth.max(0) as f64 * frame } else { 0.0 };
@@ -13320,7 +13818,7 @@ fn theora_quality(src: &Source, from: f64, to: f64) -> Option<u8> {
         return None;
     }
     let to = to.min(from + 60.0);
-    let tol = src.video.frame_duration() * 1e-3;
+    let tol = edge_slack(src.video.frame_duration());
     let (mut ictx, index) = open_input(&src.input.url).ok()?;
     let in_tb = f64::from(ictx.stream(index)?.time_base());
     crate::input::keep_only(&mut ictx, &[index]);
@@ -13374,7 +13872,7 @@ fn held_bit_rate(src: &Source, seg: &Segment) -> Option<usize> {
     if !v.variable_rate || !(fr.is_finite() && fr > 0.0) {
         return None;
     }
-    let tol = v.frame_duration() * 1e-3;
+    let tol = edge_slack(v.frame_duration());
     let from = src.points.iter().rev().find(|p| p.time <= seg.start + tol)?.time;
     let to = src
         .points
@@ -13419,7 +13917,7 @@ fn theora_span_quality(src: &Source, seg: &Segment) -> Option<u8> {
     if src.video.codec != "theora" {
         return None;
     }
-    let tol = src.video.frame_duration() * 1e-3;
+    let tol = edge_slack(src.video.frame_duration());
     let from = src.points.iter().rev().find(|p| p.time <= seg.start + tol).map_or(0.0, |p| p.time);
     let to = src.points.iter().find(|p| p.time >= seg.end - tol).map_or(src.duration, |p| p.time);
     theora_quality(src, from, to.max(seg.end))
@@ -13494,7 +13992,13 @@ fn pictures_less_the_sound(src: &Source) -> Option<f64> {
         .map(|b| b as f64)
         .sum();
     let left = whole - sound;
-    (left > whole * 0.2).then_some(left)
+    // **Over the pictures' own span**, where they begin well after the sound:
+    // the rule of the walk's own figure (`bit_rate` in [`crate::index`]). Over
+    // the whole recording, one whose camera came on 30 s in had its seams
+    // written at a fifth of what its pictures are.
+    let first = src.points.first().map_or(0.0, |p| p.time);
+    let late = if first > (src.duration / 20.0).max(1.0) && first < src.duration { first } else { 0.0 };
+    (left > whole * 0.2).then_some(if late > 0.0 { left * src.duration / (src.duration - late) } else { left })
 }
 
 /// Restate the source's field order on a decoded frame.
@@ -13621,6 +14125,29 @@ fn stated_frame_rate(params: &ff::codec::Parameters) -> Option<(u32, u32)> {
     crate::bitstream::mpeg2_frame_rate(extradata)
 }
 
+/// Whether the MPEG-2 sequence extension a stream's parameters carry says
+/// `low_delay`: no B pictures, each shown when it is decoded.
+fn stated_low_delay(params: &ff::codec::Parameters) -> bool {
+    // SAFETY: the stream's own record, read while the parameters are held.
+    let record = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return false;
+        }
+        std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+    };
+    mpeg2_low_delay(record)
+}
+
+/// As [`stated_low_delay`], of the bytes: the flag is the first bit past the
+/// 40 that begin a sequence extension.
+fn mpeg2_low_delay(record: &[u8]) -> bool {
+    record
+        .windows(10)
+        .find(|w| w[..4] == [0, 0, 1, 0xB5] && w[4] >> 4 == 1)
+        .is_some_and(|w| w[9] & 0x80 != 0)
+}
+
 /// Whether the sequence extension a stream's parameters carry calls the
 /// sequence interlaced, where they carry one.
 fn stated_sequence(params: &ff::codec::Parameters) -> Option<bool> {
@@ -13743,7 +14270,7 @@ fn reencode_segment(
     // A range bound often lands exactly on a picture's timestamp. Compare
     // with a hair of slack so float representation alone cannot decide
     // whether that picture is in or out.
-    let tol = fd * 1e-3;
+    let tol = edge_slack(fd);
 
     let mut decoder = {
         let mut context = crate::video_context(params.clone())?;
@@ -13873,7 +14400,7 @@ fn reencode_segment(
     let mut frame = ff::frame::Video::empty();
     let mut audio_done = vec![false; ctx.audio.len()];
     // See [`SoundRead`].
-    let mut heard = SoundRead::new(ctx.audio.len());
+    let mut heard = SoundRead::new(ctx.audio.len(), src);
     let mut caption_done = vec![false; ctx.captions.len()];
     let mut graphics_done = graphics_read(ctx);
     // A recording with no subtitles of this kind is done with them before it
@@ -13970,6 +14497,8 @@ fn reencode_segment(
     // Where the last picture placed begins, in fields from the segment's
     // start: see the end of this function.
     let mut last_begins: i64 = 0;
+    // The last picture placed: its time, and its place. See `place!`.
+    let mut placed_last: Option<(f64, i64)> = None;
 
     macro_rules! place {
         ($f:expr, $t:expr) => {{
@@ -13979,7 +14508,26 @@ fn reencode_segment(
             // end of a file whose container claims years ends where the
             // pictures do, and a picture stamped out there came to a
             // position no tick count holds.
-            let display = display_base + ((t - a).min(FAR) / field).round() as i64;
+            let mut display = display_base + ((t - a).min(FAR) / field).round() as i64;
+            // **Never on the place of the picture before it.** Where an edit
+            // list joins two stretches between two pictures, they can stand
+            // less than a quarter of a frame apart, and at a constant rate
+            // the timeline is counted in fields: both came to one instant,
+            // and a reader on FFmpeg, met by two pictures of one time, goes
+            // by their order from there on -- everything after the joint
+            // 0.73 s ahead of its sound. The one after is two units on, so it
+            // stays where it was. Not where the times go back, which is
+            // damage.
+            if let Some((before, at)) = placed_last {
+                if t > before && display <= at {
+                    display = at + 1;
+                }
+            }
+            // Read by the next one, which the last use of this has none of.
+            #[allow(unused_assignments)]
+            {
+                placed_last = Some((t, display));
+            }
             // In fields, and then in the timeline's units, which are finer
             // than a field on a variable-rate recording: see [`Grid`]. The
             // copy counts its pictures the same way.
@@ -14332,6 +14880,7 @@ fn reencode_segment(
                         &mut late,
                         &mut ahead,
                         &mut packets,
+                        heard.pictures,
                         writer,
                         &mut done,
                     )?;
@@ -14368,14 +14917,16 @@ fn reencode_segment(
             {
                 break;
             }
-            // By decode time first, as the copy's; see [`copy_segment`].
-            if packet
-                .dts()
-                .or(packet.pts())
-                .map(|p| p as f64 * in_tb - src.start_time)
-                .is_some_and(|at| at > seg.end + TRAIL && !heard.lags(&audio_done, at, seg.end))
-            {
-                break;
+            // By decode time first, as the copy's; see [`copy_segment`]. Where
+            // the read goes on for a sound track alone, its pictures are not
+            // decoded: ten minutes of them were, of a slow recording whose
+            // sound had ended.
+            let at = packet.dts().or(packet.pts()).map(|p| p as f64 * in_tb - src.start_time);
+            if let Some(at) = at.filter(|&at| at > seg.end + TRAIL) {
+                if !heard.lags(&audio_done, at, seg.end) {
+                    break;
+                }
+                continue;
             }
         }
         // The stretch this segment belongs to, and nothing either side of it.
@@ -14662,6 +15213,7 @@ fn reencode_segment(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
+    rest_of_the_sound(src, seg, ctx, &mut audio_done, writer)?;
     packets.inner().inner().finished()?;
     if !drained {
         decoder.send_eof()?;
@@ -15510,6 +16062,26 @@ pub(crate) fn no_encoder_refusal(reel: &str, master_path: &str, codec: ff::codec
     )
 }
 
+/// The output gain an Opus track's header states, in 256ths of a decibel;
+/// nought for any other track.
+fn opus_gain(params: &ff::codec::Parameters) -> i16 {
+    if params.id() != ff::codec::Id::OPUS {
+        return 0;
+    }
+    // SAFETY: the stream's own record, read while the parameters are held.
+    let record = unsafe {
+        let p = params.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            return 0;
+        }
+        std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+    };
+    match record.get(16..18) {
+        Some(&[lo, hi]) if record.starts_with(b"OpusHead") => i16::from_le_bytes([lo, hi]),
+        _ => 0,
+    }
+}
+
 /// What a file of sound alone ([`crate::sound`]) tells [`plan_audio`] about
 /// itself, before it is created.
 pub(crate) struct SoundFile<'a> {
@@ -15521,6 +16093,8 @@ pub(crate) struct SoundFile<'a> {
     /// Whether the file can hold a track written as this codec: the
     /// questions the writer asks of the opened file before it refuses it.
     pub holds: &'a dyn Fn(ff::codec::Id) -> bool,
+    /// Whether it is a transport stream.
+    pub ts: bool,
 }
 
 /// Decide what will be done to one sound track.
@@ -15565,12 +16139,12 @@ pub(crate) fn plan_audio(
     let mut probe = crate::input::demux(&path)?;
     // What the recording's own frames are, and how wide their samples come
     // out -- read off the probe that is opened here anyway.
-    let (source_id, source_bits) = {
+    let (source_id, source_bits, gain) = {
         let params = probe
             .stream(info.stream_index)
             .ok_or_else(|| anyhow!("audio stream {} vanished", info.stream_index))?
             .parameters();
-        (params.id(), crate::audio::pcm_bits(&params))
+        (params.id(), crate::audio::pcm_bits(&params), opus_gain(&params))
     };
     // How wide the samples are written. The recording's own unless a width
     // was asked for -- and `carriage` is the only thing below that reads it
@@ -15709,12 +16283,24 @@ pub(crate) fn plan_audio(
     let sample_rate = if lossless {
         asked_rate
     } else {
-        crate::audio::writable_rate(target, asked_rate)
+        match crate::audio::writable_rate(target, asked_rate) {
+            // A program stream has a code for four rates of linear PCM, and
+            // its muxer answers any other with a bare "Invalid argument".
+            r if into == Some("ps")
+                && crate::audio::uncompressed(target)
+                && !matches!(r, 32_000 | 44_100 | 48_000 | 96_000) =>
+            {
+                if r > 72_000 { 96_000 } else { 48_000 }
+            }
+            r => r,
+        }
     };
     if sample_rate != asked_rate {
         crate::say!(
             "note: {asked_rate} Hz was asked for{named} and {target:?} is not written at that \
-             rate, so the track is written at {sample_rate} Hz, which is the nearest it can be."
+             rate{}, so the track is written at {sample_rate} Hz{}.",
+            if into == Some("ps") { " into a program stream" } else { "" },
+            if into == Some("ps") { "" } else { ", which is the nearest it can be" },
         );
     }
     let resampled = (sample_rate != info.sample_rate).then_some((info.sample_rate, sample_rate));
@@ -15869,6 +16455,22 @@ pub(crate) fn plan_audio(
             None => mode,
         },
         _ => mode,
+    };
+    // **Nor is an Opus track whose header turns it up or down copied into a
+    // transport stream**, which has no place for that header: every player
+    // left the gain out, and a track of -8 dB came back 8 dB louder from
+    // beginning to end. Written afresh, the gain is in the samples.
+    let into_ts = into == Some("ts") || file.is_some_and(|f| f.ts);
+    let mode = if mode != AudioMode::Reencode && into_ts && gain != 0 && target == ff::codec::Id::OPUS {
+        crate::say!(
+            "note: {target:?}{named} states an output gain of {:.1} dB, which a transport stream \
+             has no place for, so the whole track is re-encoded with the gain in it. A .mkv or \
+             an .mp4 keeps the recording's own frames.",
+            f64::from(gain) / 256.0,
+        );
+        AudioMode::Reencode
+    } else {
+        mode
     };
     // Asking for the AAC the recording does not carry only reaches the frames
     // written here -- the copied ones keep the headers they came with -- so
@@ -19768,6 +20370,48 @@ fn cut_into(
         let has_copy = all_plans().flat_map(|p| &p.segments).any(|s| s.kind == SegmentKind::Copy);
         Some(crate::av1_mp4::Guard::new(&params, has_copy)?)
     } else { None };
+    // **libavformat writes an MP4's Dolby Vision record (`dvcC`, `dvvC`) only
+    // where it is allowed what it calls unofficial**, and every cut of an
+    // iPhone's HDR clip into .mp4 came out without one, unsaid: the RPUs on
+    // every picture, and a player that goes by the record showing the base
+    // layer -- which at profile 5 is the wrong colours. Allowed only here,
+    // so no other file's boxes change. Not where some of the pictures bring
+    // no RPU (a transition, a reel written afresh or without Dolby Vision):
+    // the record speaks for every picture of the track.
+    //
+    // A .mov has no place for it in this muxer at any setting, and a
+    // transport stream only in the recording's own map.
+    let dovi_record = declares_dovi(&params) && !signalling.strip_dovi && {
+        let throughout = !made && all_dovi(&params, reels, &reel_plans, master);
+        let keeps = match octx.format().name() {
+            "mp4" => throughout,
+            "matroska" | "webm" => true,
+            _ => tables.as_ref().is_some_and(|t| {
+                let of = |t: &crate::si::Service| t.stream(ours).map(|es| es.descriptors.len());
+                of(t) != of(&t.without_stream_descriptor(ours, 0xB0))
+            }),
+        };
+        if !keeps {
+            crate::note_once(if throughout {
+                "note: this recording is Dolby Vision, and the record that says so has no place in \
+                 the file being written. The pictures keep their Dolby Vision data, but a player \
+                 that goes by the record shows the base layer alone. A .mp4 or a .mkv keeps it."
+                    .to_string()
+            } else {
+                "note: the pictures of this output are not all Dolby Vision of one kind, so it is \
+                 not marked as Dolby Vision. The copied pictures keep their Dolby Vision data."
+                    .to_string()
+            });
+        }
+        keeps && octx.format().name() == "mp4"
+    };
+    if dovi_record {
+        // SAFETY: the muxer's context, not yet given its header.
+        unsafe {
+            let o = octx.as_mut_ptr();
+            (*o).strict_std_compliance = (*o).strict_std_compliance.min(ff::ffi::FF_COMPLIANCE_UNOFFICIAL);
+        }
+    }
     // The containers that keep a ProRes or HAP fourcc. See `source_tag`.
     let keeps_fourcc = matches!(octx.format().name(), "mov" | "matroska");
     let into_avi = octx.format().name() == "avi";
@@ -19800,7 +20444,15 @@ fn cut_into(
         let gaps = reels.iter().map(|r| longest_between_keys(r.src)).fold(0.0, f64::max);
         let (clock, frame) = (src.video.time_base, src.video.frame_duration());
         if let Some(scale) =
-            coarser_timescale(grid.timescale(), clock, frame, depth, gaps, reels.len() > 1)
+            coarser_timescale(
+                grid.timescale(),
+                clock,
+                frame,
+                depth,
+                gaps,
+                reels.len() > 1,
+                src.video.variable_rate,
+            )
         {
             muxer_opts.set("video_track_timescale", &scale.to_string());
         }
@@ -20636,6 +21288,7 @@ fn cut_into(
             end_doubted: false,
             stated: Stated::default(),
             came: None,
+            known: None,
             fed_to: None,
             adts: (setup.mode != AudioMode::Reencode
                 && setup.target == ff::codec::Id::AAC
@@ -22475,8 +23128,6 @@ fn cut_into(
 mod tests {
     use super::*;
 
-    /// A copied picture with no palette is given the recording's; one with
-    /// its own keeps it. See [`head_palette`].
     /// A silent clip put first in a join does not set what the sound of the
     /// others is written at; a clip honestly low, and two like ones, do.
     #[test]
@@ -22528,6 +23179,8 @@ mod tests {
         assert_eq!(rated(&gsm, &[phone]), Some(13_000));
     }
 
+    /// A copied picture with no palette is given the recording's; one with
+    /// its own keeps it. See [`head_palette`].
     #[test]
     fn a_copied_picture_is_given_the_palette() {
         let theirs: Vec<u8> = (0..1024u32).map(|i| i as u8).collect();
@@ -22560,6 +23213,17 @@ mod tests {
         }
     }
 
+    /// The sequence extension of a 720x480 encode by ffmpeg, without and
+    /// with `-flags low_delay`; and a picture coding extension is not one.
+    #[test]
+    fn a_low_delay_sequence_is_told() {
+        let of = |last: u8| [&[0, 0, 1, 0xB3, 0x2D, 1, 0xE0][..], &[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, last]].concat();
+        assert!(!mpeg2_low_delay(&of(0)));
+        assert!(mpeg2_low_delay(&of(0x80)));
+        assert!(!mpeg2_low_delay(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, 0xC1, 0x80, 0xFF, 0xFF]));
+        assert!(!mpeg2_low_delay(&[]));
+    }
+
     #[test]
     fn a_gap_in_an_mp4_is_an_offset_its_reader_takes() {
         let limit = f64::from(1u32 << 28);
@@ -22568,7 +23232,7 @@ mod tests {
                                (2_000_000_000, 1e-7), (7_200_000, 1.0 / 600.0)] {
             for gap in [0.5, 2.3, 9.0, 30.0, 120.0] {
                 for depth in [1, 2, 4] {
-                    let got = coarser_timescale(scale, clock, 0.04, depth, gap, false);
+                    let got = coarser_timescale(scale, clock, 0.04, depth, gap, false, true);
                     let used = got.unwrap_or(scale);
                     assert!(used > 0 && used <= scale);
                     assert!(used as f64 * gap * (depth + 1) as f64 <= limit);
@@ -22579,14 +23243,47 @@ mod tests {
                 }
             }
         }
+        // A coarse clock under a still of minutes.
+        assert!(coarser_timescale(656_768, 1.0 / 90000.0, 0.43, 2, 420.0, false, true)
+            .is_some_and(|s| s as f64 * 420.0 * 3.0 <= limit));
         // Constant rates, and recordings without B pictures, are as they were.
-        assert_eq!(coarser_timescale(60000, 1.0 / 90000.0, 0.033, 2, 7200.0, true), None);
-        assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 9.0, false), None);
+        assert_eq!(coarser_timescale(60000, 1.0 / 90000.0, 0.033, 2, 7200.0, true, false), None);
+        assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 9.0, false, true), None);
         // But for the steps of a joined reel longer than its master.
-        assert!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 30.0, true).is_some());
+        assert!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 0, 30.0, true, true).is_some());
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(coarser_timescale(132_023_872, bad, bad, 2, 9.0, false).is_some_and(|s| s > 0));
-            assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 2, bad, false), None);
+            assert!(coarser_timescale(132_023_872, bad, bad, 2, 9.0, false, true).is_some_and(|s| s > 0));
+            assert_eq!(coarser_timescale(132_023_872, 1.0 / 90000.0, 0.04, 2, bad, false, true), None);
+        }
+    }
+
+    /// Pictures a 240th of a second apart keep places of their own however
+    /// little the recording averages, and however long it is; a recording
+    /// that averages an ordinary rate is laid as it was.
+    #[test]
+    fn a_recording_that_stands_still_is_counted_finely() {
+        for avg in [0.004, 0.2217, 293.0 / 512.7, 2.31, 4.87, 7.7] {
+            for tick in [1.0 / 90000.0, 1.0 / 15360.0, 0.001, 1e-7, 1.0 / 656_768.0, 1001.0 / 30000.0, f64::NAN] {
+                for long in [60.0, 731.0, 14_400.0, 86_400.0, 1e9, f64::INFINITY] {
+                    let was = grid(avg, 0.0, true).held_within(long);
+                    let g = was.no_coarser(tick, long);
+                    if (g.num, g.den, g.sub) == (was.num, was.den, was.sub) {
+                        continue;
+                    }
+                    let case = format!("{avg} {tick} {long}: {g:?}");
+                    assert!(g.unit() <= COARSEST * 1.0001 || ((tick / g.unit()).round() * g.unit() - tick).abs() < 1e-12, "{case}");
+                    assert!(g.timescale() > 0 && g.ticks_per_unit() > 0, "{case}");
+                    assert!(long > 1e6 || g.timescale() as f64 * long <= f64::from(i32::MAX), "{case}");
+                    let field = g.unit() * g.fields(1) as f64;
+                    // Of the average as the length lets it be stated.
+                    let rate = was.num as f64 / was.den as f64;
+                    assert!((field * 2.0 * rate - 1.0).abs() < 0.04, "{case}");
+                }
+            }
+        }
+        for avg in [8.0, 15.0, 24.9, 2033620773.0 / 34906711.0] {
+            let was = grid(avg, 0.0, true);
+            assert_eq!(was.no_coarser(1.0 / 90000.0, 600.0).timescale(), was.timescale());
         }
     }
 

@@ -218,6 +218,13 @@ pub struct Report {
     /// first one.
     pub unlike: usize,
     pub first_unlike: Option<f64>,
+    /// Pictures compared that the output shows at the very instant of the one
+    /// before, where the source's two stand apart (see [`on_one_instant`]),
+    /// and the output time of the first. Every picture is there and right,
+    /// but a player that goes by libavformat's times gives up on them there
+    /// and shows the rest of the file early.
+    pub doubled: usize,
+    pub first_doubled: Option<f64>,
     /// Pictures compared whose sizes differ, so that no PSNR could be taken.
     pub unmatched_size: usize,
     /// Pictures of the output the decoder flagged as damaged, and of the
@@ -263,6 +270,7 @@ impl Report {
             && present
             && !self.pictures_lost
             && self.unlike == 0
+            && self.doubled == 0
             && self.copies_came_back()
             && self.runs_as_kept()
     }
@@ -293,12 +301,29 @@ impl Report {
         self.planned_copy.is_none() || (self.inner_misses == 0 && self.copy_misses <= self.stretches)
     }
 
+    /// Whether a track is as long as the sources' pictures say, where the
+    /// pictures are too far apart for the output's own to say it: a slide
+    /// show with a clip joined on, its last picture counted a whole slide long
+    /// or cut to the slides' rate, was "68.011s against 70.000s OFF" with all
+    /// of the 68.008 s of sound there.
+    fn as_the_source(&self, s: &Sound) -> bool {
+        self.pictures
+            && self.seconds >= SOUND_SLACK * self.produced as f64
+            && s.step.is_none()
+            && self.kept.is_some_and(|k| {
+                k.fits(self.seconds)
+                    && s.past <= s.over + k.slack
+                    && s.seconds >= k.from - s.short - SOUND_SLACK
+                    && s.seconds <= k.to + s.over + SOUND_SLACK
+            })
+    }
+
     /// The sound tracks that do not run as long as the pictures, with how
     /// far out they are (positive for longer).
     pub fn sound_off(&self) -> Vec<(usize, f64)> {
         self.sounds
             .iter()
-            .filter(|s| s.measured)
+            .filter(|s| s.measured && !self.as_the_source(s))
             .filter_map(|s| {
                 let d = s.seconds - self.seconds;
                 if d > s.over + SOUND_SLACK || d < -(s.short + SOUND_SLACK) {
@@ -364,6 +389,13 @@ impl Report {
                         self.first_unlike.unwrap_or(0.0)
                     ));
                 }
+                if self.doubled > 0 {
+                    out.push(format!(
+                        "instants : {} frame(s) at the same time as the one before, not so in the source, first at {:.3}s  MISMATCH",
+                        self.doubled,
+                        self.first_doubled.unwrap_or(0.0)
+                    ));
+                }
             } else {
                 out.push(format!(
                     "frames   : {} written (not compared with the source)",
@@ -411,8 +443,10 @@ impl Report {
                 continue;
             }
             let d = s.seconds - self.seconds;
-            let late = s.past > s.over + SOUND_SLACK;
-            let off = d > s.over + SOUND_SLACK || d < -(s.short + SOUND_SLACK) || late || s.step.is_some();
+            let fits = self.as_the_source(s);
+            let late = !fits && s.past > s.over + SOUND_SLACK;
+            let off = !fits
+                && (d > s.over + SOUND_SLACK || d < -(s.short + SOUND_SLACK) || late || s.step.is_some());
             out.push(format!(
                 "sound #{}: {:.3}s against {:.3}s{}{}{}{}  {}",
                 s.index,
@@ -827,10 +861,17 @@ pub fn check_placed(
         .map(|s| {
             ictx.stream(s.0)
                 .map(|st| st.parameters())
-                .filter(|par| mp4_out && matches!(par.id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC))
+                .filter(|par| {
+                    mp4_out
+                        && matches!(
+                            par.id(),
+                            ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC | ff::codec::Id::VORBIS
+                        )
+                })
                 .map(|par| crate::sound::Lengths::new(Some(par)))
         })
         .collect();
+    let mut lengths_out = vec![crate::cut::Stated::default(); sounds.len()];
     let frames: Vec<f64> = sounds
         .iter()
         .map(|s| {
@@ -1223,6 +1264,8 @@ pub fn check_placed(
         // [`LIKE_APART`]. Its grid, its dB, its time and its dB from the one
         // before.
         let mut before: Option<Grid> = None;
+        // Where that pair stood, in the source and in the output's ticks.
+        let mut stood: Option<(f64, i64)> = None;
         let mut doubt: Option<(Grid, f64, f64, Option<f64>)> = None;
         let judged = |doubt: (Grid, f64, f64, Option<f64>), after: Option<&Grid>, report: &mut Report| {
             let (out, db, at, earlier) = doubt;
@@ -1492,6 +1535,13 @@ pub fn check_placed(
                     if seen.damaged {
                         report.damaged_in_source += 1;
                     }
+                    if let (Some((src, out)), Some(p)) = (stood, frame.pts()) {
+                        if !seen.damaged && !broken && on_one_instant(seen.t - src, p - out, v_tb) {
+                            report.doubled += 1;
+                            report.first_doubled.get_or_insert(at);
+                        }
+                    }
+                    stood = frame.pts().map(|p| (seen.t, p));
                     let same = seen.hash == picture_hash(frame);
                     // Where either decoder has had to conceal damage, what it
                     // makes of the pictures after it depends on what it had
@@ -1647,11 +1697,30 @@ pub fn check_placed(
                 // Where it ends: see `mp4_out`.
                 if let Some(p) = packet.pts() {
                     let holds = held.unwrap_or(0.0);
-                    let own = own_out[k].as_mut().and_then(|l| l.own(&packet)).filter(|&o| stated > o + 1.5 * tb);
+                    let blocks = stream.parameters().id() == ff::codec::Id::VORBIS;
+                    let own = own_out[k]
+                        .as_mut()
+                        .and_then(|l| l.own(&packet))
+                        .filter(|&o| before_a_hole(stated, o, tb, blocks));
+                    // The dropout [`take_audio`](crate::cut) sees, by the rule
+                    // it sees it with. Taken for one only past four times
+                    // what the packet holds, an HE-AAC `.mp4` cut ending
+                    // before a hole of three frames was "0.123s behind the
+                    // pictures" OFF. Four still for the codecs whose packets
+                    // are not all of one length, asked above.
+                    let before = lengths_out[k];
+                    lengths_out[k].saw(stated);
+                    let dropout = if !mp4_out || holds <= 0.0 {
+                        None
+                    } else if own_out[k].is_some() {
+                        (stated > 4.0 * holds).then_some(holds)
+                    } else {
+                        before.frame_before_a_hole(stated, holds)
+                    };
                     let end = if let Some(own) = own {
                         p as f64 * tb - origin + own
-                    } else if mp4_out && holds > 0.0 && stated > 4.0 * holds {
-                        p as f64 * tb - origin + holds
+                    } else if let Some(one) = dropout {
+                        p as f64 * tb - origin + one
                     } else if stated <= 0.0 {
                         // **A packet that states no length ends where its
                         // samples do**: ALAC in Matroska states none, and its
@@ -1663,6 +1732,15 @@ pub fn check_placed(
                         (p + packet.duration().max(0)) as f64 * tb - origin
                     };
                     s.4 = Some(s.4.map_or(end, |e: f64| e.max(end)));
+                } else if let (Some(e), Some(held)) = (s.4, held) {
+                    // **A frame with no time of its own follows the one
+                    // before it.** A track that begins some seconds into a
+                    // disc's clip is not described by the time the file is
+                    // opened, and libavformat then stamps the first frame of
+                    // each PES packet alone: a right cut whose sound comes in
+                    // at 3.1 s was "0.127s ahead of the pictures" OFF, its end
+                    // taken six frames early.
+                    s.4 = Some(e + held);
                 }
                 if let Some(held) = held {
                     s.3 += held;
@@ -2032,12 +2110,19 @@ pub fn check_placed(
                         .max(longest.get(k).copied().unwrap_or(0.0) * if opus.get(k) == Some(&true) { 1.5 } else { 1.0 })
                         .max(grain);
                     let short = (pictures - sound - late).max(0.0);
-                    let elsewhere = if unbroken.get(k) == Some(&true) { 0.0 } else { short };
+                    // Only in an `.avi`, whose clock is a count of what was
+                    // written: everywhere else a hole keeps its time, and
+                    // the end of the sound is where the recording has it. The
+                    // allowance there let a cut of a recording with 0.45 s
+                    // of its sound lost pass with the last 0.2 s missing, or
+                    // all of it 0.2 s early.
+                    let elsewhere = if avi_out && unbroken.get(k) != Some(&true) { short } else { 0.0 };
                     let timed = rising.get(k).is_some_and(|r| r.0);
                     let head = heard.first().zip(held.first()).filter(|(p, _)| timed && own(p)).and_then(|(_, h)| {
                         let (lo, hi) = h.head.get(at).copied().flatten()?;
                         let lead = begins[k]? - pictures_begin?;
-                        if lead > hi + slack {
+                        let wait = h.syncs.get(at).copied().unwrap_or(0.0);
+                        if lead > hi + slack + wait {
                             Some(lead - hi)
                         } else if lead < lo - slack {
                             Some(lead - lo)
@@ -2225,6 +2310,12 @@ struct Held {
     /// PCM `.mkv` (85 ms a packet) into `.mov` 11 were called "0.053s" to
     /// "0.082s behind the pictures" OFF. Into `.mkv` they were OK.
     grain: Vec<f64>,
+    /// The longest stretch between two sync points of each track of TrueHD or
+    /// MLP, nought for any other. **The cut opens such a track on one** (always
+    /// in an MP4, and at every seam), so its sound begins up to that much
+    /// after the pictures: a disc whose sync points lie 0.107 s apart had
+    /// right `.mp4` cuts called "0.090s behind the pictures" OFF.
+    syncs: Vec<f64>,
     /// Seconds of [`Held::pictures`] in front of the recording's first entry
     /// point, which a range from its head holds and no cut with pictures can
     /// keep: nothing decodes them, and the cut opens on that entry point
@@ -2289,6 +2380,14 @@ fn rest_of_the_last(last_at: f64, last_end: f64, b: f64, end: f64, least: f64) -
     } else {
         0.0
     }
+}
+
+/// Whether a sound packet an `.mp4` states `stated` seconds long is the one
+/// before a hole, where the packet itself says it holds `own`. Of Vorbis
+/// (`blocks`) only well past it: a short block after a long one is stamped up
+/// to half as long again by what wrote the recording, with nothing missing.
+fn before_a_hole(stated: f64, own: f64, tb: f64, blocks: bool) -> bool {
+    stated > own + 1.5 * tb && (!blocks || stated > 2.5 * own)
 }
 
 /// What a track lacks other than at its end: of `short` seconds in all, less
@@ -2771,6 +2870,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         opens_late: vec![false; tracks.len()],
         tail: vec![None; tracks.len()],
         grain: vec![0.0; tracks.len()],
+        syncs: vec![0.0; tracks.len()],
         ahead: 0.0,
         lead: vec![0.0; tracks.len()],
         lead_room: 0.0,
@@ -2810,6 +2910,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // with it, so it is held to it, as `--keep 4.77-100` always was:
         // `--cut 2.13-4.77`, the same bytes, was "(0.428s ahead of the
         // pictures)" OFF.
+        let asked = b;
         let b = if copied_to_the_end(src.duration, fd, p.plans, b) {
             b + 100.0
         } else {
@@ -2843,8 +2944,20 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         let mut keep = tracks.clone();
         keep.push(video);
         crate::input::keep_only(ictx, &keep);
-        // Where the planner moves an end onto a picture: half a frame.
-        let (lo, hi) = (a - fd / 2.0, b - fd / 2.0);
+        // The pictures the cut writes, as [`crate::preview::pictures_in`]
+        // counts them, where the plan says where the range begins and ends.
+        // Without one (and at an end carried past what was asked), half a
+        // frame, within which the planner moves an end onto a picture.
+        //
+        // **Half a frame everywhere was one picture out** where the pictures
+        // lie off the grid the range was asked on (a Matroska whose sound
+        // starts 21 ms before them): counted from the picture 19 ms before
+        // the range and to the one before its last, which cancels out but
+        // beside a hole in the sound. A range opening on the last packet
+        // before one, or ending on the first after it, was "0.437s behind the
+        // pictures" OFF with every frame in its place.
+        let (lo, hi) = own_ends(p.plans, (a, asked), fd);
+        let (lo, hi) = (lo.unwrap_or(a - fd / 2.0), hi.filter(|_| b == asked).unwrap_or(b - fd / 2.0));
         // Every picture read, by when it is shown, with the end its packet
         // states; and whether the read ran to the end of the file.
         let mut shown: Vec<(f64, f64)> = Vec::new();
@@ -2861,6 +2974,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // And the time of each track's packet before, which says whether a
         // packet's own is damage: see where `heard_to` is raised.
         let mut heard_last: Vec<Option<f64>> = vec![None; tracks.len()];
+        let mut synced: Vec<Option<f64>> = vec![None; tracks.len()];
         // And the byte each track was last heard at, and how far the
         // pictures had come then: see where the read stops.
         let mut heard_at: Vec<(Option<isize>, f64)> = vec![(None, f64::NEG_INFINITY); tracks.len()];
@@ -2923,18 +3037,15 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // four of them (a dropout of two packets: the end of an ALAC `.mp4`
         // cut was "0.112s behind the pictures" OFF) -- and a VBR Opus's 60 ms
         // packets among 20 ms ones are as long as they say.
-        let mut unstated: Vec<Option<crate::sound::Lengths>> = src
+        //
+        // Vorbis whatever frame its track states, since it has none: left at
+        // the hole's length, every right cut across a 2 s pause of an `.mp4`
+        // was "7.291s against 9.309s OFF".
+        let mut unstated: Vec<Option<(crate::sound::Lengths, bool)>> = src
             .audios
             .iter()
             .zip(&frame)
-            .map(|(a, &f)| {
-                ictx.stream(a.stream_index)
-                    .map(|s| s.parameters())
-                    .filter(|par| {
-                        mp4 && f <= 0.0 && matches!(par.id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC)
-                    })
-                    .map(|par| crate::sound::Lengths::new(Some(par)))
-            })
+            .map(|(a, &f)| own_lengths(ictx.stream(a.stream_index)?.parameters(), f, mp4))
             .collect();
         // A picture whose packet carries no time is where its order puts it,
         // as the cut and the source's pictures have it: see
@@ -2957,6 +3068,11 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         // in the source" with "10.373s with none of this track" OFF.
         let mut strays = crate::preview::Strays::new(src);
         let mut past_stop = crate::index::PastStop::default();
+        // How far past the range the read goes at the most for a track the
+        // file stores behind its pictures. A slide show's are a few bytes a
+        // second, and ffmpeg wrote an hour of one at a picture every five
+        // seconds with its sound up to 147 s behind them.
+        let most = if fd >= 0.1 { 600.0 } else { 120.0 };
         while let Some((stream, mut packet, doubted)) = strays.read(&mut packets) {
             if stop.load(Ordering::Relaxed) {
                 return None;
@@ -2993,7 +3109,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // 37.755 s of it -- which let a cut that had lost those
                 // seconds pass. A track that has stopped is not heard, and
                 // the read stops at 10 s past the range as before; and never
-                // further than two minutes.
+                // further than `most`.
                 if let Some(t) = crate::audio::read_reached(&stream, &packet, start) {
                     reached = reached.max(t);
                     let here = packet.position();
@@ -3002,7 +3118,7 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                         heard_to[k] < b
                             && (t - then <= 10.0 || (here >= 0 && at.is_some_and(|at| here - at <= LAGGING)))
                     };
-                    let past = t > b + 120.0
+                    let past = t > b + most
                         || (t > b + 10.0 && !(0..tracks.len()).any(lagging))
                         || (t > b + 1.5 && heard_to.iter().all(|&h| h >= b));
                     if past_stop.ends(t, b + 1.5, past) {
@@ -3033,7 +3149,10 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                     heard_to[k] = heard_to[k].max(t);
                 }
                 heard_last[k] = Some(t);
-                heard_at[k] = (Some(packet.position()).filter(|&p| p >= 0), reached);
+                // In a transport stream only the first frame of a PES packet
+                // says where it stood; the others stood there too.
+                let at = Some(packet.position()).filter(|&p| p >= 0);
+                heard_at[k] = (at.or(heard_at[k].0), reached);
                 if let Some(o) = open[k].take() {
                     if t > o {
                         sound[k].push((o, o + unstated_length(t - o, step[k])));
@@ -3048,18 +3167,16 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // millisecond between each packet's end and the next was
                 // counted as sound the recording lacks -- 1.6 % of every
                 // range, which let a loss that size pass.
-                let d = packet.duration();
-                let length = (if d > 0 { d as f64 * tb } else { 0.0 }).max(frame[k]);
-                let before = stated[k];
-                stated[k].saw(length);
-                let length = match before.frame_before_a_hole(length, frame[k]) {
-                    Some(one) if one_frame[k] => one,
-                    _ => length,
-                };
-                let length = match unstated[k].as_mut().and_then(|l| l.own(&packet)) {
-                    Some(own) if length > own + 1.5 * tb => own,
-                    _ => length,
-                };
+                let length = length_held(&packet, tb, frame[k], one_frame[k], &mut stated[k], unstated[k].as_mut());
+                if matches!(src.audios[k].codec.as_str(), "truehd" | "mlp")
+                    && packet.data().is_some_and(|d| matches!(d.get(4..8), Some([0xF8, 0x72, 0x6F, 0xBA | 0xBB])))
+                {
+                    if let Some(was) = synced[k].replace(t) {
+                        // At most what the format allows, 128 frames: more is
+                        // a hole in the recording.
+                        held.syncs[k] = held.syncs[k].max((t - was).clamp(0.0, 0.12));
+                    }
+                }
                 if src.audios[k].codec.starts_with("pcm_") {
                     held.grain[k] = held.grain[k].max(length);
                 }
@@ -3094,6 +3211,26 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 if let (Some(o), Some(step)) = (open[k], step[k]) {
                     let most = if src.audios[k].codec == "wavpack" { 0.5 } else { 0.1 };
                     spans.push((o, o + step.min(most)));
+                }
+            }
+        }
+        // **Sound stored far ahead of its pictures**, which a read sought by
+        // the pictures begins past: x264 holds the pictures of a minute's
+        // slide show back until 49.8 s of its sound have been written, and
+        // `--keep 18.844-60` of the `.mkv` was read from 49.877 s on. The
+        // rest was allowed for as sound the recording lacks, and a cut
+        // without it could pass. Sought by the track itself, as the file of
+        // sound alone is ([`crate::sound`]). Only of pictures that come slowly:
+        // libavformat puts sound no further ahead than ten seconds of
+        // pictures still to come, and the seek can read a long way through a
+        // recording whose sound pauses there.
+        if from > 0.0 && src.joins.is_empty() && fd >= 0.1 {
+            for (k, spans) in sound.iter_mut().enumerate() {
+                let met = spans.first().map_or(b.min(src.duration), |s| s.0);
+                if met > a + 1.0 {
+                    let mut ahead = stored_ahead(src, k, a, met, frame[k], one_frame[k], mp4).unwrap_or_default();
+                    ahead.append(spans);
+                    *spans = ahead;
                 }
             }
         }
@@ -3319,7 +3456,10 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // correct `--keep 0-6` was "0.087s ahead of the pictures" OFF.
                 held.opens_late[k] =
                     !seam && ahead <= 0.0 && !spans.iter().any(|s| s.1 > first - 0.25 && s.0 <= first);
-                held.head[k] = from(first).map(|hi| (from(early).unwrap_or(hi).min(first) - first, hi - first));
+                held.head[k] = from(first).map(|hi| {
+                    let latest = after_a_sliver(spans, first, end).unwrap_or(hi);
+                    (from(early).unwrap_or(hi).min(first) - first, latest - first)
+                });
             }
         }
         if Some(r) == final_range {
@@ -3331,6 +3471,131 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
         held.ranges += 1;
     }
     Some(held)
+}
+
+/// Where the pictures of the range asked for as `a`..`b` begin and end by the
+/// plans of its recording, as the cut takes them: a hair before each end.
+/// `None` for an end no plan has within a frame. Each end by itself: a range
+/// across a recorder's seam is several plans.
+fn own_ends(plans: &[crate::RangePlan], (a, b): (f64, f64), fd: f64) -> (Option<f64>, Option<f64>) {
+    let near = |t: f64, ends: fn(&crate::RangePlan) -> f64| {
+        plans
+            .iter()
+            .filter(|p| !p.segments.is_empty())
+            .map(ends)
+            .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+            .filter(|x| (x - t).abs() <= fd * 1.001)
+    };
+    let (from, to) = (near(a, |p| p.t_in), near(b, |p| p.t_out));
+    (from.map(|t| t - fd * 1e-3), to.map(|t| t - fd * 1e-3))
+}
+
+/// Whether two pictures the source shows `apart` seconds from each other are
+/// `ticks` apart, none, in the output, and by more than its clock (`tb`) and
+/// a millisecond clock on the way round off: a recording that has two
+/// pictures on one instant itself, or a hair apart, is copied as it is.
+fn on_one_instant(apart: f64, ticks: i64, tb: f64) -> bool {
+    ticks == 0 && apart > (1.5 * tb).max(0.002)
+}
+
+/// Where the sound goes on after a hole, where a range opens at `first` in the
+/// last packet before it. **The cut leaves that packet out**: the output's
+/// first copied frame of sound is one that begins in the range (`min_start`
+/// in [`crate::cut`]), here the one after the hole. AAC lost from 0.81 s to
+/// 1.26 s, `--keep 0.80-3` was "0.458s behind the pictures" OFF with every
+/// frame in its place. A cut that re-encodes has the rest of the packet, so
+/// this is only the latest its sound may begin. `None` where no hole follows.
+fn after_a_sliver(spans: &[(f64, f64)], first: f64, end: f64) -> Option<f64> {
+    let (from, to) = spans.iter().copied().filter(|s| s.0 < first && s.1 > first).max_by(|x, y| x.1.total_cmp(&y.1))?;
+    let next = spans.iter().map(|s| s.0).filter(|&t| t >= first && t < end).reduce(f64::min)?;
+    (next > to + (to - from) / 2.0).then_some(next)
+}
+
+/// How much sound a source's packet holds, for [`held_in`]: what it states,
+/// never less than the codec's `frame`, and less a hole an MP4 states with it
+/// (`one`: the track's packets hold one frame each; `own` is there where
+/// the packet itself says its length).
+fn length_held(
+    packet: &ff::Packet,
+    tb: f64,
+    frame: f64,
+    one: bool,
+    stated: &mut crate::cut::Stated,
+    own: Option<&mut (crate::sound::Lengths, bool)>,
+) -> f64 {
+    let length = (packet.duration().max(0) as f64 * tb).max(frame);
+    let before = *stated;
+    stated.saw(length);
+    let length = match before.frame_before_a_hole(length, frame) {
+        Some(alone) if one => alone,
+        _ => length,
+    };
+    match own.and_then(|(l, blocks)| Some((l.own(packet)?, *blocks))) {
+        Some((own, blocks)) if before_a_hole(length, own, tb, blocks) => own,
+        _ => length,
+    }
+}
+
+/// The parser that says how long a packet of a track of an MP4 (`mp4`) is by
+/// the packet itself, for the codecs that need one, and whether it is of
+/// Vorbis. See `unstated` in [`held_in`].
+fn own_lengths(par: ff::codec::Parameters, frame: f64, mp4: bool) -> Option<(crate::sound::Lengths, bool)> {
+    let blocks = par.id() == ff::codec::Id::VORBIS;
+    let asks = matches!(par.id(), ff::codec::Id::OPUS | ff::codec::Id::FLAC | ff::codec::Id::ALAC);
+    (mp4 && (blocks || asks && frame <= 0.0)).then(|| (crate::sound::Lengths::new(Some(par)), blocks))
+}
+
+/// The sound of track `k` from `a` up to `met`, where the recording has any
+/// there: read from where a seek by that track lands. `None` where it lands
+/// nowhere near, on the last sound before a long pause, or cannot be read.
+fn stored_ahead(
+    src: &Source,
+    k: usize,
+    a: f64,
+    met: f64,
+    frame: f64,
+    one: bool,
+    mp4: bool,
+) -> Option<Vec<(f64, f64)>> {
+    let index = src.audios.get(k)?.stream_index;
+    let mut ictx = crate::input::demux(&src.input.url).ok()?;
+    let stream = ictx.stream(index)?;
+    let tb = f64::from(stream.time_base());
+    let mut own = own_lengths(stream.parameters(), frame, mp4);
+    let at = (((a - 0.5).max(0.0) + src.start_time) / tb) as i64;
+    // SAFETY: a seek of a demuxer this function owns, by a stream it has.
+    if unsafe { ff::ffi::av_seek_frame(ictx.as_mut_ptr(), index as i32, at, ff::ffi::AVSEEK_FLAG_BACKWARD) } < 0 {
+        return None;
+    }
+    crate::input::keep_only(&mut ictx, &[index]);
+    let mut stated = crate::cut::Stated::default();
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut landed = false;
+    let mut packets = ictx.read_packets();
+    for (stream, packet) in packets.by_ref() {
+        if stream.index() != index {
+            continue;
+        }
+        let Some(t) = packet.pts().map(|q| q as f64 * tb - src.start_time) else { continue };
+        if !std::mem::replace(&mut landed, true) && t < a - 10.0 {
+            return None;
+        }
+        if t >= met - 1.5 * tb {
+            break;
+        }
+        let length = length_held(&packet, tb, frame, one, &mut stated, own.as_mut());
+        // A gap under a tick of the clock is the clock's rounding.
+        if let Some(last) = spans.last_mut().filter(|l| t > l.1 && t - l.1 <= 1.5 * tb) {
+            last.1 = t;
+        }
+        spans.push((t, t + length));
+    }
+    packets.finished().ok()?;
+    // Up to where the first read's sound begins, but for a tick.
+    if let Some(last) = spans.last_mut().filter(|l| met > l.1 && met - l.1 <= 1.5 * tb) {
+        last.1 = met;
+    }
+    Some(spans)
 }
 
 /// Where the cut's pictures end that are up from `first` to `reach`, past a
@@ -4232,7 +4497,7 @@ fn frame_rate(ictx: &crate::input::Demux, video: Option<usize>, fallback: f64) -
 #[cfg(test)]
 mod tests {
     use super::{
-        before_the_end, closest, copied_to_the_end, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, rest_of_the_last, run_on, silence_holds,
+        after_a_sliver, before_a_hole, before_the_end, closest, copied_to_the_end, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, on_one_instant, own_ends, rest_of_the_last, run_on, silence_holds,
         unstated_length, Held, Kept, Report, Sound, Stops,
     };
 
@@ -4438,6 +4703,25 @@ mod tests {
         assert!(!report(1.0).passed());
     }
 
+    /// 60 s of slides, 5 s each, and 8 s of a clip joined on: the pictures
+    /// count as 70 s, and it is the sources' 68 the sound is held to.
+    #[test]
+    fn sound_under_slides_is_held_to_the_sources() {
+        let report = |seconds: f64, produced: usize| Report {
+            pictures: true,
+            produced,
+            seconds: 70.0,
+            sounds: vec![Sound { index: 1, seconds, measured: true, short: 0.0, past: 0.0, over: 0.0, step: None }],
+            kept: Some(Kept { from: 68.008, to: 68.008, slack: 10.5, holes: None }),
+            ..Default::default()
+        };
+        assert!(report(68.011, 14).passed());
+        assert_eq!(report(67.3, 14).sound_off().len(), 1);
+        assert_eq!(report(70.6, 14).sound_off().len(), 1);
+        // Not where the pictures are close enough to say it.
+        assert_eq!(report(68.011, 2100).sound_off().len(), 1);
+    }
+
     /// A track laid 100 ms late holds all its samples and ends inside half a
     /// second of the pictures: only its step says so.
     #[test]
@@ -4520,6 +4804,7 @@ mod tests {
             opens_late: vec![false],
             tail: vec![None],
             grain: vec![0.0],
+            syncs: vec![0.0],
             ahead: 0.0,
             lead: vec![lead],
             lead_room,
@@ -4655,11 +4940,55 @@ mod tests {
         assert!(!to_the_end(ending(9.821, Copy, Some(9.6)), 9.821));
         assert!(!to_the_end(ending(9.821, Reencode, None), 9.821));
         assert!(!copied_to_the_end(9.821, 0.04, &[], 9.821));
+        // The range's own ends, as the plan moved them.
+        let plans = [ending(9.821, Copy, None)];
+        let ends = |a, b| own_ends(&plans, (a, b), 0.04);
+        assert!(matches!(ends(4.78, 9.821), (Some(f), Some(t)) if (f - 4.76996).abs() < 1e-9 && (t - 9.82096).abs() < 1e-9));
+        assert_eq!(ends(4.82, 9.9), (None, None));
         // A re-encoded tail run on to the last picture: to there.
         let ran = |t_out: f64, b: f64| run_on(9.821, 0.04, &[ending(t_out, Reencode, None)], b);
         assert_eq!(ran(9.941, 9.821), 9.941);
         assert_eq!(ran(9.941, 9.0), 9.0);
         assert_eq!(ran(9.821, 9.821), 9.821);
+    }
+
+    #[test]
+    fn two_pictures_on_one_instant_are_told() {
+        let (mp4, mkv) = (1.0 / 90000.0, 0.001);
+        assert!(on_one_instant(0.0033, 0, mp4));
+        assert!(on_one_instant(0.0333, 0, mkv));
+        assert!(!on_one_instant(0.0333, 1, mkv));
+        // The source's own pair, one a millisecond clock rounds together, and
+        // Ogg's clock of whole frames.
+        assert!(!on_one_instant(0.0, 0, mp4));
+        assert!(!on_one_instant(0.0009, 0, mkv));
+        assert!(!on_one_instant(0.0333, 0, 1.0 / 30.0));
+    }
+
+    #[test]
+    fn a_range_may_open_on_the_last_of_the_sound_before_a_hole() {
+        let f = 0.02;
+        let run = |a: usize, b: usize| (a..b).map(|i| (i as f64 * f, (i + 1) as f64 * f)).collect::<Vec<_>>();
+        let mut spans = run(0, 40);
+        assert_eq!(after_a_sliver(&spans, 0.395, 3.0), None);
+        spans.extend(run(60, 100));
+        // 5 ms of the last packet left, and 15; and in the one before it.
+        assert_eq!(after_a_sliver(&spans, 0.795, 3.0), Some(1.2));
+        assert_eq!(after_a_sliver(&spans, 0.785, 3.0), Some(1.2));
+        assert_eq!(after_a_sliver(&spans, 0.775, 3.0), None);
+        // In the run, in the hole, and with nothing after it in the range.
+        assert_eq!(after_a_sliver(&spans, 0.395, 3.0), None);
+        assert_eq!(after_a_sliver(&spans, 0.9, 3.0), None);
+        assert_eq!(after_a_sliver(&spans, 0.795, 1.1), None);
+    }
+
+    #[test]
+    fn a_vorbis_block_stamped_long_is_no_hole() {
+        let (tb, short, long) = (1.0 / 44100.0, 576.0 / 44100.0, 1024.0 / 44100.0);
+        assert!(!before_a_hole(long, short, tb, true));
+        assert!(before_a_hole(2.0 + long, long, tb, true));
+        assert!(before_a_hole(0.06, 0.02, 1.0 / 48000.0, false));
+        assert!(!before_a_hole(0.02, 0.02, 1.0 / 48000.0, false));
     }
 
     /// Sound that stops before the last picture does is allowed for once.

@@ -620,6 +620,18 @@ fn named_on_a_disc(path: &str) -> Option<(&str, &str)> {
         }
         None => return None,
     };
+    // `STREAM//00001.m2ts` and `STREAM/./00001.m2ts` name the same clip to
+    // the system, and to [`crate::input`] on an image, where there is no real
+    // path to ask for instead: left in the way, the clip opened and lost its
+    // languages, its listing, its entry points and the join of its clocks.
+    let mut rest = rest;
+    while let Some(past) = rest
+        .strip_prefix(['/', '\\'])
+        .or_else(|| rest.strip_prefix("./"))
+        .or_else(|| rest.strip_prefix(".\\"))
+    {
+        rest = past;
+    }
     let clip = rest.get(..rest.len().checked_sub(".m2ts".len())?)?;
     let named = rest[clip.len()..].eq_ignore_ascii_case(".m2ts");
     if !named || clip.is_empty() || clip.contains(['/', '\\']) {
@@ -633,7 +645,7 @@ fn named_on_a_disc(path: &str) -> Option<(&str, &str)> {
     // is taken on its shape -- but only one that does go through an image:
     // a URL, or a folder that is not there, is not a disc.
     let disc = dialect || {
-        let dir = Path::new(root);
+        let dir: PathBuf = Path::new(root).components().collect();
         clip.len() == 5
             && clip.bytes().all(|b| b.is_ascii_digit())
             && if dir.is_dir() {
@@ -642,7 +654,7 @@ fn named_on_a_disc(path: &str) -> Option<(&str, &str)> {
                 // The image itself, too: one whose disc was written without
                 // a directory of its own around it ([`prefix_of`] reads it)
                 // names its clips `x.iso/STREAM/00001.m2ts`.
-                dir.is_file() || inside_image(dir).is_some()
+                dir.is_file() || inside_image(&dir).is_some()
             }
     };
     disc.then_some((root, clip))
@@ -1318,8 +1330,7 @@ impl Volume {
         // and that path is neither a directory nor a file. Opened as given,
         // every question asked of such a clip's disc (its languages, its
         // listing, its entry points, the join of its clocks) came back empty.
-        let (file, under) =
-            inside_image(at).unwrap_or_else(|| (at.to_path_buf(), String::new()));
+        let (file, under) = image_named(at);
         let image = udf::Image::open(&file)?;
         let (shape, prefix) = prefix_of(&image, &under)
             .ok_or_else(|| anyhow!("{}: no BDMV or BDAV directory on this image", at.display()))?;
@@ -1687,6 +1698,16 @@ pub(crate) fn inside_image(at: &Path) -> Option<(PathBuf, String)> {
         here = parent;
     }
     None
+}
+
+/// The image a disc's path names, and the folder of it the disc is in, with a
+/// trailing slash or empty for wherever the image holds one.
+///
+/// Without the separator a doubled one leaves behind: the disc of
+/// `x.iso//VIDEO_TS/VTS_01_1.VOB` is asked for as `x.iso/`, which the system
+/// says is no file, and the title opened without its languages and subtitles.
+pub(crate) fn image_named(at: &Path) -> (PathBuf, String) {
+    inside_image(at).unwrap_or_else(|| (at.components().collect(), String::new()))
 }
 
 /// A path whose last step is a name: `.` and `..` (and a path ending in
@@ -4114,6 +4135,15 @@ mod tests {
             Some(("/rec/copied/BDAV".into(), "00001".into()))
         );
         // Anything that is not a clip on a disc is not one.
+        // A separator written twice, or a step that goes nowhere.
+        for step in ["//", "/./", "/.//"] {
+            assert_eq!(
+                clip_on_a_disc(&format!("/rec/Anime.iso/BDMV/STREAM{step}00014.m2ts")),
+                Some(("/rec/Anime.iso/BDMV".to_string(), "00014".to_string()))
+            );
+        }
+        assert_eq!(image_named(Path::new("/rec/no.iso/")).0.as_os_str(), "/rec/no.iso");
+        assert_eq!(image_named(Path::new("/rec/no.iso/.")).0.as_os_str(), "/rec/no.iso");
         assert_eq!(clip_on_a_disc("/rec/programme.ts"), None);
         assert_eq!(clip_on_a_disc("/rec/Anime.iso/BDMV/STREAM/00014.mp4"), None);
         assert_eq!(clip_on_a_disc("/rec/BDMV/STREAM/"), None);

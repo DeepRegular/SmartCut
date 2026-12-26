@@ -2371,6 +2371,7 @@ function paintQueueNote() {
   el("row-out-note").hidden = !sticky;
   el("outset-note").textContent = sticky;
   el("batch-note").textContent = sticky;
+  el("batch-note").title = sticky;
 }
 
 /// The next clip for a lane, or nothing. Each lane works down the list in
@@ -4201,9 +4202,10 @@ const detectable = (c, which) =>
 function clipActions() {
   const picked = selected();
   return {
-    // Anything but a clip that could not be read: the editor makes its own
-    // way through one the list has not got to yet.
-    edit: picked.length === 1 && picked[0].state !== "error",
+    // Whatever state it is in: the editor makes its own way through one the
+    // list has not got to yet, and one that could not be read is looked for
+    // again, as a double click looks (`edit`).
+    edit: picked.length === 1,
     // Any one row, whatever state it is in: what a row is called is the
     // list's own answer and does not wait on a pass over the recording.
     rename: picked.length === 1,
@@ -10736,6 +10738,8 @@ let discSteps = [];
 /// the cuts and the step itself for each of those two. What is left is worked
 /// out from it; what has gone is always the whole run.
 let phaseBegan = 0;
+/// Whether the last run was stopped before the disc's image was begun.
+let imageLeft = false;
 
 function discStep(key) {
   return discSteps.find((s) => s.key === key);
@@ -11270,6 +11274,8 @@ function verdict(r) {
       why = t("out.verifyCopies", { n: r.copyMisses, planned: r.plannedCopy });
     } else if (r.unlike > 0) {
       why = t("out.verifyUnlike", { n: r.unlike, at: fmt(r.firstUnlike || 0) });
+    } else if (r.doubled > 0) {
+      why = t("out.verifyDoubled", { n: r.doubled, at: fmt(r.firstDoubled || 0) });
     } else if (r.pictures && r.produced === 0) {
       why = t("out.verifyNoPictures");
     } else if (r.runsAsKept === false) {
@@ -12005,6 +12011,7 @@ async function startExport() {
   began = Date.now();
   phaseBegan = began;
   discSteps = [];
+  imageLeft = false;
   await openRunLog(list, share);
   heldAfterRun = false;
   list.forEach((c) => (c.out = { state: "waiting", progress: 0, note: t("out.waiting") }));
@@ -12461,7 +12468,17 @@ async function startExport() {
         // The image, if one was asked for. After the index and not instead
         // of it: the image is made of the folder, which has to be finished
         // before there is anything to wrap.
-        if (settings.image) {
+        // Not begun after 中止: it is minutes of writing. The folder is the
+        // disc, whole, and stays whatever was to become of it.
+        imageLeft = abort && !!settings.image;
+        if (imageLeft) {
+          const step = discStep("image");
+          if (step) Object.assign(step, { state: "skipped", note: t("out.skipped") });
+          // Before the word on the image, which it wrote over.
+          if (imageWeighed) sayDisc(wroteBytes);
+          sayNote("out.imageFailed", { e: t("out.skipped") });
+          renderOutScreen();
+        } else if (settings.image) {
           try {
             // Asked for after the rows were made, if the setting was turned
             // on while the index was being written: a row it never got is
@@ -12563,7 +12580,7 @@ async function startExport() {
     // Only where the stop left something unwritten: a join finishes the
     // file it has started, and "stopped" over a list that is all written
     // said the opposite of what happened.
-    aborted: abort && list.some((c) => c.out.state !== "done") ? t("out.summaryAborted") : "",
+    aborted: abort && (imageLeft || list.some((c) => c.out.state !== "done")) ? t("out.summaryAborted") : "",
     unread:
       (unopened.length ? t("out.summaryUnopened", { n: unopened.length, names: namesOf(unopened) }) : "") +
       (unread.length ? t("out.summaryUnread", { n: unread.length, names: namesOf(unread) }) : ""),
@@ -13433,20 +13450,34 @@ async function putProject(path, settled = outputSettled, forRun = false, took = 
   return true;
 }
 
-/// The saves on their way, which `askReplace` waits for.
-let savesOut = 0;
+/// The saves on their way, which `askReplace` waits for: when each began.
+const savesOut = new Set();
+
+/// How long a save is waited for, in milliseconds: a little more than the
+/// ones it waits for itself take (`putProject`). One out longer is on a share
+/// that has gone, and may never come back.
+const SAVE_LOST = 15000;
+// Either way round: the clock can be set back under one.
+const savingNow = (begun) => [...begun].some((at) => Math.abs(Date.now() - at) < SAVE_LOST);
 
 async function writeProject(path) {
-  savesOut += 1;
+  // An object of its own: two can begin in one millisecond.
+  const mine = new Date();
+  savesOut.add(mine);
   try {
     return await writeProjectNow(path);
   } finally {
-    savesOut -= 1;
+    savesOut.delete(mine);
   }
 }
 
+/// Which save each was, and the latest one that came back written.
+let saveTurn = 0;
+let savedTurn = 0;
+
 async function writeProjectNow(path) {
   const gen = listGen;
+  const turn = ++saveTurn;
   // What is being written, taken in the same tick `putProject` captures it.
   // A cut the editor reports while the file is on its way (a share can take
   // seconds) is not in the file, and taking the shape only after the write
@@ -13458,8 +13489,19 @@ async function writeProjectNow(path) {
   // one's. Named after it, the new list was saved over the old project by
   // the next Ctrl+S, without a word.
   if (gen !== listGen) return true;
+  // The list has been saved under another name since, while this one was on a
+  // share that had gone: that is the project now, and the next Ctrl+S must not
+  // go back to this file.
+  if (turn < savedTurn && path !== projectPath) {
+    await touchQueuedJob(path);
+    return true;
+  }
+  savedTurn = Math.max(savedTurn, turn);
   const sent = took.shape;
   const moved = shapeOf() !== sent;
+  // Saved somewhere else while バッチに登録 waits for its own save, on a share
+  // that has gone: the next press has nothing left to wait for.
+  if (enlisting && enlistSave && path !== enlistSave) enlisting = 0;
   projectPath = path;
   // The folder of its own is named after the project, and the project has
   // just been given a name -- its first, or another one under 名前を付けて
@@ -13567,13 +13609,14 @@ async function askReplace(title = t("project.replaceTitle"), body = t("project.r
   // waiting on the same things or on a slow disc: asked about work that was
   // being saved, and answered, the list went while its file was written. A
   // little longer than a save waits, and then the question as before.
-  if (cutPendingId !== null || savesOut || enlisting) {
+  const saving = () => savingNow(savesOut) || savingNow([enlisting]);
+  if (cutPendingId !== null || saving()) {
     if (replaceWaits) return false;
     replaceWaits = true;
     const until = Date.now() + 11000;
     try {
       await cutLandedNow(() => Date.now() > until);
-      while ((savesOut || enlisting) && Date.now() < until + 3000) await new Promise((r) => setTimeout(r, 50));
+      while (saving() && Date.now() < until + 3000) await new Promise((r) => setTimeout(r, 50));
     } finally {
       replaceWaits = false;
     }
@@ -14071,14 +14114,25 @@ let batchAfter = "nothing";
 let batchRunning = false;
 /// Set by すべて中止, read between jobs and in the wait for the list.
 let batchStopped = false;
+/// The job the walk is on, until it has left it: one called off from its row
+/// reads 中止 at once, and is written on to the end of the recording in hand.
+let jobInHand = null;
+/// The jobs the last run of the queue left behind, as `jobKey` names them.
+/// See `startAfter`.
+let queueWalked = new Set();
+/// A job by its file and the stamp it was added under: the file's name can be
+/// a later job's.
+const jobKey = (j) => `${j.path}\n${j.born || ""}`;
 /// The countdown to sleeping or shutting down, while there is one.
 let afterTimer = null;
 /// The button is down on a row of the queue, and it is not (yet) a drag.
 let jobPress = null;
 /// The drag proper: which rows are being carried, and where they would land.
 let jobDrag = null;
-/// The button is down on a row's 中止 or ×: the list is not rebuilt until it
-/// is up and its click has been, or the press landed on nothing.
+/// The button is down on a row, or on its 中止 or ×: the list is not rebuilt
+/// until it is up and its click has been, or the press landed on nothing. A
+/// double click is lost the same way, and under a run, whose every report
+/// draws the list again, nearly always was.
 let jobHeld = false;
 
 const isTool = () => batchRole === "batch";
@@ -14110,12 +14164,56 @@ const sayHere = (text) =>
 /// was on its way while one of those happened is a read of the queue before
 /// it: see `refreshQueue`.
 let queueSaves = 0;
+/// The last of those on its way. The next goes after it, and a read of the
+/// file waits for it: read while it was out, the file still held the row it
+/// was taking away, which came back to the list and was run.
+let queueWriting = Promise.resolve();
+
+/// Whether `what` was over within `SAVE_LOST`. A folder of settings that has
+/// stopped answering (a home on a share that has gone) never gives one: every
+/// write and read after it waited behind it for good, and a run stood at
+/// 「プロジェクトを開いています」 with すべて中止 doing nothing.
+function inTime(what) {
+  let timer;
+  return Promise.race([
+    what.then(() => true),
+    new Promise((r) => (timer = setTimeout(() => r(false), SAVE_LOST))),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/// `false` where one is out that does not come back.
+async function queueWritten() {
+  let last;
+  do if (!(await inTime((last = queueWriting)))) return false;
+  while (last !== queueWriting);
+  return true;
+}
+
+/// The queue off its file; an error where that does not come back either.
+async function readQueue() {
+  const asked = invoke("batch_read");
+  if (!(await inTime(asked))) throw new Error("no answer");
+  return asked;
+}
 
 /// Put the queue down whole. Only ever called where this window owns it: the
 /// tool always, and the list window while no tool is running.
+///
+/// Waited for no longer than `inTime` gives it, and said then. What comes
+/// after goes on with the rows in hand; the write itself keeps its place, and
+/// the ones behind it theirs.
 async function saveQueue() {
-  if (!invoke) return;
   queueSaves += 1;
+  const put = (queueWriting = queueWriting.then(putQueueDown));
+  if (await inTime(put)) return;
+  sayNote("batch.queueHangs");
+  const said = sticky;
+  put.then(() => sticky === said && note(""));
+}
+
+async function putQueueDown() {
+  if (!invoke) return;
+  const kept = new Set(batchJobs.map((j) => j.path));
   try {
     await invoke("batch_write", {
       queue: {
@@ -14150,8 +14248,8 @@ async function saveQueue() {
     });
     // A job taken out here is off the file now. Still counted as read, it
     // was one the next save took out again -- the same path added back from
-    // the other window in between went with it.
-    const kept = new Set(batchJobs.map((j) => j.path));
+    // the other window in between went with it. By the rows as they were
+    // sent: one taken out since is on the file until the next save.
     for (const p of [...batchKnown]) if (!kept.has(p)) batchKnown.delete(p);
   } catch (e) {
     sayNote("batch.queueFailed", { e: String(e) });
@@ -14166,11 +14264,11 @@ async function saveQueue() {
 /// somebody had picked is kept by path rather than by place, because the
 /// place can have moved.
 async function refreshQueue() {
-  if (!invoke) return;
+  if (!invoke || !(await queueWritten())) return;
   const saves = queueSaves;
   let queue;
   try {
-    queue = await invoke("batch_read");
+    queue = await readQueue();
   } catch {
     return;
   }
@@ -14180,7 +14278,14 @@ async function refreshQueue() {
   // jobs -- swapped the rows the walk holds for copies it never updates, and
   // a job it had written was saved as still to do. The next poll reads the
   // file as it now is.
-  if (saves !== queueSaves) return;
+  //
+  // Nor while the walk is on: it holds the rows, and takes what is added
+  // itself (`takeAdded`).
+  if (saves !== queueSaves || batchRunning) return;
+  // Of this read alone: two on their way can land in the other order, and a
+  // job known from the newer and not in the rows of the older was written
+  // away by the next save.
+  batchKnown.clear();
   for (const j of (queue && Array.isArray(queue.jobs) ? queue.jobs : [])) {
     if (j && typeof j.path === "string") batchKnown.add(j.path);
   }
@@ -14281,7 +14386,13 @@ const canStop = (job) => batchRunning && (job.state === "running" || job.state =
 /// And whether もう一度出力する has anything to put back on it: a job that is
 /// finished with this run. The one being written is not finished with it, and
 /// one still waiting was never taken out.
-const canRequeue = (job) => job.state !== "waiting" && job.state !== "running";
+///
+/// Nor one called off and still stopping: put back then, it was taken for the
+/// job called off as the walk came back to it, and the queue ended without
+/// it. Nor any while すべて中止 is ending the run, which calls off whatever
+/// waits.
+const canRequeue = (job) =>
+  job !== jobInHand && !(batchRunning && batchStopped) && job.state !== "waiting" && job.state !== "running";
 
 /// What a project says about itself, for the rows to show: where it writes,
 /// how many recordings it holds, and a picture off the first of them.
@@ -14488,7 +14599,7 @@ function renderBatch() {
   // Not while a row is being carried: the list is rebuilt whole, and rebuilt
   // rows are not the ones the drag is holding on to. The poll that would have
   // repainted it comes round again the moment the row lands.
-  // Nor while a row's 中止 or × is held down: see `jobHeld`.
+  // Nor while the button is down on a row: see `jobHeld`.
   if (jobDrag || jobHeld) return;
   const count = (state) => batchJobs.filter((j) => j.state === state).length;
   el("batch-total").textContent = t("batch.counts", {
@@ -14622,7 +14733,7 @@ function paintBatchButtons() {
   el("batch-add").disabled = batchRunning;
   el("batch-drop").disabled = batchRunning || !batchPicked.size;
   el("batch-more").disabled = batchRunning || !batchJobs.length;
-  el("batch-clear-done").disabled = !batchJobs.some((j) => j.state === "done");
+  el("batch-clear-done").disabled = batchRunning || !batchJobs.some((j) => j.state === "done");
 }
 
 /// The little menu on 削除, which holds the two ways of doing it in bulk.
@@ -14667,7 +14778,13 @@ async function addBatchJob(path, label = stemOf(path), born = newBorn(), from = 
     sayHere(t("batch.queueFailed", { e: String(e) }));
     return false;
   }
-  await refreshQueue();
+  // バッチ開始 can have been pressed since ジョブ追加 was (its picker holds no
+  // window behind it, and several projects are added one after another): read
+  // back whole then, the queue swapped the rows the walk holds for copies.
+  // The job being written read 実行中 for good, and was written again by the
+  // next run.
+  if (batchRunning) await takeAdded();
+  else await refreshQueue();
   return true;
 }
 
@@ -14736,6 +14853,7 @@ el("batch-list").addEventListener("mousedown", (ev) => {
     jobHeld = true;
     return;
   }
+  jobHeld = true;
   const plain = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey;
   jobPress = {
     path: job.path,
@@ -14845,7 +14963,7 @@ el("batch-add").addEventListener("click", async () => {
 ///
 /// Empty for a file that could not be written, which `writeProject` has
 /// already said its own sentence about.
-async function projectForQueue() {
+async function projectForQueue(still) {
   // Always a copy, in the queue's own folder. Never the project this window
   // has open, and never a file in the output folder.
   //
@@ -14868,9 +14986,15 @@ async function projectForQueue() {
   // there is one, the way 保存 writes it; and where there is none, the copy
   // is what there is to have been saved, and the `*` comes off for it.
   const gen = listGen;
-  if (projectPath && dirty() && !(await writeProject(projectPath))) return "";
-  // Another list by now: it is not the one that was to go in the queue.
-  if (gen !== listGen) return "";
+  if (projectPath && dirty()) {
+    enlistSave = projectPath;
+    const wrote = await writeProject(projectPath);
+    if (still()) enlistSave = "";
+    if (!wrote) return "";
+  }
+  // Another list by now: it is not the one that was to go in the queue. Nor
+  // is a press given up for a later one (`enlisting`).
+  if (gen !== listGen || !still()) return "";
   const stem = projectPath ? stemOf(projectPath) : autoProjectStem();
   // The copy is this list's only while the queue still holds it. A job taken
   // out of the queue -- by hand, or by 出力済みのジョブを削除 -- deletes its
@@ -14915,6 +15039,11 @@ async function projectForQueue() {
     if (taken) await dropQueuedCopies([{ path }]);
     return "";
   }
+  // Given up for a later press in the waits of that write (`enlisting`).
+  if (!still()) {
+    if (taken) await dropQueuedCopies([{ path }]);
+    return "";
+  }
   // Written over a copy the queue may already hold: the tool keeps what its
   // card shows about a project until it hears the file has changed, and a
   // list registered again after more editing went on showing the recordings
@@ -14949,15 +15078,39 @@ async function projectForQueue() {
 /// double click -- found no copy made yet (`tempProject` is set only once the
 /// file is written), made a second one under another name, and put the same
 /// list in the queue twice.
-let enlisting = false;
+///
+/// When that press was, or 0. For `SAVE_LOST` at most: the project's own save
+/// comes first, and on a share that has gone it never comes back, which left
+/// the button dead for the session. The next press starts afresh, and the one
+/// before it, should it come back after all, adds nothing (`still`).
+let enlisting = 0;
+/// The file that press is saving the project to first, while it is.
+let enlistSave = "";
 
 el("enlist-export").addEventListener("click", async () => {
-  if (enlisting) return;
-  enlisting = true;
+  // What it is waiting for, where that is the project's own save: said to a
+  // press in the wait, and once the wait is a second long.
+  const line = el("out-state");
+  const sayWait = () => {
+    if (savingNow(savesOut)) line.textContent = t("batch.savingFirst", { name: nameOf(projectPath) });
+  };
+  if (savingNow([enlisting])) {
+    sayWait();
+    return;
+  }
+  const mine = (enlisting = Date.now());
+  const was = line.textContent;
+  const slow = setTimeout(() => enlisting === mine && sayWait(), 1000);
+  const waiting = t("batch.savingFirst", { name: nameOf(projectPath) });
   try {
-    await enlistList();
+    await enlistList(() => enlisting === mine);
   } finally {
-    enlisting = false;
+    clearTimeout(slow);
+    if (enlisting === mine) {
+      enlisting = 0;
+      // Not left standing over a save that failed, which says so itself.
+      if (line.textContent === waiting) line.textContent = was;
+    }
   }
 });
 
@@ -14973,7 +15126,7 @@ el("enlist-export").addEventListener("click", async () => {
 /// The queue is read back first because this window does not otherwise hold
 /// it: without that, a list already in the queue would be reported as added
 /// even though the backend refused it as a duplicate.
-async function enlistList() {
+async function enlistList(still) {
   if (!clips.length) {
     sayHere(t("project.nothingToSave"));
     return;
@@ -14988,13 +15141,14 @@ async function enlistList() {
   }
   const label = projectPath ? stemOf(projectPath) : autoProjectStem();
   trustListShares();
-  const path = await projectForQueue();
+  const path = await projectForQueue(still);
   if (!path) return;
   await refreshQueue();
   // A copy made by this press, not one the queue already holds: see below.
   const fresh = !batchJobs.some((j) => j.path === path);
-  // Under the stamp the copy will be known by on the next press.
-  if (!(await addBatchJob(path, label, tempBorn))) {
+  // Under the stamp the copy will be known by on the next press. Not where
+  // a later press has the list by now (`enlisting`).
+  if (!still() || !(await addBatchJob(path, label, tempBorn))) {
     // A copy no job was added for is nobody's: the next press takes another
     // name (see `projectForQueue`), and this one was left in the queue's
     // folder for good. And an untitled list is not saved by it, whatever
@@ -15225,6 +15379,7 @@ el("job-requeue").addEventListener("click", async () => {
   const back = pickedJobs().filter(canRequeue);
   if (!back.length) return;
   for (const job of back) {
+    queueWalked.delete(jobKey(job));
     job.state = "waiting";
     job.note = t("batch.waiting");
     job.began = undefined;
@@ -15460,6 +15615,8 @@ window.addEventListener("keydown", (ev) => {
 /// the ones somebody would have been picking out one at a time.
 el("batch-clear-done").addEventListener("click", async () => {
   showBatchMenu(false);
+  // Nor under a run, as below: its rows are the walk's.
+  if (batchRunning) return;
   const gone = batchJobs.filter((j) => j.state === "done");
   if (!gone.length) return;
   const anchored = batchJobs[batchAnchor];
@@ -15546,10 +15703,11 @@ for (const which of ["nothing", "sleep", "shutdown"]) {
     showMenu(false);
     batchAfter = which;
     paintAfterMenu();
-    await saveQueue();
     // A choice made while the countdown is already running is about the next
     // run, not this one: the queue it was going to act on is already empty.
+    // Before the save, which can take longer than what is left of it.
     cancelAfter();
+    await saveQueue();
   });
 }
 
@@ -15681,7 +15839,9 @@ async function runBatch() {
   // The jobs an earlier run wrote, which this one passes over -- and which
   // the desktop is not told this run did. Kept by path: the rows are new
   // objects after every poll. Jobs added while it runs are this run's.
+  // A job of those put back while it runs is this run's too.
   const doneBefore = new Set(batchJobs.filter((j) => j.state === "done").map((j) => j.path));
+  const from = Date.now();
   for (const j of batchJobs) {
     if (j.state === "done") continue;
     j.state = "waiting";
@@ -15707,6 +15867,8 @@ async function runBatch() {
     // two are together because a queue that said it was running with nothing
     // running is a queue whose バッチ開始 is switched off for good.
     batchRunning = false;
+    jobInHand = null;
+    queueWalked = new Set(batchJobs.map(jobKey));
     sayRunning();
     clearInterval(ticking);
   }
@@ -15717,7 +15879,7 @@ async function runBatch() {
   // somebody stopped is a queue somebody is standing at -- and is not told
   // on the desktop that it has stopped, either.
   if (!batchStopped) {
-    const ran = batchJobs.filter((j) => !doneBefore.has(j.path));
+    const ran = batchJobs.filter((j) => !doneBefore.has(j.path) || j.began >= from);
     const count = (state) => ran.filter((j) => j.state === state).length;
     const bad = count("error");
     tellDone(
@@ -15744,19 +15906,21 @@ function tellDone(title, body) {
 /// that the two lines that say the queue has stopped running are written
 /// once, in a `finally`, rather than at every way out of it.
 async function walkQueue() {
-  // By index rather than over the array, because the array is replaced
-  // whenever a job is added from the other window; see `takeAdded`.
-  for (let i = 0; i < batchJobs.length; i += 1) {
-    const job = batchJobs[i];
-    if (job.state === "done") continue;
-    // Called off from its own row before its turn came. The note it carries
-    // is the one that click left on it.
-    if (job.state === "skipped") continue;
+  // The first job waiting, looked for afresh each time: the array is replaced
+  // whenever a job is added from the other window (`takeAdded`), and a job
+  // above the one just written may have been put back by もう一度出力する --
+  // walked by index, that one was left 待機 as the queue ended, and 完了後 put
+  // the machine down over it. One called off from its own row before its turn
+  // is not waiting, and keeps the note that click left on it.
+  for (;;) {
+    const job = batchJobs.find((j) => j.state === "waiting");
+    if (!job) break;
     if (batchStopped) {
       job.state = "skipped";
       job.note = t("batch.skipped");
       continue;
     }
+    jobInHand = job;
     job.state = "running";
     job.note = t("batch.opening");
     job.began = Date.now();
@@ -15848,7 +16012,8 @@ async function walkQueue() {
             job.state = bad ? "error" : "done";
             job.note = bad
               ? t("batch.someFailed", { n: bad, all: list.length + unread })
-              : t("batch.wrote", { n: good });
+              : t("batch.wrote", { n: good }) +
+                (imageLeft ? t("sep") + t("out.imageFailed", { e: t("out.skipped") }) : "");
           }
         }
       }
@@ -15877,6 +16042,7 @@ async function walkQueue() {
     // finished job goes on saying how long it took rather than how long ago
     // it started.
     if (job.began) job.spent = (Date.now() - job.began) / 1000;
+    jobInHand = null;
     renderBatch();
     // Written down as each job ends, and the jobs added while it ran are
     // taken at the same moment. Both halves of that are the file: the list
@@ -15893,11 +16059,23 @@ async function walkQueue() {
 /// added to the end, which is where the other window put it.
 async function takeAdded() {
   let queue = null;
-  try {
-    queue = await invoke("batch_read");
-  } catch {
-    queue = null;
-  }
+  // Read again where the rows were written here meanwhile, as `refreshQueue`
+  // leaves such a read alone: a job taken out as the run ended was still on
+  // the file read before, and went back in as one never seen.
+  let saves;
+  do {
+    // One that does not come back: the rows in hand, and the file another time.
+    if (!(await queueWritten())) {
+      queue = null;
+      break;
+    }
+    saves = queueSaves;
+    try {
+      queue = await readQueue();
+    } catch {
+      queue = null;
+    }
+  } while (saves !== queueSaves);
   for (const j of (queue && queue.jobs) || []) {
     if (j && typeof j.path === "string") batchKnown.add(j.path);
   }
@@ -15908,6 +16086,7 @@ async function takeAdded() {
       label: j.label || stemOf(j.path),
       state: "waiting",
       note: j.note || t("batch.waiting"),
+      born: typeof j.born === "string" ? j.born : "",
       from: typeof j.from === "string" ? j.from : "",
     }));
   batchJobs = batchJobs.concat(added);
@@ -15922,17 +16101,32 @@ async function takeAdded() {
 /// wrote nine discs and failed the tenth is still a run somebody went to bed
 /// over. What the failures get is the list, which is on screen when the
 /// machine comes back.
+///
+/// A job added or put back since the run ended does: the machine went down
+/// with it 待機中. One the run left behind -- called off from its row, which
+/// the file has as 待機 -- does not (`queueWalked`).
 function startAfter() {
   if (batchAfter === "nothing" || !invoke) return;
   const what = batchAfter;
   let left = 60;
   el("batch-countdown-row").hidden = false;
-  const tick = () => {
+  const calledFor = () => {
+    if (!batchRunning && !batchJobs.some((j) => j.state === "waiting" && !queueWalked.has(jobKey(j)))) return true;
+    cancelAfter();
+    if (!batchRunning) sayNote("batch.afterCancelled");
+    return false;
+  };
+  const tick = async () => {
+    if (!calledFor()) return;
     el("batch-countdown").textContent = t(
       what === "sleep" ? "batch.sleepIn" : "batch.shutdownIn",
       { s: left }
     );
     if (left <= 0) {
+      // The file once more, for a job added since the last poll. キャンセル
+      // pressed meanwhile takes the timer away.
+      await Promise.race([refreshQueue(), new Promise((r) => setTimeout(r, 2000))]);
+      if (!afterTimer || !calledFor()) return;
       cancelAfter();
       invoke("after_batch", { what }).catch((e) => sayNote("batch.afterFailed", { e: String(e) }));
       return;

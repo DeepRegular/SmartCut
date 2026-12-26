@@ -1004,8 +1004,10 @@ pub fn differences_near(src: &Source, at: f64, window: f64) -> Result<Vec<(f64, 
 }
 
 /// Decode the pictures from wherever `ictx` stands, handing each one and its
-/// instant to `visit` in the order the decoder gives them, until it answers
-/// false or the read ends.
+/// instant to `visit` in the order they are shown, until it answers false or
+/// the read ends. A window ending in a hole in the recording lost the last
+/// picture before it, which the decoder hands over behind the first ones past
+/// it: see [`crate::preview::ShownOrder`].
 ///
 /// **A recorder's seam is read across as [`crate::preview`]'s walk reads
 /// it**: the decoder is drained of the stretch before it, and a picture
@@ -1052,6 +1054,7 @@ fn decode_on(
         Some(stream) => crate::preview::VolInForce::single(&stream.parameters()),
         None => crate::preview::VolInForce::off(),
     };
+    let mut order = crate::preview::ShownOrder::of(src);
     // Whether the decoder holds anything a drain would hand back.
     let mut fed = false;
     // A picture whose packet carries no time, given the one the cut gives
@@ -1108,10 +1111,14 @@ fn decode_on(
                 if was.outside(t) {
                     continue;
                 }
-                if !visit(t, &frame) {
+                if !order.push(t, &frame, &mut visit) {
                     return;
                 }
             }
+            if !order.finish(&mut visit) {
+                return;
+            }
+            order = crate::preview::ShownOrder::of(src);
             decoder.flush();
         }
         if leading_b.as_mut().is_some_and(|b| b.skip(&packet)) {
@@ -1140,7 +1147,7 @@ fn decode_on(
             if stretches.outside(t) {
                 continue;
             }
-            if !visit(t, &frame) {
+            if !order.push(t, &frame, &mut visit) {
                 return;
             }
         }
@@ -1157,10 +1164,11 @@ fn decode_on(
             if stretches.outside(t) {
                 continue;
             }
-            if !visit(t, &frame) {
+            if !order.push(t, &frame, &mut visit) {
                 return;
             }
         }
+        order.finish(&mut visit);
     }
 }
 

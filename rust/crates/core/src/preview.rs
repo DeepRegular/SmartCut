@@ -286,7 +286,7 @@ fn collect_run(
     for (attempt, margin) in [0.0, src.seek_margin].into_iter().enumerate() {
         let mut slots = Slots::new(wanted, window);
         let mut failed = None;
-        let began = walk(src, from, margin, false, true, Cores::One, false, None, true, |t, frame| {
+        let began = walk(src, from, margin, false, true, Cores::One, false, None, true, true, |t, frame| {
             if t > last + fd {
                 return false;
             }
@@ -622,6 +622,9 @@ pub fn play_from(
         .and_then(|plan| plan.segments.first().cloned())
         .filter(|s| s.kind == crate::plan::SegmentKind::Copy)
         .map(|s| s.start);
+    // Copied from the entry point itself, the cut has nothing ahead of it,
+    // and what [`walk`] would begin sooner for no player of it can show.
+    let on_the_entry = copied.is_some_and(|c| (c - entry).abs() < fd / 2.0);
     // The first instant a picture of the range's own may begin at.
     let own_from = copied.map_or(from - slack, |c| c.min(from - slack) - tol);
     for (attempt, margin) in [0.0, src.seek_margin].into_iter().enumerate() {
@@ -635,7 +638,7 @@ pub fn play_from(
         // half of it is 55 ms, so playing from a picture began on the one
         // before it -- a picture of what was cut, at every range's head.
         let mut early: Option<(f64, ff::frame::Video)> = None;
-        let first = walk(src, entry, margin, false, true, Cores::All, false, None, true, |t, frame| {
+        let first = walk(src, entry, margin, false, true, Cores::All, false, None, true, !on_the_entry, |t, frame| {
             if !woven {
                 if t < own_from {
                     // Held by reference, not copied: this is every picture
@@ -805,7 +808,7 @@ fn picture_in(src: &Source, time: f64, woven: bool) -> Result<(f64, ff::frame::V
     for (attempt, margin) in [0.0, src.seek_margin].into_iter().enumerate() {
         let mut hit: Option<(f64, ff::frame::Video)> = None;
         let mut tail: Option<(f64, ff::frame::Video)> = None;
-        let began = walk(src, from, margin, false, woven, Cores::One, false, None, true, |t, frame| {
+        let began = walk(src, from, margin, false, woven, Cores::One, false, None, true, true, |t, frame| {
             // The wanted picture is whichever of the two straddling `time` is
             // nearer -- not "the first one at or after it". Under 2:3
             // pulldown the pictures are 41.7ms apart inside a 29.97 fps
@@ -1299,6 +1302,11 @@ impl Glancer {
             // only just been opened -- but on a second glance the file is
             // wherever the first one left it, and has to be wound back.
             let _ = ictx.seek(0, ..0);
+        }
+        // As a sweep does: the key picture landed on was lost where its
+        // arrival stamp held a 0x47, and the glance answered a GOP late.
+        if again || want > start + 1e-6 {
+            crate::index::past_stamp(ictx);
         }
         in_force.restart();
         untimed.restart();
@@ -1980,7 +1988,7 @@ fn still_picture(src: &Source, time: f64) -> Result<ff::frame::Video> {
         // The frame's two fields, by the picture each is taken from and
         // whether it is that picture's top field.
         let mut slots: [Option<(Rc<ff::frame::Video>, bool)>; 2] = [None, None];
-        let began = walk(src, from, margin, false, false, Cores::One, false, None, true, |t, frame| {
+        let began = walk(src, from, margin, false, false, Cores::One, false, None, true, true, |t, frame| {
             let head = *head.get_or_insert(t);
             let first = slot(shown, head);
             let at = slot(t, head);
@@ -2515,7 +2523,59 @@ fn walk(
     whole: bool,
     wall: Option<u64>,
     sets: bool,
+    sooner_too: bool,
     mut visit: impl FnMut(f64, &ff::frame::Video) -> bool,
+) -> Result<Option<f64>> {
+    // **From one entry sooner where the entry picture is the last one before
+    // a hole.** A decoder of MPEG-1 or MPEG-2 opened there holds one picture
+    // and drops the B pictures past the hole, up to the next reference: a
+    // still on one of them was the reference after it, and a range played
+    // from there went without them, where the cut, which reads from further
+    // back, wrote them. Told by the first packets ([`b_past_the_entry`]), so
+    // a recording that is whole there is read as it was. Not without
+    // `sooner_too`: [`pictures_in`] has seen to it itself.
+    let sooner = entry_before(&src.points, from - src.video.frame_duration() / 2.0);
+    if sooner_too && !keys && margin == 0.0 && sooner < from && from - sooner < crate::index::STRAY {
+        let mut lone = false;
+        let first =
+            walk_from(src, from, margin, keys, frames, cores, whole, wall, sets, Some(&mut lone), &mut visit)?;
+        if !lone {
+            return Ok(first);
+        }
+        return walk_from(src, sooner, margin, keys, frames, cores, whole, wall, sets, None, &mut visit);
+    }
+    walk_from(src, from, margin, keys, frames, cores, whole, wall, sets, None, &mut visit)
+}
+
+/// Whether `packet`, the one read after an MPEG-1 or MPEG-2 entry picture
+/// shown at `entry`, is a B picture shown after it (`t`): never on a whole
+/// recording, where the B pictures coded behind an I picture come before it.
+fn b_past_the_entry(codec: &str, packet: &ff::Packet, t: f64, entry: f64) -> bool {
+    // The coding type is three bits after a ten-bit temporal reference.
+    matches!(codec, "mpeg1video" | "mpeg2video")
+        && t > entry
+        && packet.data().is_some_and(|data| {
+            data.windows(6)
+                .find(|w| w[..4] == [0, 0, 1, 0])
+                .is_some_and(|w| (w[5] >> 3) & 7 == 3)
+        })
+}
+
+/// [`walk`], from `from` itself. `lone`: set, with nothing handed over, where
+/// the read is to begin an entry point sooner.
+#[allow(clippy::too_many_arguments)]
+fn walk_from(
+    src: &Source,
+    from: f64,
+    margin: f64,
+    keys: bool,
+    frames: bool,
+    cores: Cores,
+    whole: bool,
+    wall: Option<u64>,
+    sets: bool,
+    mut lone: Option<&mut bool>,
+    visit: &mut impl FnMut(f64, &ff::frame::Video) -> bool,
 ) -> Result<Option<f64>> {
     let mut ictx = crate::input::demux(&src.input.url)?;
     let idx = src.video.stream_index;
@@ -2562,6 +2622,8 @@ fn walk(
     // Whether a key picture has gone into the decoder: see where an entry
     // point libavformat does not flag is fed.
     let mut keyed_in = false;
+    // The entry picture's instant, until the packet after it is read.
+    let mut entered: Option<f64> = None;
     let mut stopped = false;
     let mut entries = crate::EntryPictures::of(src);
     // A recording that repeats fields is shown frame by frame, as a screen
@@ -2570,20 +2632,43 @@ fn walk(
     // between them are not decoded to be woven with. See [`crate::weave`].
     let mut weave =
         (frames && !keys && crate::weave::woven(src)).then(|| crate::weave::Weave::new(src));
-    // Hand one decoded picture over, woven or not; false once the visitor
-    // has had enough.
-    let mut offer = |t: f64,
-                     frame: &mut ff::frame::Video,
-                     weave: &mut Option<crate::weave::Weave>|
+    // **In the order they are shown, over a hole in the recording**, as the
+    // cut writes them (see [`ShownOrder`]). As the decoder hands them over,
+    // the last picture before the hole came behind the first ones past it: a
+    // still there, and the editor standing on it, was the picture before, and
+    // playback of a range ending in the hole never showed it. [`pictures_in`],
+    // the one caller that reads `whole`, puts them in order itself.
+    let mut order = (!keys && !whole).then(|| ShownOrder::of(src));
+    // Hand one picture over, woven or not; false once the visitor has had
+    // enough.
+    let mut show = |t: f64,
+                    picture: ff::frame::Video,
+                    weave: &mut Option<crate::weave::Weave>|
      -> Result<bool> {
         let Some(w) = weave.as_mut() else {
-            return Ok(visit(t, frame));
+            return Ok(visit(t, &picture));
         };
-        // Taken rather than copied: the weave holds on to it for the frame
-        // after, and the decoder is handed an empty one to fill next.
-        let picture = std::mem::replace(frame, ff::frame::Video::empty());
         for (at, shown) in w.push(t, picture)? {
             if !visit(at, &shown) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // One decoded picture on its way there. Taken rather than copied: the
+    // order and the weave hold on to pictures, and the decoder is handed an
+    // empty one to fill next.
+    let mut offer = |t: f64,
+                     frame: &mut ff::frame::Video,
+                     order: &mut Option<ShownOrder>,
+                     weave: &mut Option<crate::weave::Weave>|
+     -> Result<bool> {
+        let picture = std::mem::replace(frame, ff::frame::Video::empty());
+        let Some(o) = order.as_mut() else {
+            return show(t, picture, weave);
+        };
+        for (at, shown) in o.ready(t, picture) {
+            if !show(at, shown, weave)? {
                 return Ok(false);
             }
         }
@@ -2645,6 +2730,20 @@ fn walk(
         if Ahead::before(&mut ahead, &packet, src) {
             continue;
         }
+        if lone.is_some() {
+            if let Some(t) = packet.pts().map(|p| p as f64 * in_tb - src.start_time) {
+                match entered {
+                    None if packet.is_key() => entered = Some(t),
+                    None => {}
+                    Some(entry) => {
+                        if let Some(lone) = lone.take().filter(|_| b_past_the_entry(&src.video.codec, &packet, t, entry)) {
+                            *lone = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
         if packet.position() >= 0 {
             read_at = Some(packet.position() as u64);
         }
@@ -2675,10 +2774,20 @@ fn walk(
                     if first.is_none() {
                         first = Some(t);
                     }
-                    if !offer(t, &mut frame, &mut weave)? {
+                    if !offer(t, &mut frame, &mut order, &mut weave)? {
                         stopped = true;
                         break 'outer;
                     }
+                }
+                // Nothing of the stretch before waits for the one after.
+                if let Some(o) = order.as_mut() {
+                    for (at, shown) in o.rest() {
+                        if !offer(at, &mut { shown }, &mut None, &mut weave)? {
+                            stopped = true;
+                            break 'outer;
+                        }
+                    }
+                    *o = ShownOrder::of(src);
                 }
                 decoder.flush();
                 entries.broke();
@@ -2757,7 +2866,7 @@ fn walk(
             if first.is_none() {
                 first = Some(t);
             }
-            if !offer(t, &mut frame, &mut weave)? {
+            if !offer(t, &mut frame, &mut order, &mut weave)? {
                 stopped = true;
                 break 'outer;
             }
@@ -2794,9 +2903,17 @@ fn walk(
             if first.is_none() {
                 first = Some(t);
             }
-            if !offer(t, &mut frame, &mut weave)? {
+            if !offer(t, &mut frame, &mut order, &mut weave)? {
                 stopped = true;
                 break;
+            }
+        }
+        if !stopped {
+            for (at, shown) in order.as_mut().map(ShownOrder::rest).unwrap_or_default() {
+                if !offer(at, &mut { shown }, &mut None, &mut weave)? {
+                    stopped = true;
+                    break;
+                }
             }
         }
         if !stopped {
@@ -3015,6 +3132,19 @@ impl ShownOrder {
         ShownOrder { applies, step: 1.3 * frame, last: None, held: Vec::new(), late: None }
     }
 
+    /// For the pictures of `src` itself.
+    pub(crate) fn of(src: &Source) -> Self {
+        use ff::codec::Id;
+        let codec = match src.video.codec.as_str() {
+            "mpeg1video" => Id::MPEG1VIDEO,
+            "mpeg2video" => Id::MPEG2VIDEO,
+            "mpeg4" => Id::MPEG4,
+            "vc1" => Id::VC1,
+            _ => Id::None,
+        };
+        Self::new(codec, src.video.frame_duration())
+    }
+
     /// The next picture off the decoder: `hand` gets what is to go on, in
     /// order, and says whether to; so does this.
     pub(crate) fn push(
@@ -3029,7 +3159,7 @@ impl ShownOrder {
         let b = frame.kind() == ff::picture::Type::B;
         let Some(&(ahead, _)) = self.held.first() else {
             if b && self.last.is_some_and(|l| t > l + self.step) {
-                self.held.push((t, frame.clone()));
+                self.held.push((t, held_ref(frame)));
                 return true;
             }
             self.last = Some(t);
@@ -3037,10 +3167,15 @@ impl ShownOrder {
         };
         // More B pictures after the first, and then the reference.
         if self.late.is_none() && self.held.len() < 16 {
-            let place = if b { None } else { self.held.iter().position(|h| h.0 > t) };
+            // Never one stamped at or before the last to go on: that is a
+            // damaged stamp knocked back, not a picture held over a hole. On
+            // film, where a B picture is held at every other step, it was put
+            // in front of the picture before it, and a proxy lost it there.
+            let late = !b && self.last.is_none_or(|l| t > l);
+            let place = self.held.iter().position(|h| late && h.0 > t);
             if place.is_some() || b && t > ahead {
                 self.late = place;
-                self.held.push((t, frame.clone()));
+                self.held.push((t, held_ref(frame)));
                 return true;
             }
         }
@@ -3072,8 +3207,7 @@ impl ShownOrder {
     }
 
     /// [`Self::push`] for a reader that keeps the pictures: the ones that go
-    /// on, in order. `frame` goes on as it is, and always last; only one that
-    /// was held is a copy.
+    /// on, in order. `frame` goes on as it is, and always last.
     pub(crate) fn ready(&mut self, t: f64, frame: ff::frame::Video) -> Vec<(f64, ff::frame::Video)> {
         let mut ready = Vec::new();
         let mut goes = false;
@@ -3081,7 +3215,7 @@ impl ShownOrder {
             if unsafe { f.as_ptr() == frame.as_ptr() } {
                 goes = true;
             } else {
-                ready.push((t, f.clone()));
+                ready.push((t, held_ref(f)));
             }
             true
         });
@@ -3095,7 +3229,7 @@ impl ShownOrder {
     pub(crate) fn rest(&mut self) -> Vec<(f64, ff::frame::Video)> {
         let mut ready = Vec::new();
         self.finish(&mut |t, f: &ff::frame::Video| {
-            ready.push((t, f.clone()));
+            ready.push((t, held_ref(f)));
             true
         });
         ready
@@ -3149,13 +3283,6 @@ pub(crate) fn pictures_in(
 ) -> Result<()> {
     crate::init()?;
     let fd = src.video.frame_duration();
-    let codec = match src.video.codec.as_str() {
-        "mpeg1video" => ff::codec::Id::MPEG1VIDEO,
-        "mpeg2video" => ff::codec::Id::MPEG2VIDEO,
-        "mpeg4" => ff::codec::Id::MPEG4,
-        "vc1" => ff::codec::Id::VC1,
-        _ => ff::codec::Id::None,
-    };
     let entry = {
         let last = entry_before(&src.points, from);
         // **From one entry sooner where the range opens past its own.** A
@@ -3166,7 +3293,7 @@ pub(crate) fn pictures_in(
         // `cut` comes from further back and writes them ("381 written, 379
         // expected" MISMATCH on a right cut).
         let sooner = entry_before(&src.points, last - fd / 2.0);
-        let holds_one = codec != ff::codec::Id::None && from > last + fd / 2.0;
+        let holds_one = ShownOrder::of(src).applies && from > last + fd / 2.0;
         if holds_one && sooner < last && last - sooner < crate::index::STRAY { sooner } else { last }
     };
     // The same slack the re-encode in `cut` allows at a range's ends: enough
@@ -3248,7 +3375,7 @@ pub(crate) fn pictures_in(
         let mut going = true;
         let mut stopped = false;
         // Over a hole in the recording: see [`ShownOrder`].
-        let mut order = ShownOrder::new(codec, fd);
+        let mut order = ShownOrder::of(src);
         let mut take = |t: f64, frame: &ff::frame::Video| {
             if t < from - eps {
                 before = Some((t, frame.clone()));
@@ -3269,7 +3396,7 @@ pub(crate) fn pictures_in(
             going = visit(t, frame);
             going
         };
-        walk(src, entry, margin, false, false, Cores::Steady, true, wall, sets, |t, frame| {
+        walk(src, entry, margin, false, false, Cores::Steady, true, wall, sets, false, |t, frame| {
             if !seen {
                 seen = true;
                 // Only a walk that has not yet handed anything on can be
@@ -4581,6 +4708,9 @@ mod tests {
         assert_eq!(run(mpeg2, &whole), whole.map(|x| x.0));
         let stray = [(1.0, false), (2.5, true), (60.0, true), (5.0, false), (6.0, true), (7.0, false)];
         assert_eq!(run(mpeg2, &stray), stray.map(|x| x.0));
+        // A reference stamped back past the last to go on is damage.
+        let back = [(1.0, false), (2.5, true), (0.2, false), (6.0, true), (7.5, false), (8.5, true)];
+        assert_eq!(run(mpeg2, &back), back.map(|x| x.0));
     }
 
     /// Over a hole in a copied stretch the pictures go on as they came, and
@@ -4633,6 +4763,19 @@ mod tests {
         assert!(on_hidden_pictures(&point(0.0, 0.0, 1)));
         assert!(!on_hidden_pictures(&point(0.5, 0.4, 2)));
         assert!(!on_hidden_pictures(&point(0.0, 0.0, 0)));
+    }
+
+    /// Behind an entry picture, a B picture shown after it is one past a
+    /// hole; an open GOP's leading ones are shown before it.
+    #[test]
+    fn a_b_picture_past_its_entry() {
+        let coded = |kind: u8| ff::Packet::copy(&[0, 0, 1, 0, 0x40, kind << 3, 0, 0]);
+        assert!(b_past_the_entry("mpeg2video", &coded(3), 3.3, 3.0));
+        assert!(b_past_the_entry("mpeg1video", &coded(3), 3.3, 3.0));
+        assert!(!b_past_the_entry("mpeg2video", &coded(3), 2.9, 3.0));
+        assert!(!b_past_the_entry("mpeg2video", &coded(2), 3.3, 3.0));
+        assert!(!b_past_the_entry("h264", &coded(3), 3.3, 3.0));
+        assert!(!b_past_the_entry("mpeg2video", &ff::Packet::copy(&[0, 0, 1]), 3.3, 3.0));
     }
 
     #[test]

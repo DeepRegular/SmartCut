@@ -64,6 +64,15 @@ fn fmt_stop(t: f64, whole: f64) -> String {
     fmt_mark(t)
 }
 
+/// [`fmt_mark`] for the lines that print a time in seconds: to the nearest
+/// millisecond, or the one below where that is after the time by more than a
+/// tick of the 90 kHz clock. A mark or an entry point is commonly a picture's
+/// time, and half of them typed back named the picture after it.
+fn mark_secs(t: f64) -> f64 {
+    let near = (t * 1000.0).round() / 1000.0;
+    if near > t + 1.2e-5 { (t * 1000.0).floor() / 1000.0 } else { near }
+}
+
 /// A time on the recording's clock, in seconds or as 1:23:45.6.
 ///
 /// Every field a number of seconds, minutes or hours at or past nought.
@@ -1454,7 +1463,27 @@ fn run() -> Result<()> {
         .transpose()
     };
     let mut output = written_to(output)?;
+    // A folder, or a name with nothing in it to pick a container by: each
+    // went as far as the muxer, once the recording had been opened and
+    // planned, to end on a bare "Invalid argument" -- and `--analyze` with
+    // the same line ended well. (`-o -` with `--analyze` prints the plan.)
+    if let Some(out) = output.as_deref().filter(|o| stopping_at.is_none() && *o != "-") {
+        if std::path::Path::new(out).is_dir() {
+            bail!("-o {out} is a folder: name a file in it");
+        }
+        if smartcut_core::carry::extension(out).is_empty() && !out.contains("://") {
+            bail!("-o {out}: the extension picks the container, and this name has none (.ts, .mp4 or .mkv, say)");
+        }
+    }
     let bdav = written_to(bdav)?;
+    // And the disc's folder, where that name is a file: the run ended on "Not
+    // a directory" from inside it, and `--analyze` ended well.
+    if let Some(dir) = &bdav {
+        let there = std::path::Path::new(dir);
+        if there.exists() && !there.is_dir() {
+            bail!("--bdav {dir} is a file, and a disc is written as a folder: name another");
+        }
+    }
     // A disc's folder is a place on this machine as `-o` is. Named as a URL
     // (`--bdav http://host/disc`), the disc's folders were made under an
     // `http:` folder where the run stood, the first recording was read and
@@ -2276,7 +2305,7 @@ fn run() -> Result<()> {
             // microseconds. Printed as `-0.000` it reads like a mark before
             // the recording, which it is not.
             .map(|t| if t.abs() < 0.0005 { 0.0 } else { t })
-            .map(|t| format!("{t:.3}"))
+            .map(|t| format!("{:.3}", mark_secs(t)))
             .collect();
         let more = if chapters.len() > 8 { ", ..." } else { "" };
         tell!("marks : {} [{}{more}]", chapters.len(), shown.join(", "));
@@ -2856,7 +2885,7 @@ fn run() -> Result<()> {
             "\nwrote {path} ({} bytes)  asked {:.3}s  got {:.3}s  {} picture",
             shot.jpeg.len(),
             at,
-            shot.time,
+            mark_secs(shot.time),
             shot.kind
         );
         return Ok(());
@@ -2932,7 +2961,7 @@ fn run() -> Result<()> {
     if !unplayed.is_empty() {
         let shown: Vec<String> = unplayed
             .iter()
-            .map(|(a, b)| format!("{}-{}", fmt_hms(*a), fmt_hms(*b)))
+            .map(|(a, b)| format!("{}-{}", fmt_mark(*a), fmt_stop(*b, src.duration)))
             .collect();
         tell!(
             "plays : the disc's playlist leaves out {} stretch(es), which are cut: {}",
@@ -3013,7 +3042,8 @@ fn run() -> Result<()> {
                     fmt_hms(start),
                     fmt_hms(end),
                     fmt_hms(from),
-                    fmt_hms(to)
+                    // A picture, and so a bound to type back.
+                    fmt_mark(to)
                 );
             }
         }
@@ -3063,7 +3093,7 @@ fn run() -> Result<()> {
                  nothing",
                 fmt_hms(start),
                 fmt_hms(end),
-                fmt_hms(first)
+                fmt_mark(first)
             );
         }
     }
@@ -3128,6 +3158,12 @@ fn run() -> Result<()> {
         t.max(0.0)
     };
     let span = |a: f64, b: f64| (said(b) - said(a)).max(0.0);
+    // As printed, for the pictures these mostly are; the recording's own end
+    // has none after it, and stays as the `input` line rounds it.
+    let told = |t: f64| {
+        let t = said(t);
+        if src.duration > 0.0 && t >= src.duration { t } else { mark_secs(t) }
+    };
     let copied: f64 = plans
         .iter()
         .flat_map(|p| &p.segments)
@@ -3148,13 +3184,13 @@ fn run() -> Result<()> {
     for p in &plans {
         // Never backwards: a range wholly before the first picture is planned
         // from that picture, and read "keep 12.000 -> 5.000".
-        tell!("  keep {:.3} -> {:.3}", said(p.t_in), said(p.t_out.max(p.t_in)));
+        tell!("  keep {:.3} -> {:.3}", told(p.t_in), told(p.t_out.max(p.t_in)));
         for s in &p.segments {
             tell!(
                 "    {:>8}  {:8.3} -> {:8.3}  ({:6.3}s, {} frames)",
                 s.kind.as_str(),
-                said(s.start),
-                said(s.end),
+                told(s.start),
+                told(s.end),
                 span(s.start, s.end),
                 s.frames
             );
@@ -3251,7 +3287,15 @@ fn run() -> Result<()> {
                 // out or writing it smaller: priced with a FLAC track it was
                 // turning into AAC, a cut had its pictures pressed to half
                 // for two thirds of the room it was given.
-                let saved = (smartcut_core::fit::rates(&src).audio - rates.audio).max(0.0) / 8.0 * kept;
+                // From what each track was priced at: lossless sound states
+                // no rate, and left out of a `.ts` it was credited at its
+                // codec's few hundred kbit/s for the megabits it takes.
+                let was: f64 = if to_ts {
+                    smartcut_core::fit::priced(&src).iter().map(smartcut_core::fit::audio_rate).sum()
+                } else {
+                    smartcut_core::fit::rates(&src).audio
+                };
+                let saved = (was - rates.audio).max(0.0) / 8.0 * kept;
                 // The same stretches, as the file carries them.
                 let held =
                     whole.bytes as f64 * share + busier * smartcut_core::fit::TS_FRAMING - saved;
@@ -3434,6 +3478,40 @@ fn run() -> Result<()> {
     if !sound_only && stopping_at.is_none() && bdav.is_none() && master == 0 {
         if let Some(out) = output.as_deref() {
             container_takes(out, &src.video.codec)?;
+        }
+    }
+    // And AAC of a kind ADTS has no form for, which is what a transport
+    // stream and a bare `.aac` hold AAC in: the muxer turned it away once
+    // the output had been created, with a bare "Invalid data found when
+    // processing input". Of the first recording, as the pictures above; one
+    // joined on can have the track written afresh.
+    if stopping_at.is_none() && master == 0 && joined.is_empty() {
+        let into = match (&bdav, output.as_deref()) {
+            (Some(_), _) => Some("a disc's stream".to_string()),
+            (None, Some(o)) if smartcut_core::carry::family(o) == "ts" || (sound_only && smartcut_core::carry::extension(o) == "aac") => {
+                Some(format!("a .{}", smartcut_core::carry::extension(o)))
+            }
+            _ => None,
+        };
+        let afresh = |a: &smartcut_core::AudioInfo| {
+            audio_mode == smartcut_core::AudioMode::Reencode
+                || audio_channels.is_some_and(|c| c != a.channels)
+                || audio_sample_rate.is_some_and(|r| r != a.sample_rate)
+        };
+        let copied = matches!(audio_codec, smartcut_core::AudioCodec::Source | smartcut_core::AudioCodec::Aac);
+        if let Some(into) = into.filter(|_| copied) {
+            let kept = src.audios.iter().filter(|a| !drop_streams.contains(&a.stream_index));
+            // Of the sound alone, one track is written: the first kept.
+            for a in kept.take(if sound_only { 1 } else { usize::MAX }).filter(|a| a.codec == "aac" && !afresh(a)) {
+                if let Some(what) = not_for_adts(&src, a) {
+                    bail!(
+                        "{into} cannot carry the sound of stream {}: it is AAC {what}, and ADTS, \
+                         which AAC goes in there, has no way to say so. A .mp4 or a .mkv holds it \
+                         as it is, and --audio-mode reencode writes it as ordinary AAC",
+                        a.stream_index
+                    );
+                }
+            }
         }
     }
     // `--analyze` stops here, before the disc is touched. Reserving a slot on
@@ -4456,6 +4534,27 @@ fn run() -> Result<()> {
                 Some(again) if again.len() == joined_plans.len() + 1 => (&again[0], &again[1..]),
                 _ => (&plans, &joined_plans),
             };
+        // A recording made over into the master's shape is copied nowhere,
+        // whatever its plan says, and is read to the length it states and no
+        // further. Held to a copy that takes what lies past it as well -- the
+        // last picture of a file cut by `ffmpeg -t -c copy` -- a right join
+        // was said to have its sound a tenth of a second late. As the window
+        // has it (`verify_output`).
+        let mut held: Vec<Vec<smartcut_core::RangePlan>> = Vec::new();
+        if !joined_src.is_empty() {
+            held.push(plans.to_vec());
+            held.extend(joined_plans.iter().cloned());
+            let sources: Vec<&smartcut_core::Source> = std::iter::once(&src).chain(&joined_src).collect();
+            for (n, plan) in held.iter_mut().enumerate() {
+                if n != master && smartcut_core::conform::fit(sources[master], sources[n]).video {
+                    made_over(plan, sources[n].duration);
+                }
+            }
+        }
+        let (plans, joined_plans) = match held.split_first() {
+            Some((first, rest)) => (&first[..], rest),
+            None => (plans, joined_plans),
+        };
         let mut pieces = vec![smartcut_core::verify::Piece { src: &src, ranges: &ranges, plans }];
         for ((s, r), p) in joined_src.iter().zip(&whole).zip(joined_plans) {
             pieces.push(smartcut_core::verify::Piece { src: s, ranges: r, plans: p });
@@ -4774,6 +4873,80 @@ fn in_long_frames(src: &smartcut_core::Source, track: &smartcut_core::AudioInfo)
     longest as f64 * track.time_base > 0.1
 }
 
+/// The plans of a recording `end` seconds long as they are carried out where
+/// it is made over into another's shape: nothing copied, nothing past its end.
+fn made_over(plans: &mut [smartcut_core::RangePlan], end: f64) {
+    for p in plans {
+        if end > 0.0 && p.t_in < end {
+            p.t_out = p.t_out.min(end);
+        }
+        for s in &mut p.segments {
+            s.kind = smartcut_core::plan::SegmentKind::Reencode;
+        }
+    }
+}
+
+/// What about a track of AAC no ADTS header can state, if anything: read off
+/// the AudioSpecificConfig its container gives it, by the questions
+/// libavformat's ADTS writer asks of it. A track with no such record (out of
+/// a transport stream or a bare `.aac`) was in ADTS already; a transport
+/// stream is not opened again to find that out.
+fn not_for_adts(src: &smartcut_core::Source, track: &smartcut_core::AudioInfo) -> Option<&'static str> {
+    if src.on_a_ts {
+        return None;
+    }
+    let opened = smartcut_core::input::demux(&src.input.url).ok()?;
+    let par = opened.stream(track.stream_index)?.parameters();
+    // SAFETY: the parameters belong to the stream of the open context, and
+    // the record is as long as they say.
+    let config = unsafe {
+        let p = par.as_ptr();
+        let len = usize::try_from((*p).extradata_size).ok()?;
+        if (*p).extradata.is_null() || len == 0 {
+            return None;
+        }
+        std::slice::from_raw_parts((*p).extradata, len).to_vec()
+    };
+    adts_cannot_state(&config)
+}
+
+/// [`not_for_adts`] of the record itself.
+fn adts_cannot_state(config: &[u8]) -> Option<&'static str> {
+    let mut at = 0usize;
+    let mut bits = |n: usize| -> Option<u32> {
+        let mut v = 0;
+        for _ in 0..n {
+            v = v << 1 | u32::from(config.get(at / 8)? >> (7 - at % 8) & 1);
+            at += 1;
+        }
+        Some(v)
+    };
+    let mut kind = bits(5)?;
+    if kind == 31 {
+        kind = 32 + bits(6)?;
+    }
+    let rate = bits(4)?;
+    if rate == 15 {
+        bits(24)?;
+    }
+    bits(4)?;
+    // SBR or PS stated ahead of the AAC it goes with: its rate, and then
+    // which AAC that is.
+    if matches!(kind, 5 | 29) {
+        if bits(4)? == 15 {
+            bits(24)?;
+        }
+        kind = bits(5)?;
+    }
+    if !(1..=4).contains(&kind) {
+        return Some("of a newer kind (xHE-AAC, AAC-ELD and the like)");
+    }
+    if rate == 15 {
+        return Some("at a sampling rate off its own list");
+    }
+    (bits(1)? == 1).then_some("in frames of 960 samples")
+}
+
 /// Whether a codec (libav's name) carries samples rather than a description
 /// of them: `smartcut_core::audio::uncompressed`, by name.
 fn uncompressed(codec: &str) -> bool {
@@ -4916,9 +5089,10 @@ fn refused_by_container(
         // own codec does not.
         .map(|a| (a, written_as(&a.codec, family == "ts", want.bits.unwrap_or(a.bits), want.codec)))
         .filter(|(a, codec)| {
-            // LATM goes out as plain AAC where a whole track is encoded again.
+            // LATM goes out as plain AAC where a whole track is encoded
+            // again, which an .mp4 holds and an .mpg does not either.
             if codec == "aac_latm" && (want.joined || afresh(a, codec)) {
-                return false;
+                return !carry::holds(family, "aac");
             }
             // The one an MP4 refuses by the rate, as the cut does.
             let too_low = family == "mp4"
@@ -5138,6 +5312,32 @@ mod tests {
         assert_eq!(fmt_stop(24.045, 24.045), "00:00:24.045");
         assert_eq!(fmt_stop(24.0123, 24.0453), "00:00:24.012");
         assert_eq!(fmt_stop(24.0123, 0.0), "00:00:24.012");
+    }
+
+    #[test]
+    fn a_mark_in_seconds_is_never_after_its_picture() {
+        let said = |t: f64| format!("{:.3}", mark_secs(t));
+        assert_eq!(said(589.8206), "589.820");
+        assert_eq!(said(589.8203), "589.820");
+        // A tick under a whole millisecond is that millisecond.
+        assert_eq!(said(9.99999), "10.000");
+        for ms in [0, 1, 33, 1001, 90_090, 588_453, 7_199_999] {
+            assert_eq!(said(ms as f64 / 1000.0), format!("{:.3}", ms as f64 / 1000.0));
+        }
+    }
+
+    #[test]
+    fn adts_states_ordinary_aac() {
+        // LC at 48 kHz in stereo, in frames of 1024 and of 960; the same
+        // with SBR stated in front; mono HE-AAC with it stated behind.
+        assert_eq!(adts_cannot_state(&[0x11, 0x90]), None);
+        assert!(adts_cannot_state(&[0x11, 0x94]).is_some_and(|w| w.contains("960")));
+        assert_eq!(adts_cannot_state(&[0x2b, 0x11, 0x88, 0x00]), None);
+        assert_eq!(adts_cannot_state(&[0x13, 0x08, 0x56, 0xe5, 0x98]), None);
+        // xHE-AAC (42), and a rate written out.
+        assert!(adts_cannot_state(&[0xf9, 0x46, 0x40]).is_some_and(|w| w.contains("xHE")));
+        assert!(adts_cannot_state(&[0x17, 0x80, 0x5d, 0xc0, 0x10]).is_some_and(|w| w.contains("rate")));
+        assert_eq!(adts_cannot_state(&[]), None);
     }
 
     #[test]

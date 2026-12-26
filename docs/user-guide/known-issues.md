@@ -79,7 +79,7 @@ where there is one. The release notes link here rather than listing these.
 - A `.mkv` whose copy was cut short (an interrupted copy or download of a
   finished file) still states its full length. Joined, it leaves a gap of up to
   a few seconds after its last picture. Cutting the file alone is right.
-- Sound-only output to `.opus`, `.ogg` or `.caf`, or FLAC copied to `.flac`, of a
+- Sound-only output to `.opus` or `.ogg`, or FLAC copied to `.flac`, of a
   range that opens inside a dropout in the sound: these formats cannot hold
   silence, so the range's head does not line up with the cut. (Mono or stereo Opus
   does line up in the file's first range, which gets silence in front.) A dropout stored

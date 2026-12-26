@@ -320,8 +320,13 @@ fn folded(sets: &[Vec<Held>]) -> Option<Vec<Held>> {
 /// through it, but a player that takes one segment out of a packet, which is
 /// all the format has it expect, was given a composition and no picture.
 ///
-/// One whose bytes are not all segments is damage, and stays as it is.
+/// One whose bytes are not all segments is damage, and stays as it is. So does
+/// one of more segments than any set has: a Matroska block can be all empty
+/// ones, three bytes each, and taken apart it held twenty times its size.
 fn apart(held: Held) -> Vec<Held> {
+    if segments(&held.data).nth(MAX_SET_PACKETS).is_some() {
+        return vec![held];
+    }
     let parts: Vec<Vec<u8>> = segments(&held.data).map(|(kind, body)| packed(kind, body)).collect();
     if parts.len() < 2 || parts.iter().map(Vec::len).sum::<usize>() != held.data.len() {
         return vec![held];
@@ -1653,6 +1658,10 @@ mod tests {
         // Damage is left as it came.
         let torn = [&parts[1][..], &[1, 2]].concat();
         assert_eq!(apart(held(1.0, torn.clone()))[0].data, torn);
+        // So is a packet of more segments than any set has.
+        let most = one(0, 0).repeat(MAX_SET_PACKETS);
+        assert_eq!(apart(held(1.0, most.clone())).len(), MAX_SET_PACKETS);
+        assert_eq!(apart(held(1.0, [most, one(END, 0)].concat())).len(), 1);
     }
 
     /// The clear is the standing composition with its objects taken out, and

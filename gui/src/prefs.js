@@ -155,7 +155,8 @@ const DEFAULTS = {
   volume: 100,
   muted: false,
   /// Whether it draws the frame number and clock over the picture. Read by
-  /// the editor at open; the button on its info bar is the same answer.
+  /// the editor at open; the カウンタ line of its 表示 menu is the same
+  /// answer.
   counter: true,
   /// Whether the cut editor shows the audio level meter beside the picture.
   ///
@@ -175,8 +176,8 @@ const DEFAULTS = {
   ///
   /// On, and its own answer rather than the counter's: the counter is turned
   /// off to see the foot of the picture, where a subtitle is, and the marks
-  /// are up in the corners out of its way. The インジケータ button beside the counter's
-  /// in the editor is the same answer.
+  /// are up in the corners out of its way. The インジケータ line of
+  /// the editor's 表示 menu is the same answer.
   pictureMarks: true,
   /// Whether the cut editor draws the sound's outline under its timeline,
   /// and so whether the pictures pass outlines the sound on its way past.

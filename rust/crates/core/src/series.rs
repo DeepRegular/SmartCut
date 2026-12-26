@@ -368,9 +368,12 @@ fn before_episode(name: &str) -> String {
             let kept = raw[..i].iter().collect::<String>();
             // Whichever bracket it was: `X＜第3話＞`, `X《第3話》` as well. An
             // angle one only where it opens something: a title drawn with
-            // the pair the other way round, `X＞＜`, keeps both.
-            let count = |want: char| folded[..i].iter().filter(|&&c| c == want).count();
-            let opens = count('<') > count('>');
+            // the pair the other way round, `X＞＜`, keeps both -- unless what
+            // it opened is closed behind the number, `X＞Y＜第3話＞`.
+            let count = |of: &[char], want: char| of.iter().filter(|&&c| c == want).count();
+            let (before, behind) = folded.split_at(i);
+            let opens = count(before, '<') > count(before, '>')
+                || count(behind, '>') > count(behind, '<');
             return closed(kept.trim_end_matches(|c: char| {
                 fold(c).is_whitespace()
                     || matches!(fold(c), '(' | '「' | '『' | '[' | '【' | '《' | '〈' | '〔' | '“' | '｢')
@@ -768,6 +771,7 @@ mod tests {
         // The angle pair the other way round is the title's own.
         assert_eq!(of("灯台守の休日＞＜　第3話"), "灯台守の休日＞＜");
         assert_eq!(of("灯台守の休日＜新＞＜第3話＞"), "灯台守の休日");
+        assert_eq!(of("灯台守＞休日＜第3話＞"), "灯台守＞休日");
         assert_eq!(of("日曜枠〔灯台守の休日　第1回〕"), "日曜枠〔灯台守の休日〕");
         assert_eq!(of("灯台“守“の休日　第1回"), "灯台“守“の休日");
         assert_eq!(of("日曜枠“灯台守の休日　第1回”"), "日曜枠“灯台守の休日”");

@@ -715,10 +715,20 @@ fn pictures_afresh(
     let mut ahead = std::collections::VecDeque::new();
     let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
     let mut last_dts: Option<f64> = None;
+    // Sound stored far behind the pictures: see [`crate::cut::SoundRead`].
+    let mut heard = crate::cut::SoundRead::new(ctx.audio.len(), src);
     while let Some((stream, mut packet, doubted)) = ahead.pop_front().or_else(|| packets.read()) {
         let index = stream.index();
+        if index == ist_index {
+            if let Some(p) = packet.dts().or(packet.pts()) {
+                heard.seen(p as f64 * in_tb - src.start_time);
+            }
+        }
         if index != ist_index {
             if let Some(k) = ctx.audio.iter().position(|a| a.in_index == index) {
+                if let Some(p) = packet.pts().or(packet.dts()) {
+                    heard.heard(k, p as f64 * ctx.audio[k].in_tb - src.start_time);
+                }
                 if !audio_done[k] {
                     let mut done = false;
                     take_sound(
@@ -731,6 +741,7 @@ fn pictures_afresh(
                         &mut late,
                         &mut ahead,
                         &mut packets,
+                        last_dts,
                         writer,
                         &mut done,
                     )?;
@@ -775,9 +786,12 @@ fn pictures_afresh(
             {
                 break;
             }
+            // By decode time first, as the cut's own re-encode.
             if packet
-                .pts()
-                .is_some_and(|p| p as f64 * in_tb - src.start_time > seg.end + TRAIL)
+                .dts()
+                .or(packet.pts())
+                .map(|p| p as f64 * in_tb - src.start_time)
+                .is_some_and(|at| at > seg.end + TRAIL && !heard.lags(&audio_done, at, seg.end))
             {
                 break;
             }
@@ -906,6 +920,7 @@ fn pictures_afresh(
             audio_done[k] = take_audio(&ctx.audio[k], src, seg, first_segment, packet, None, writer)?;
         }
     }
+    rest_of_the_sound(src, seg, ctx, &mut audio_done, writer)?;
     packets.inner().inner().finished()?;
     if !past_end {
         decoder.send_eof()?;

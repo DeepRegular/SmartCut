@@ -368,7 +368,9 @@ pub enum Unfit {
     /// It was walked on another clock than the recording is read on now: a
     /// transport stream of recordings joined end to end, read on one clock
     /// since 0.9.2 ([`crate::restamp::cat_of`]), walked by an older version
-    /// on the clock the file states.
+    /// on the clock the file states. Or one that opens on an arrival stamp
+    /// hiding its first packet, walked by 0.9.22 or before from a picture
+    /// further in ([`crate::input::Input::cache_salt`]).
     Clock,
     /// It was walked on another of the recording's video streams than the
     /// one read now: written by 0.9.9 or before for a recording of two
@@ -394,8 +396,7 @@ impl std::fmt::Display for Unfit {
             Unfit::Clock => write!(
                 f,
                 "the seek index was made on another clock than this recording is read on now \
-                 (it holds recordings joined end to end, and was made by a version that read them \
-                 another way)"
+                 (it was made by a version that read this recording's times another way)"
             ),
             Unfit::Pictures => write!(
                 f,
@@ -486,9 +487,15 @@ impl index::IndexSource for SeekIndex {
         // found it, the last time ([`crate::scan_stoppable`]) -- says so, and
         // the open is made again through the table it names, with this index.
         let here = crate::input::Input::parse(input.path).ok();
-        match (&self.joined, here.as_ref().and_then(|i| i.cache_salt())) {
+        // The mark of a recording that opens on a stamp hiding its first
+        // packet stands behind the table, and off both sides where both have
+        // it: with it on, an index naming a table only the walk finds was
+        // made again at every run.
+        let now = here.as_ref().and_then(|i| i.cache_salt());
+        let (was, now) = without_the_stamp(self.joined.as_deref(), now.as_deref());
+        match (was, now) {
             (None, None) => {}
-            (Some(was), Some(now)) if *was == now => {}
+            (Some(was), Some(now)) if was == now => {}
             // **Not a table 0.9.2 found**: it kept both copies of what two
             // overlapping recordings of one channel hold, and adopted, that
             // is what every open after it would cut. Made again instead, once
@@ -509,6 +516,16 @@ impl index::IndexSource for SeekIndex {
             whole: true,
             sets: self.sets.clone(),
         })
+    }
+}
+
+/// What an index says of the clock it was walked on and what the open says of
+/// it now, less [`crate::input::PAST_THE_STAMP`] where both end with it.
+fn without_the_stamp<'a>(was: Option<&'a str>, now: Option<&'a str>) -> (Option<&'a str>, Option<&'a str>) {
+    let less = |s: Option<&'a str>| s.and_then(|s| s.strip_suffix(crate::input::PAST_THE_STAMP));
+    match (less(was), less(now)) {
+        (Some(was), Some(now)) => (Some(was).filter(|s| !s.is_empty()), Some(now).filter(|s| !s.is_empty())),
+        _ => (was, now),
     }
 }
 
@@ -1374,6 +1391,21 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A table only the walk finds is what an index names, whether or not the
+    /// recording opens on a stamp hiding its first packet.
+    #[test]
+    fn the_mark_of_a_hidden_packet_goes_off_both_sides() {
+        let mark = crate::input::PAST_THE_STAMP;
+        let both = format!("cat192;0:0:0{mark}");
+        assert_eq!(without_the_stamp(Some(&both), Some(mark)), (Some("cat192;0:0:0"), None));
+        assert_eq!(without_the_stamp(Some(&both), Some(&both)), (Some("cat192;0:0:0"), Some("cat192;0:0:0")));
+        assert_eq!(without_the_stamp(Some(mark), Some(mark)), (None, None));
+        // One without it was made by a version that read past the packet.
+        assert_eq!(without_the_stamp(None, Some(mark)), (None, Some(mark)));
+        assert_eq!(without_the_stamp(Some("t"), Some(mark)), (Some("t"), Some(mark)));
+        assert_eq!(without_the_stamp(None, None), (None, None));
+    }
 
     #[test]
     fn only_our_names_are_ours() {

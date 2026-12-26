@@ -286,11 +286,12 @@ fn open_encoder(
     bit_rate: usize,
     quiet: bool,
 ) -> Result<ff::encoder::Audio> {
-    open_encoder_saying(id, like, rate, channels, keep, bit_rate, quiet, None)
+    open_encoder_saying(id, like, rate, channels, keep, bit_rate, quiet, None, false)
 }
 
 /// [`open_encoder`], for frames that go in among the recording's own and are
-/// to say what those say about their level. See [`Ac3Said`].
+/// to say what those say about their level (see [`Ac3Said`]) -- `alone`: each
+/// is to be read by itself, whatever stands in front of it.
 #[allow(clippy::too_many_arguments)]
 fn open_encoder_saying(
     id: ff::codec::Id,
@@ -301,14 +302,15 @@ fn open_encoder_saying(
     bit_rate: usize,
     quiet: bool,
     said: Option<Ac3Said>,
+    alone: bool,
 ) -> Result<ff::encoder::Audio> {
     let plain = ff::channel_layout::ChannelLayout::default(channels as i32);
     if let Some(keep) = keep.filter(|l| **l != plain && l.channels() == channels as i32) {
-        if let Ok(enc) = open_encoder_as(id, like, rate, channels, Some(keep), bit_rate, true, said) {
+        if let Ok(enc) = open_encoder_as(id, like, rate, channels, Some(keep), bit_rate, true, said, alone) {
             return Ok(enc);
         }
     }
-    open_encoder_as(id, like, rate, channels, None, bit_rate, quiet, said)
+    open_encoder_as(id, like, rate, channels, None, bit_rate, quiet, said, alone)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,6 +323,7 @@ fn open_encoder_as(
     bit_rate: usize,
     quiet: bool,
     said: Option<Ac3Said>,
+    alone: bool,
 ) -> Result<ff::encoder::Audio> {
     // Every caller, not only the patches: a whole-track re-encode of a 4K
     // recording's LATM track, and the window asking whether one can be
@@ -367,6 +370,13 @@ fn open_encoder_as(
     // has had, not of whether its output is DTS.
     if id == ff::codec::Id::DTS {
         eopts.set("strict", "experimental");
+    }
+    // An MP3 frame keeps part of its sound in the frames before it, and before
+    // the first of a run stands a copied frame, not the encoder's own: 25 ms
+    // of silence at full level where a fade-out began. As [`crate::sound`]
+    // writes its silence.
+    if alone && id == ff::codec::Id::MP3 {
+        eopts.set("reservoir", "0");
     }
     if let Some(said) = said.filter(|_| matches!(id, ff::codec::Id::AC3 | ff::codec::Id::EAC3)) {
         said.onto(&mut eopts);
@@ -913,6 +923,42 @@ fn track_decoder(params: ff::codec::Parameters, audio: &AudioInfo) -> Result<ff:
     Ok(decoder.audio()?)
 }
 
+/// Whether the frame at `first` comes after a dropout that `edge`, where a
+/// range opens, is in: the sound before it ended at `heard_to`, no later.
+///
+/// **It is decoded over the frame before the hole then**, half of whose sound
+/// these codecs keep for the next one, and that is sound from before the cut:
+/// some 20 ms of it was heard where the range's own came back. The decoder
+/// starts afresh there ([`forget_the_sound_before`]), as at the head of a
+/// file. Not for Vorbis, whose first packet after that gives nothing.
+fn after_a_hole(decoder: &ff::decoder::Audio, heard_to: Option<i64>, first: i64, edge: i64) -> bool {
+    use ff::codec::Id;
+    let hole = i64::from(decoder.rate()) / 100;
+    first > edge
+        && heard_to.is_some_and(|to| to <= edge && first - to >= hole)
+        && matches!(
+            decoder.id(),
+            Id::AAC | Id::AAC_LATM | Id::AC3 | Id::EAC3 | Id::MP1 | Id::MP2 | Id::MP3 | Id::OPUS
+        )
+}
+
+/// See [`after_a_hole`]. libavcodec's AC-3 decoders have nothing to flush
+/// with and keep the half they hold, so a new one is opened.
+fn forget_the_sound_before(decoder: &mut ff::decoder::Audio, audio: &AudioInfo) {
+    if !matches!(decoder.id(), ff::codec::Id::AC3 | ff::codec::Id::EAC3) {
+        decoder.flush();
+        return;
+    }
+    let mut params = ff::codec::Parameters::new();
+    // SAFETY: the decoder is open; its context is read into parameters of ours.
+    let read = unsafe { ff::ffi::avcodec_parameters_from_context(params.as_mut_ptr(), decoder.as_ptr()) };
+    if read >= 0 {
+        if let Ok(fresh) = track_decoder(params, audio) {
+            *decoder = fresh;
+        }
+    }
+}
+
 pub struct Reencoder {
     decoder: ff::decoder::Audio,
     encoder: ff::encoder::Audio,
@@ -973,6 +1019,8 @@ pub struct Reencoder {
     stage: Pcm,
     /// How long the fade-out at the end of that window is, in samples.
     stage_tail: i64,
+    /// And how long the fade-in at its start, which is on it already.
+    stage_head: i64,
     /// Silence fed ahead of the track, so that a packet boundary falls on
     /// its first sample. See [`lead_in`], and `collect`, which takes it off
     /// the stamps again.
@@ -1032,6 +1080,9 @@ pub struct Reencoder {
     /// Where the last frame taken really ends, in the recording's samples:
     /// `next`, but not held to the window's end. See `take_frame`.
     ran_to: i64,
+    /// Where the last packet decoded really ends, inside a window or not.
+    /// See `opens_after_a_hole`.
+    heard_to: Option<i64>,
 }
 
 /// A packet [`Reencoder::take`] has not decoded yet, with what it was
@@ -1176,6 +1227,7 @@ impl Reencoder {
             opens: 0,
             stage: vec![Vec::new(); channels as usize],
             stage_tail: 0,
+            stage_head: 0,
             lead,
             framing,
             enc_format,
@@ -1194,6 +1246,7 @@ impl Reencoder {
             over: 0,
             reach: 0,
             ran_to: 0,
+            heard_to: None,
         })
     }
 
@@ -1244,6 +1297,7 @@ impl Reencoder {
         self.decoder = track_decoder(params, audio)?;
         self.last_pts = None;
         self.last_pos = -1;
+        self.heard_to = None;
         self.last_frames.clear();
         // The next recording's windows are counted on its own clock, and can
         // be the same numbers as the last one's.
@@ -1357,6 +1411,7 @@ impl Reencoder {
             self.over = 0;
             self.opens = window.0;
             self.stage_tail = fades.tail;
+            self.stage_head = fades.head;
             if let Some(at) = at_out {
                 self.align(at);
             }
@@ -1566,11 +1621,18 @@ impl Reencoder {
         }
         self.last_pts = packet.pts().or(self.last_pts);
         self.last_frames.clear();
+        let first = self.place_at.or_else(|| self.stamped_at(packet, audio, start_time));
+        if first.is_some_and(|first| self.opens_after_a_hole(first, window)) {
+            forget_the_sound_before(&mut self.decoder, audio);
+        }
         if self.decoder.send_packet(packet).is_err() {
             return Ok(());
         }
         let mut frame = ff::frame::Audio::empty();
+        let mut n = 0;
         while self.decoder.receive_frame(&mut frame).is_ok() {
+            n += frame.samples() as i64;
+            self.heard_to = first.map(|first| first + n);
             self.take_frame(&frame, audio, start_time, window, fades)?;
             // A reference, not a copy: the decoder hands its next frame over
             // in a buffer of its own.
@@ -1580,6 +1642,13 @@ impl Reencoder {
             }
         }
         Ok(())
+    }
+
+    /// Whether the frame at `first` is the first this window has, after a
+    /// dropout that the window opens in. See [`after_a_hole`].
+    fn opens_after_a_hole(&self, first: i64, window: (i64, i64)) -> bool {
+        let opens = self.opens.max(window.0);
+        self.next == opens && first < window.1 && after_a_hole(&self.decoder, self.heard_to, first, opens)
     }
 
     /// Keep whatever of one decoded frame falls inside `window`. See `take`.
@@ -1843,13 +1912,25 @@ impl Reencoder {
             if let Some((from, _)) = self.window {
                 let fades = Fades { head: 0, tail: self.stage_tail };
                 let first = self.next - len as i64;
+                // Where the sound stopped short of the window and the fade-in
+                // reaches into this, the quieter of the two and not both, as
+                // [`fade_gain`] has it for the frames of a smart cut.
+                let (opens, head) = (self.opens.max(from), Fades { head: self.stage_head, tail: 0 });
+                let end = self.next;
+                let gain = |at: i64| {
+                    let tail = fade_gain(at, (from, end), fades);
+                    let on = fade_gain(at, (opens, end), head);
+                    if tail < on { tail / on } else { 1.0 }
+                };
                 for ch in self.stage.iter_mut().take(self.channels) {
-                    fade_run(ch, first, (from, self.next), fades);
+                    for (i, s) in ch.iter_mut().enumerate() {
+                        *s *= gain(first + i as i64);
+                    }
                 }
                 if let Some(w) = self.wide.as_mut() {
                     for ch in w.stage.iter_mut() {
                         for (i, v) in ch.iter_mut().enumerate() {
-                            *v = scaled(*v, fade_gain(first + i as i64, (from, self.next), fades));
+                            *v = scaled(*v, gain(first + i as i64));
                         }
                     }
                 }
@@ -3482,27 +3563,43 @@ pub fn boundary_patches(
             // fade over sound stopping 0.3 s short came down from full level
             // to a third between two frames.
             //
-            // Looked for further back where nothing at all is in hand, its
-            // sound ending more than a second or so before the range does:
-            // the fade was left off there.
+            // **Or where the range ends inside a dropout** (a frame or more
+            // lost to reception, right at a seam): the sound goes on past it,
+            // in the next range or in none, and a second's fade-out was left
+            // off whole for a tenth of a second missing where it would have
+            // ended. It ends where the sound breaks off, as a track encoded
+            // whole has it ([`Reencoder::close_window`]).
+            //
+            // Looked for further back where nothing before the edge is in
+            // hand, its sound ending more than a second or so before the
+            // range does: the fade was left off there.
             for back in [4, 16, 60].map(|s| s * i64::from(audio.sample_rate)) {
-                if is_head || fade_reach == 0 || !frames.is_empty() || edge - w0 <= back / 4 {
+                if is_head || fade_reach == 0 || frames.iter().any(|f| f.first < edge) || edge - w0 <= back / 4 {
                     break;
                 }
                 frames = decode_around(&mut ictx, &params, src, audio, at, fade_reach + back, false)?;
             }
-            let stop = frames.last().map(|f| f.first + f.len() as i64);
-            let edge = match stop.filter(|&stop| !is_head && fade_reach > 0 && w0 < stop && stop < edge) {
-                Some(mut stop) => {
-                    let size = frames.last().map_or(0, |f| f.len() as i64);
-                    if frames[0].first > stop - fade_reach - 3 * size {
+            let stop = breaks_off(&frames, edge).filter(|&(_, stop)| !is_head && fade_reach > 0 && w0 < stop);
+            let edge = match stop {
+                Some((i, mut stop)) => {
+                    let size = frames[i].len() as i64;
+                    let ends = i + 1 == frames.len();
+                    // A whole frame's length, which the last one's need not
+                    // be: an Opus track in a .webm ends on a trimmed one, and
+                    // by its 312 samples the frames in hand passed for enough
+                    // where they were one short of priming the encoder, and
+                    // the fade was left off (sound ending 0.1 s early).
+                    let whole = frames.iter().map(|f| f.len() as i64).max().unwrap_or(size);
+                    if frames[0].first > stop - fade_reach - 3 * whole {
                         let further =
                             decode_around(&mut ictx, &params, src, audio, stop as f64 / rate, fade_reach, false)?;
                         // The same end, or it is not the same sound. To within
                         // the milliseconds Matroska stamps a frame in, which a
                         // read begun elsewhere counts on from.
-                        let end = further.last().map(|f| f.first + f.len() as i64);
-                        if let Some(end) = end.filter(|end| (end - stop).abs() <= size / 2) {
+                        let mut end = further.iter().rev().map(|f| f.first + f.len() as i64);
+                        let same = |end: &i64| (end - stop).abs() <= size / 2;
+                        let end = if ends { end.next().filter(same) } else { end.find(same) };
+                        if let Some(end) = end {
                             frames = further;
                             stop = end;
                         }
@@ -3622,7 +3719,9 @@ pub fn boundary_patches(
             }) {
                 *own_kept = true;
             }
-            if is_head && fades.head > 0 {
+            // Either fade can run over the whole of a short sound, from its
+            // first frame to its last: see `opens_short` in [`patch_run`].
+            if fade_reach > 0 {
                 whole_head(&mut frames);
             }
             // Where the fade should land. A range that runs to the end of a
@@ -3633,13 +3732,22 @@ pub fn boundary_patches(
             // fade-out at the end of a clip would stop dead at a quarter
             // level. Aimed at the last sample there is, it arrives at
             // silence. Anywhere else this is the range's own end: the frames
-            // in hand reach past it, and the smaller of the two is it.
+            // in hand reach past it, and the smaller of the two is it. Or
+            // where the sound breaks off before it, which `edge` is by now.
             let ends = frames
                 .last()
                 .map_or(w1, |f| w1.min(f.first + f.len() as i64));
-            if !is_head && fades.tail > 0 {
+            let ends = if is_head { ends } else { ends.min(edge) };
+            if fade_reach > 0 {
                 whole_tail(&mut frames);
             }
+            // A range opening inside a dropout fades in from there all the
+            // same: over the frames after it, at the level the fade has come
+            // to by then (the ramp still counts from the range's start).
+            let (edge, reach) = match resumes(&frames, edge).filter(|&on| is_head && on - edge < fade_reach) {
+                Some(on) => (on, reach - (on - edge)),
+                None => (edge, reach),
+            };
             let Some(emit) = run_range(&frames, edge, is_head, reach) else {
                 continue;
             };
@@ -3811,7 +3919,7 @@ pub(crate) fn kept_shapes_of(src: &Source, tracks: &mut [Counted<'_>]) -> Result
             .collect();
         let Some(from) = open.iter().flatten().map(|&(f, _)| f).reduce(f64::min) else { continue };
         let target = ((from + src.start_time).max(0.0) * ff::ffi::AV_TIME_BASE as f64) as i64;
-        ictx.seek(target, ..target)?;
+        seek_here(&mut ictx, src, target)?;
         for (stream, packet) in ictx.read_packets() {
             let Some(t) = read_reached(&stream, &packet, src.start_time) else { continue };
             match streams.iter().position(|&s| s == stream.index()) {
@@ -3884,6 +3992,16 @@ pub(crate) fn kept_majority(tally: &HashMap<u8, u64>, audio: &AudioInfo) -> Opti
     Some(best.unwrap_or(own))
 }
 
+/// Seek to `target` on the file's own clock, or by the entry point's byte
+/// where a transport stream with holes in it cannot be sought by time: the
+/// cut goes on there, and its sound has to. See [`crate::cut::seek_by_clock`].
+fn seek_here(ictx: &mut crate::input::Demux, src: &Source, target: i64) -> Result<()> {
+    if ictx.seek(target, ..target).is_ok() {
+        return Ok(());
+    }
+    crate::cut::seek_by_clock(ictx, src, target as f64 / ff::ffi::AV_TIME_BASE as f64 - src.start_time)
+}
+
 /// Decode the frames around `at`, with enough lead-in that their samples are
 /// the ones the recording's own decoder would produce.
 ///
@@ -3891,7 +4009,7 @@ pub(crate) fn kept_majority(tally: &HashMap<u8, u64>, audio: &AudioInfo) -> Opti
 /// half its window and comes out wrong. Half a second of lead-in is some
 /// twenty frames of it, which is more than enough and costs nothing.
 fn decode_around(
-    ictx: &mut ff::format::context::Input,
+    ictx: &mut crate::input::Demux,
     params: &ff::codec::Parameters,
     src: &Source,
     audio: &AudioInfo,
@@ -3909,12 +4027,12 @@ fn decode_around(
     let landing = (at - LEAD - reach as f64 / audio.sample_rate as f64).max(0.0) + src.start_time;
     if landing > src.start_time {
         let target = (landing * ff::ffi::AV_TIME_BASE as f64) as i64;
-        ictx.seek(target, ..target)?;
-        return decode_on(ictx, params, src, audio, at, reach);
+        seek_here(ictx, src, target)?;
+        return decode_on(ictx, params, src, audio, at, reach, is_head);
     }
     let target = crate::input::head_seek(ictx);
-    ictx.seek(target, ..target)?;
-    let frames = decode_on(ictx, params, src, audio, at, reach)?;
+    seek_here(ictx, src, target)?;
+    let frames = decode_on(ictx, params, src, audio, at, reach, is_head)?;
     // A seek to the head lands on a picture, and a broadcast's sound starts
     // before its first one does. Where the frames from there begin after the
     // edge itself, the edge is one the writers reach without a seek -- a
@@ -3946,7 +4064,7 @@ fn decode_around(
         let mut fresh = crate::input::demux(&src.input.url)?;
         crate::sound::sound_from_head(&mut fresh, &src.input.url, audio.stream_index)?;
         crate::input::keep_with_pictures(&mut fresh, &[audio.stream_index]);
-        decode_on(&mut fresh, params, src, audio, at, reach)
+        decode_on(&mut fresh, params, src, audio, at, reach, is_head)
     })();
     Ok(match again {
         Ok(again) if again.first().is_some_and(|f| f.first < frames[0].first) => again,
@@ -3960,10 +4078,10 @@ fn decode_around(
 /// the writers take a frame into a range (by its middle); such a frame does
 /// not decode where nothing before it was read. `false` where the track is
 /// not found near `at`. See [`boundary_patches`].
-fn opens_bare(ictx: &mut ff::format::context::Input, src: &Source, audio: &AudioInfo, at: f64) -> bool {
+fn opens_bare(ictx: &mut crate::input::Demux, src: &Source, audio: &AudioInfo, at: f64) -> bool {
     let target = ((at - 1.0).max(0.0) + src.start_time) * ff::ffi::AV_TIME_BASE as f64;
     let target = target as i64;
-    if ictx.seek(target, ..target).is_err() {
+    if seek_here(ictx, src, target).is_err() {
         return false;
     }
     let half = 512.0 / f64::from(audio.sample_rate.max(1));
@@ -4024,6 +4142,7 @@ fn decode_on(
     audio: &AudioInfo,
     at: f64,
     reach: i64,
+    is_head: bool,
 ) -> Result<Vec<Decoded>> {
     /// Frames to keep either side of the edge: the straddler, its guard, and
     /// the lead-in and lead-out the encoder needs around both.
@@ -4043,6 +4162,7 @@ fn decode_on(
     let mut held = 0i64;
     let mut frame = ff::frame::Audio::empty();
     let mut past = 0usize;
+    let mut heard_to = None;
     // What comes out of the decoder is planar float for everything a
     // broadcast carries, and 16 or 32 bit integers for Blu-ray LPCM. What is
     // kept here is float either way, because that is what the mask and the
@@ -4108,6 +4228,15 @@ fn decode_on(
                 continue;
             }
             Some((None, packet)) => {
+                // A range opening inside a dropout: see `after_a_hole`.
+                let first = packet.pts().map(|pts| {
+                    let t = pts as f64 * audio.time_base - src.start_time;
+                    ((t * rate).round() as i64).clamp(i64::MIN / 4, i64::MAX / 4)
+                });
+                let edge = (at * rate).round() as i64;
+                if is_head && first.is_some_and(|first| after_a_hole(&decoder, heard_to, first, edge)) {
+                    forget_the_sound_before(&mut decoder, audio);
+                }
                 if decoder.send_packet(&packet).is_err() {
                     continue;
                 }
@@ -4190,6 +4319,7 @@ fn decode_on(
                 Err(e) => return Err(e),
             };
             held += pcm.first().map_or(0, Vec::len) as i64;
+            heard_to = Some(first + pcm.first().map_or(0, Vec::len) as i64);
             frames.push(Decoded {
                 pts,
                 skipped: std::mem::take(&mut skipped),
@@ -4280,6 +4410,32 @@ fn put_back_strays(frames: &mut [Decoded]) {
     }
 }
 
+/// Where the sound breaks off before `edge`, and the frame it does so after:
+/// at the last frame in hand, or at a dropout of a frame or more that `edge`
+/// is in. `None` where a frame reaches it (or all but, by a coarse clock's
+/// rounding: see [`run_range`]).
+///
+/// By the frames' times and not their order: two frames of one damaged PES
+/// stamped behind, after the edge, are not where the sound before it ends.
+fn breaks_off(frames: &[Decoded], edge: i64) -> Option<(usize, i64)> {
+    let (i, f) = frames.iter().enumerate().filter(|(_, f)| f.first < edge).max_by_key(|(_, f)| f.first)?;
+    let len = f.len() as i64;
+    let end = f.first + len;
+    let on = goes_on(&frames[i + 1..], edge);
+    (end < edge && on.is_none_or(|on| on - end >= len)).then_some((i, end))
+}
+
+/// The first of `frames` from `edge` on.
+fn goes_on(frames: &[Decoded], edge: i64) -> Option<i64> {
+    frames.iter().map(|f| f.first).filter(|&first| first >= edge).min()
+}
+
+/// Where the sound goes on after such a dropout, with `edge` inside it.
+fn resumes(frames: &[Decoded], edge: i64) -> Option<i64> {
+    let (i, _) = breaks_off(frames, edge + 1)?;
+    goes_on(&frames[i + 1..], edge + 1)
+}
+
 /// Which of the decoded frames are to be written again.
 ///
 /// The frame the edge falls inside, the guard beside it on the kept side,
@@ -4321,7 +4477,8 @@ fn run_range(frames: &[Decoded], edge: i64, is_head: bool, reach: i64) -> Option
         // leaves. An edge inside a dropout (a call recording's sound gone
         // for a second and a half, a range ending in that stretch) is not
         // that: the frame before the hole lies wholly before the fade, and
-        // standing it in for the edge's frame faded it to silence.
+        // standing it in for the edge's frame faded it to silence. The caller
+        // brings such an edge to where the sound is ([`breaks_off`]).
         None if reach > 0 => {
             let after = frames.iter().position(|f| f.first > at)?;
             let before = after.checked_sub(1)?;
@@ -4478,9 +4635,14 @@ fn patch_run(
             // the first of a track that starts late, or after a dropout. What
             // the frame before would have held is silenced either way.
             .is_some_and(|f| f.first >= window.0 || fades.head > 0);
+    // **Or a fade-out longer than the sound there is**: a recording joined on
+    // with 1.4 s of sound under 3 s of pictures and a fade of 1.5 s was left at
+    // full level, its first frame having none before it. The first frame of a
+    // track opens on nothing whoever wrote it.
+    let opens_short = !is_head && fades.tail > 0;
     let lead = match emit_first.checked_sub(1) {
         Some(lead) => lead,
-        None if starts_track && fades.any() => 0,
+        None if (starts_track && fades.any()) || opens_short => 0,
         None => return Ok(()),
     };
     let trail = emit_last + 1;
@@ -4497,9 +4659,12 @@ fn patch_run(
     // milliseconds past its last picture (most files an encoder writes).
     // `--join-fade-out` was left off there. The frame is silence past the
     // range's end and the fade has reached silence before it.
-    let ends_track = !is_head
-        && trail >= frames.len()
-        && (fades.tail > 0 || frames.last().is_some_and(|f| f.first + f.len() as i64 <= window.1));
+    //
+    // **And a fade-in that is still rising where the sound stops**, which was
+    // left off whole.
+    let own_fade = if is_head { fades.head } else { fades.tail };
+    let ends_track = trail >= frames.len()
+        && (own_fade > 0 || (!is_head && frames.last().is_some_and(|f| f.first + f.len() as i64 <= window.1)));
     if trail >= frames.len() && !ends_track {
         // Not enough of the recording either side to prime the encoder with;
         // the frame stays the recording's own, boundary and all.
@@ -4523,8 +4688,15 @@ fn patch_run(
     // The track's last frame may be short of the rest, where a fade runs out
     // at it and the codec writes such a frame itself (below).
     let (last, whole) = run.split_last().expect("the run holds the edge's frame");
-    let short_last = last.len() < size && !last.pcm[0].is_empty() && !is_head && fades.tail > 0 && trail + 1 >= frames.len();
-    if whole.iter().any(|f| f.len() != size) || (last.len() != size && !short_last) {
+    let short_last = last.len() < size && !last.pcm[0].is_empty() && own_fade > 0 && trail + 1 >= frames.len();
+    // **LPCM is written at whatever length it is handed** (below), so its
+    // frames need not be of one length. A camera's or a QuickTime .mov lays
+    // its LPCM in chunks -- half a second, a picture's worth -- and
+    // libavformat hands each over 1024 samples at a time and then what is
+    // left of it: every run a fade makes held such a frame, and the fade was
+    // left off, with nothing said where another edge was written.
+    let uneven = whole.iter().any(|f| f.len() != size) || (last.len() != size && !short_last);
+    if uneven && (!audio.codec.starts_with("pcm") || run.iter().any(|f| f.len() == 0)) {
         return Ok(());
     }
     // A frame at another rate than the track's -- the programme before this
@@ -4550,6 +4722,13 @@ fn patch_run(
     let beside = if is_head { (emit_first + 1).min(emit_last) } else { emit_last.saturating_sub(1).max(emit_first) };
     let said = frames[beside].said.or(frames[straddle].said);
     let said_of = |i: usize| if i == straddle { said } else { frames[i].said.or(said) };
+    // **An MP3 fade is written in frames that stand alone, a plain seam is
+    // not.** Such a frame leaves hundreds of bytes over, and the copied ones
+    // after a run look there for sound the cut took away. Hushed, and with
+    // room behind the last, they find none in nearly every recording; but at
+    // a plain seam a few low rates were heard worse for it than as the
+    // encoder packs its frames by itself.
+    let alone = params.id() == ff::codec::Id::MP3 && own_fade > 0;
     let open = |rate, said| {
         open_encoder_saying(
             encoder_for(params.id()),
@@ -4560,6 +4739,7 @@ fn patch_run(
             rate,
             false,
             said,
+            alone,
         )
     };
     let own = own_bit_rate(params.id(), run, audio.sample_rate, size).filter(|&r| r != bit_rate);
@@ -4573,7 +4753,7 @@ fn patch_run(
     // it has to be the recording's; LPCM has none -- it writes back whatever
     // it is handed -- so it fits any recording's.
     let fixed = encoder.frame_size() as usize;
-    if fixed != 0 && fixed != size {
+    if fixed != 0 && (fixed != size || uneven) {
         // The encoder frames the audio differently from the recording, so a
         // frame it produces cannot stand in for one of the recording's.
         return Ok(());
@@ -4601,7 +4781,8 @@ fn patch_run(
     // silenced (see [`mask`]), so the frame before the run is silence there
     // whether it is in hand or not. Without this the fade-in of an AC-3,
     // E-AC-3, MP2, MP3 or Opus recording joined on from its head was left off.
-    let from_silence = lead == 0 && is_head && fades.head > 0;
+    // Nor is there one before a sound the fade-out takes in whole.
+    let from_silence = lead == 0 && own_fade > 0;
     // The frame the lead-in comes from is held to the same rule as the run.
     if lead_in > 0
         && !from_silence
@@ -4671,6 +4852,16 @@ fn patch_run(
     })
     .filter(|w| w[0].len() == fed[0].len());
 
+    // Where each of the run's frames begins in what is fed.
+    let starts: Vec<i64> = run
+        .iter()
+        .scan(lead_in as i64, |at, f| {
+            let first = *at;
+            *at += f.len() as i64;
+            Some(first)
+        })
+        .collect();
+
     let total = fed[0].len();
     let mut encode = |encoder: &mut ff::encoder::Audio| -> Result<Vec<(i64, Vec<u8>)>> {
         let mut got: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -4680,7 +4871,12 @@ fn patch_run(
             // at the end is the lead-in's own length, and it goes in as a short
             // final frame -- which libavcodec pads with silence, past everything
             // any kept packet is built from.
-            let n = size.min(total - at);
+            // Frames of unlike lengths (LPCM, which has no lead-in) go in
+            // each at its own.
+            let n = match starts.binary_search(&(at as i64)) {
+                Ok(j) if uneven => run[j].len(),
+                _ => size.min(total - at),
+            };
             let mut frame = ff::frame::Audio::new(PLANAR_F32, n, enc_layout);
             frame.set_rate(audio.sample_rate);
             for (ch, buf) in fed.iter().enumerate().take(channels) {
@@ -4729,11 +4925,8 @@ fn patch_run(
         levels.push(other);
         let Ok(theirs) = opened(other).and_then(|mut e| encode(&mut e)) else { continue };
         for (offset, data) in got.iter_mut() {
-            let k = *offset - lead_in as i64;
-            if k < 0 || k % size as i64 != 0 {
-                continue;
-            }
-            let i = (k / size as i64) as usize + lead;
+            let Ok(j) = starts.binary_search(offset) else { continue };
+            let i = j + lead;
             if (emit_first..=emit_last).contains(&i) && said_of(i) == other {
                 if let Some((_, d)) = theirs.iter().find(|(o, _)| o == offset) {
                     data.clone_from(d);
@@ -4744,14 +4937,11 @@ fn patch_run(
 
     for (offset, data) in got {
         // Which of the run's frames this packet stands in for. The run
-        // begins `lead_in` samples into what was fed, and every frame of it
-        // is `size` samples further on; a packet that lands anywhere else is
-        // one of the encoder's own edges and stands in for nothing.
-        let k = offset - lead_in as i64;
-        if k < 0 || k % size as i64 != 0 {
-            continue;
-        }
-        let i = (k / size as i64) as usize + lead;
+        // begins `lead_in` samples into what was fed, and its frames follow
+        // one another from there (`starts`); a packet that lands anywhere
+        // else is one of the encoder's own edges and stands in for nothing.
+        let Ok(j) = starts.binary_search(&offset) else { continue };
+        let i = j + lead;
         // **And the frame before a faded head**, which the run encodes as
         // the silence before the range anyway: a writer whose sound has
         // fallen behind by more than half a frame opens the range on it
@@ -4763,10 +4953,16 @@ fn patch_run(
         if (i < emit_first && !opens_early) || i > emit_last {
             continue;
         }
-        let bytes = match framing {
+        let mut bytes = match framing {
             Some(f) => f.wrap(&data),
             None => data,
         };
+        if alone {
+            hush_mp3_spare(&mut bytes);
+            if i == emit_last {
+                room_after_mp3(&mut bytes);
+            }
+        }
         // At a head boundary the straddling frame comes first and the guard
         // second; at a tail boundary the guard comes first and the straddler
         // -- which the range always ends on -- second.
@@ -4782,6 +4978,95 @@ fn patch_run(
         out.entry(frames[i].pts).or_insert(Patch { bytes, after });
     }
     Ok(())
+}
+
+/// **What an MP3 frame leaves unused is read by the frame after it.** A
+/// recording's own frame keeps the beginning of its sound in the frames
+/// before it (`main_data_begin`), and the first ones copied after a frame of
+/// ours find that frame's spare bytes there instead. Written with no
+/// reservoir a frame has hundreds of them -- the encoder's name over and
+/// over -- and FFmpeg's decoder, which finds as many bytes as it was told to
+/// look for, played them: bursts of up to 60 times full scale, two frames
+/// into the range after a cut. All ones is the codes for nothing in nearly
+/// every table there is, under the lowest level there is: what was silence
+/// there stays silence. No byte any frame's own sound is in is touched, and
+/// `FF FF FF` is no frame's header.
+pub(crate) fn hush_mp3_spare(d: &mut [u8]) {
+    if let Some(spare) = mp3_sound_ends(d).and_then(|end| d.get_mut(end..)) {
+        spare.fill(0xFF);
+    }
+}
+
+/// Where an MP3 frame's own sound ends in it, all of it being in the frame
+/// (`main_data_begin` 0). `None` for one that points back, or is no frame.
+fn mp3_sound_ends(d: &[u8]) -> Option<usize> {
+    let &[_, version, _, mode] = d.first_chunk::<4>()?;
+    let (mpeg1, mono) = (version & 0x18 == 0x18, mode >> 6 == 3);
+    // The side information: after the header, and its checksum if it has one.
+    let side = if version & 1 == 0 { 6 } else { 4 };
+    let channels = if mono { 1 } else { 2 };
+    // Bits before the first granule's, bits a granule and channel takes, how
+    // many of those there are, and the bytes of it all.
+    let (first, each, parts, size) = match (mpeg1, mono) {
+        (true, false) => (20, 59, 4, 32),
+        (true, true) => (18, 59, 2, 17),
+        (false, _) => (8 + channels, 63, channels, 8 * channels + 1),
+    };
+    let info = d.get(side..side + size)?;
+    let bits = |at: usize, n: usize| {
+        (at..at + n).fold(0usize, |v, i| (v << 1) | usize::from(info[i / 8] >> (7 - i % 8) & 1))
+    };
+    if bits(0, if mpeg1 { 9 } else { 8 }) != 0 {
+        return None;
+    }
+    let used: usize = (0..parts).map(|n| bits(first + n * each, 12)).sum();
+    Some(side + size + used.div_ceil(8))
+}
+
+/// **An MP3 frame of ours before a copied one, long enough that nothing after it
+/// reaches its sound**: the last of a fade's run, and the silence laid in a hole.
+/// A copied frame points up to 511 bytes back (255 at the lower rates), and a
+/// frame of ours at the recording's rate often has fewer than that behind its
+/// own sound. What was read then was ours as though it were the recording's
+/// or, by mpg123 (GStreamer's, VLC's), the header and what was in memory in
+/// front of it: bursts of up to 12 times full scale at a 128 kb/s seam, where
+/// FFmpeg and libmad left it silent. A frame states its own rate, which says
+/// how long it is and nothing of how it is coded, so this one is given a rate
+/// that holds its sound and those bytes, all ones.
+pub(crate) fn room_after_mp3(d: &mut Vec<u8>) {
+    let Some(end) = mp3_sound_ends(d) else { return };
+    let (mpeg1, rates): (bool, [usize; 14]) = match d[1] & 0x18 {
+        0x18 => (true, [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]),
+        _ => (false, [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]),
+    };
+    let rate = match (d[1] & 0x18, d[2] >> 2 & 3) {
+        (_, 3) => return,
+        (version, i) => {
+            let full = [44_100, 48_000, 32_000][usize::from(i)];
+            match version {
+                0x18 => full,
+                0x10 => full / 2,
+                _ => full / 4,
+            }
+        }
+    };
+    // A checksum covers the rate; libmp3lame is not asked for one.
+    if d[1] & 1 == 0 {
+        return;
+    }
+    let want = end + if mpeg1 { 511 } else { 255 };
+    let bytes = |kbps: usize| if mpeg1 { 144 } else { 72 } * kbps * 1000 / rate;
+    // The highest there is where none is enough, of those an .avi counts as
+    // one frame (its block of sound is a byte a sample).
+    let most = if mpeg1 { 1152 } else { 576 };
+    let fits = rates.iter().filter(|&&r| bytes(r) <= most).count().max(1);
+    let at = rates[..fits].iter().position(|&r| bytes(r) >= want).unwrap_or(fits - 1);
+    let len = bytes(rates[at]);
+    if d.len() < want && len > d.len() {
+        d.resize(len, 0xFF);
+        // Its rate, and no padding byte.
+        d[2] = (at as u8 + 1) << 4 | (d[2] & 0x0D);
+    }
 }
 
 /// How many samples of the frame before a run the encoder has to be fed
@@ -5182,6 +5467,149 @@ mod tests {
         }
     }
 
+    /// LPCM in frames of unlike lengths, as a camera's .mov chunks leave it:
+    /// a fade over them is written, each frame at its own length.
+    #[test]
+    fn a_fade_over_lpcm_of_unlike_frames_is_written() {
+        let mut params = ff::codec::Parameters::new();
+        // SAFETY: the parameters are this test's own.
+        unsafe {
+            let p = &mut *params.as_mut_ptr();
+            p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            p.codec_id = ff::ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE;
+            p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 as i32;
+            p.sample_rate = 48000;
+            ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+        }
+        let audio = AudioInfo {
+            stream_index: 0,
+            pid: 0,
+            language: None,
+            codec: "pcm_s16le".into(),
+            sample_rate: 48000,
+            channels: 1,
+            bits: 16,
+            time_base: 1.0 / 48000.0,
+            bit_rate: None,
+            said: None,
+        };
+        let mut frames: Vec<Decoded> = Vec::new();
+        for n in [1024, 1024, 448].into_iter().cycle().take(18) {
+            let first = frames.last().map_or(0, |f| f.first + f.len() as i64);
+            frames.push(decoded(first, n));
+        }
+        let (edge, fade) = (9000, 4000);
+        for is_head in [false, true] {
+            let fades = if is_head { Fades { head: fade, tail: 0 } } else { Fades { head: 0, tail: fade } };
+            let window = if is_head { (edge, 17_000) } else { (0, edge) };
+            let run = run_range(&frames, edge, is_head, fade).expect("a fade to ride");
+            let mut out = HashMap::new();
+            patch_run(&frames, run, is_head, window, fades, false, &params, &audio, 0, None, &mut out).unwrap();
+            for f in &frames[run.0..=run.1] {
+                let bytes = &out[&f.pts].bytes;
+                assert_eq!(bytes.len(), f.len() * 2);
+                for (i, b) in bytes.chunks(2).enumerate() {
+                    let at = f.first + i as i64;
+                    let mut want = [1.0];
+                    mask(&mut want, at, window);
+                    let want = if want[0] == 0.0 { 0.0 } else { fade_gain(at, window, fades) };
+                    let got = f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0;
+                    assert!((got - want).abs() < 0.01, "sample {at}: {got} for {want}");
+                }
+            }
+        }
+    }
+
+    /// A fade longer than the sound there is runs over all of it, whichever
+    /// end of the range it is on: every frame is written, the first with none
+    /// before it and the last with none behind.
+    #[test]
+    fn a_fade_over_the_whole_of_a_short_sound_is_written() {
+        for (codec, id, size) in [
+            ("aac", ff::ffi::AVCodecID::AV_CODEC_ID_AAC, 1024),
+            ("ac3", ff::ffi::AVCodecID::AV_CODEC_ID_AC3, 1536),
+            ("mp3", ff::ffi::AVCodecID::AV_CODEC_ID_MP3, 1152),
+        ] {
+            let mut params = ff::codec::Parameters::new();
+            // SAFETY: the parameters are this test's own.
+            unsafe {
+                let p = &mut *params.as_mut_ptr();
+                p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                p.codec_id = id;
+                p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+                p.sample_rate = 48000;
+                ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+            }
+            let audio = AudioInfo {
+                stream_index: 0,
+                pid: 0,
+                language: None,
+                codec: codec.into(),
+                sample_rate: 48000,
+                channels: 1,
+                bits: 16,
+                time_base: 1.0 / 48000.0,
+                bit_rate: None,
+                said: None,
+            };
+            let frames: Vec<Decoded> = (0..10).map(|n| decoded(n * size, size as usize)).collect();
+            let end = 10 * size;
+            for is_head in [false, true] {
+                let fades = if is_head { Fades { head: 2 * end, tail: 0 } } else { Fades { head: 0, tail: 2 * end } };
+                let (edge, window) = if is_head { (0, (0, 4 * end)) } else { (end, (0, end)) };
+                let run = run_range(&frames, edge, is_head, 2 * end).expect("a fade to ride");
+                let mut out = HashMap::new();
+                patch_run(&frames, run, is_head, window, fades, false, &params, &audio, 96_000, None, &mut out).unwrap();
+                assert_eq!(out.len(), frames.len(), "{codec} head {is_head}");
+            }
+        }
+    }
+
+    /// Every MP3 frame of a fade holds all its sound: one that points back
+    /// (`main_data_begin`) finds a copied frame's bytes there, and plays as
+    /// silence.
+    #[test]
+    fn an_mp3_patch_owes_nothing_to_the_frame_before() {
+        let mut enc = open_encoder_saying(ff::codec::Id::MP3, PLANAR_F32, 48_000, 2, None, 192_000, true, None, true).unwrap();
+        let mut got = Vec::new();
+        for n in 0..20i64 {
+            let mut frame = ff::frame::Audio::new(PLANAR_F32, 1152, enc.channel_layout());
+            frame.set_rate(48_000);
+            frame.set_pts(Some(n * 1152));
+            for ch in 0..2 {
+                for (i, s) in channel_mut(&mut frame, ch).iter_mut().enumerate() {
+                    *s = ((n * 1152 + i as i64) as f32 * 0.13).sin() * 0.4;
+                }
+            }
+            let (mut to, mut out) = (None, ff::frame::Audio::empty());
+            let (layout, format) = (enc.channel_layout(), enc.format());
+            enc.send_frame(conform(&mut to, &mut out, &frame, layout, format).unwrap()).unwrap();
+            collect_patch(&mut enc, &mut got).unwrap();
+        }
+        assert!(got.len() > 10);
+        let mut hushed = 0;
+        for (at, d) in &got {
+            assert_eq!((d[4], d[5] & 0x80), (0, 0), "the frame at {at} points back");
+            // And nothing for the frame after it to find.
+            let mut out = d.clone();
+            hush_mp3_spare(&mut out);
+            assert!(!out.windows(4).any(|w| w == b"LAME"), "the frame at {at}");
+            assert_eq!(out[..36], d[..36]);
+            hushed += usize::from(out != *d);
+            // The last of a run: longer, the length its header says, and the
+            // same sound with all that a frame can point back to behind it.
+            let end = mp3_sound_ends(d).unwrap();
+            let mut last = out.clone();
+            room_after_mp3(&mut last);
+            let kbps = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][usize::from(last[2] >> 4) - 1];
+            assert_eq!(last.len(), 144 * kbps * 1000 / 48_000, "the frame at {at}");
+            assert!(last.len() >= (end + 511).min(960), "the frame at {at}");
+            assert!(last[end..].iter().all(|&b| b == 0xFF));
+            assert_eq!((&last[3..end], last[2] & 0x0C), (&d[3..end], d[2] & 0x0C));
+        }
+        assert!(hushed > 5);
+    }
+
     #[test]
     fn measures_how_far_the_programme_before_reaches() {
         const SIZE: usize = 1024;
@@ -5428,6 +5856,25 @@ mod tests {
         let inside = 20 * 1024 + 30_000;
         assert_eq!(run_range(&holed, inside, false, 4096), None);
         assert_eq!(run_range(&holed, inside, true, 4096), None);
+        // ...so the caller moves it to where the sound breaks off, or goes on.
+        assert_eq!(breaks_off(&holed, inside), Some((19, 20 * 1024)));
+        assert_eq!(resumes(&holed, inside), Some(20 * 1024 + 72_000));
+        assert_eq!(run_range(&holed, 20 * 1024, false, 4096).map(|r| r.1), Some(19));
+        assert_eq!(run_range(&holed, 20 * 1024 + 72_000, true, 4096).map(|r| r.0), Some(20));
+        // Neither where a frame reaches the edge, nor in a clock's rounding;
+        // past the last frame the sound ends and does not go on.
+        assert_eq!(breaks_off(&holed, 5000), None);
+        assert_eq!(resumes(&holed, 5000), None);
+        assert_eq!(breaks_off(&frames, edge), None);
+        assert_eq!(breaks_off(&holed, i64::MAX / 4), Some((39, 40 * 1024 + 72_000)));
+        assert_eq!(resumes(&holed, i64::MAX / 4), None);
+        // Two frames stamped behind after the edge break nothing off.
+        let mut behind: Vec<Decoded> = (0..40).map(|n| decoded(n * 1024, 1024)).collect();
+        for n in [24, 25] {
+            behind[n].first -= 15 * 1024;
+        }
+        assert_eq!(breaks_off(&behind, 20 * 1024 + 500), None);
+        assert_eq!(resumes(&behind, 20 * 1024 + 500), None);
     }
 
     #[test]
@@ -5507,7 +5954,7 @@ mod tests {
             [(AC3, 6u16, want), (AC3, 2, stereo), (EAC3, 2, stereo), (AC3, 2, want), (AC3, 6, stereo), (EAC3, 6, want)]
         {
             let mut enc =
-                open_encoder_saying(id, PLANAR_F32, 48_000, channels, None, 448_000, true, Some(said)).unwrap();
+                open_encoder_saying(id, PLANAR_F32, 48_000, channels, None, 448_000, true, Some(said), true).unwrap();
             let mut frame = ff::frame::Audio::new(PLANAR_F32, 1536, enc.channel_layout());
             frame.set_rate(48_000);
             for ch in 0..frame.planes() {
@@ -5759,6 +6206,72 @@ mod tests {
         re.take(&packet(96000), &audio, 0.0, next, Fades::NONE, Some(1.0)).unwrap();
         assert!(re.ahead.is_none());
         assert_eq!((re.laid_secs() * 48000.0).round() as i64, 49024);
+    }
+
+    /// A range opening inside a dropout is not given the half of the frame
+    /// before it that the first frame after it is decoded over.
+    #[test]
+    fn nothing_from_before_a_dropout_is_heard_after_it() {
+        for (id, size) in [(ff::codec::Id::AC3, 1536usize), (ff::codec::Id::MP2, 1152)] {
+            let frames = |level: f32| {
+                let mut enc = open_encoder(id, PLANAR_F32, 48_000, 1, None, 128_000, true).unwrap();
+                let mut got = Vec::new();
+                for n in 0..12 {
+                    let mut frame = ff::frame::Audio::new(PLANAR_F32, size, enc.channel_layout());
+                    frame.set_rate(48_000);
+                    frame.set_pts(Some((n * size) as i64));
+                    for (i, s) in channel_mut(&mut frame, 0).iter_mut().enumerate() {
+                        *s = ((n * size + i) as f32 * 0.13).sin() * level;
+                    }
+                    let (mut to, mut out) = (None, ff::frame::Audio::empty());
+                    let (layout, format) = (enc.channel_layout(), enc.format());
+                    enc.send_frame(conform(&mut to, &mut out, &frame, layout, format).unwrap()).unwrap();
+                    collect_patch(&mut enc, &mut got).unwrap();
+                }
+                got
+            };
+            let (loud, quiet) = (frames(0.5), frames(0.0));
+            let mut params = ff::codec::Parameters::new();
+            // SAFETY: the parameters are this test's own.
+            unsafe {
+                let p = &mut *params.as_mut_ptr();
+                p.codec_type = ff::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                p.codec_id = id.into();
+                p.format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+                p.sample_rate = 48000;
+                ff::ffi::av_channel_layout_default(&mut p.ch_layout, 1);
+            }
+            let audio = AudioInfo {
+                stream_index: 0,
+                pid: 0,
+                language: None,
+                codec: id.name().into(),
+                sample_rate: 48000,
+                channels: 1,
+                bits: 16,
+                time_base: 1.0 / 48000.0,
+                bit_rate: None,
+                said: None,
+            };
+            // Frames 0..8 loud, 8..12 lost, 12..18 silent.
+            let loudest = |window: (i64, i64)| {
+                let mut re =
+                    Reencoder::new(params.clone(), ff::codec::Id::PCM_S16LE, None, &audio, 1, 48000, 0, None).unwrap();
+                for n in (0..8).chain(12..18) {
+                    let from = if n < 8 { &loud[n + 2].1 } else { &quiet[n - 8].1 };
+                    let mut p = ff::Packet::copy(from);
+                    p.set_pts(Some((n * size) as i64));
+                    p.set_duration(size as i64);
+                    re.take(&p, &audio, 0.0, window, Fades::NONE, None).unwrap();
+                }
+                re.close_window();
+                re.pending[0].iter().fold(0.0f32, |m, v| m.max(v.abs()))
+            };
+            let end = 18 * size as i64;
+            assert!(loudest((10 * size as i64, end)) < 0.001, "{id:?}");
+            // A dropout inside the range is decoded as it always was.
+            assert!(loudest((2 * size as i64, end)) > 0.4, "{id:?}");
+        }
     }
 
     /// AC-3's and MP2's encoders hold their delay back and give nothing at

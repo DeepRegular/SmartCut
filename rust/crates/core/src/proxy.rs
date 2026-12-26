@@ -747,6 +747,7 @@ pub fn build(
     // changes but H.264 in start codes, and a transport stream's packets
     // all have their times.
     let mut untimed = crate::preview::Untimed::knowing(&src.video, &params);
+    let codec = params.id();
     let mut decoder = crate::video_decoder(params)?;
 
     let fd = src.video.frame_duration();
@@ -909,7 +910,7 @@ pub fn build(
 
         // A picture whose time alone is damage, put back among the pictures
         // around it before anything is told of it; see [`Placing`].
-        let mut placing = Placing::new(f64::from(tb_in), fd);
+        let mut placing = Placing::new(codec, f64::from(tb_in), fd);
         'read: {
             let mut packets = untimed.paired(ictx.read_packets(), idx);
             while let Some((stream, mut packet, doubted)) = packets.read() {
@@ -953,7 +954,7 @@ pub fn build(
                         }
                     }
                 }
-                if let Some(frame) = placing.rest() {
+                for frame in placing.rest() {
                     if !hand_over(Some(frame), &tx)? {
                         break 'read;
                     }
@@ -1036,7 +1037,14 @@ pub fn build(
 /// of its first 40 s and no thumbnail after them). A clock that really jumps
 /// on moves the picture after too, and is left as it is; nothing is held on
 /// any other recording.
+///
+/// And before that, the last picture before a hole in an MPEG-2 recording (or
+/// one of its kind), which the decoder hands over behind the first ones past
+/// it, goes in front of them ([`crate::preview::ShownOrder`]): it was passed
+/// over as a clock stepping back, and scrubbing the proxy showed the picture
+/// before it in its place.
 struct Placing {
+    order: crate::preview::ShownOrder,
     /// Seconds a tick of the picture track's clock, and a frame.
     tb: f64,
     fd: f64,
@@ -1047,17 +1055,24 @@ struct Placing {
 }
 
 impl Placing {
-    fn new(tb: f64, fd: f64) -> Self {
-        Placing { tb, fd, last: None, held: None }
+    fn new(codec: ff::codec::Id, tb: f64, fd: f64) -> Self {
+        Placing { order: crate::preview::ShownOrder::new(codec, fd), tb, fd, last: None, held: None }
     }
 
     fn seconds(&self, frame: &ff::frame::Video) -> Option<f64> {
         frame.pts().map(|p| p as f64 * self.tb)
     }
 
-    /// The pictures to hand on now that `frame` has come out of the decoder:
-    /// the one held back, judged, and `frame` unless it is held in its turn.
+    /// The pictures to hand on now that `frame` has come out of the decoder.
     fn through(&mut self, frame: ff::frame::Video) -> Vec<ff::frame::Video> {
+        let Some(t) = self.seconds(&frame) else { return self.judge(frame) };
+        let ready = self.order.ready(t, frame);
+        ready.into_iter().flat_map(|(_, f)| self.judge(f)).collect()
+    }
+
+    /// ...of those in the order they are shown: the one held back, judged,
+    /// and `frame` unless it is held in its turn.
+    fn judge(&mut self, frame: ff::frame::Video) -> Vec<ff::frame::Video> {
         let mut out = Vec::with_capacity(2);
         let now = self.seconds(&frame);
         if let Some(mut held) = self.held.take() {
@@ -1084,10 +1099,13 @@ impl Placing {
         out
     }
 
-    /// The picture still held when the decoder has nothing more: the last
-    /// of the recording, at its own time.
-    fn rest(&mut self) -> Option<ff::frame::Video> {
-        self.held.take()
+    /// The pictures still held when the decoder has nothing more, the last
+    /// of the recording at its own time.
+    fn rest(&mut self) -> Vec<ff::frame::Video> {
+        let ready = self.order.rest();
+        let mut out: Vec<_> = ready.into_iter().flat_map(|(_, f)| self.judge(f)).collect();
+        out.extend(self.held.take());
+        out
     }
 }
 
@@ -1430,17 +1448,20 @@ mod tests {
     fn a_damaged_time_is_put_back_and_a_jump_is_not() {
         // A 90 kHz clock at 30 a second: 3000 ticks a picture.
         let (tb, fd) = (1.0 / 90_000.0, 1.0 / 30.0);
-        let run = |ticks: &[i64]| -> Vec<i64> {
-            let mut placing = Placing::new(tb, fd);
+        let typed = |pictures: &[(i64, ff::picture::Type)]| -> Vec<i64> {
+            let mut placing = Placing::new(ff::codec::Id::MPEG2VIDEO, tb, fd);
             let mut out = Vec::new();
-            for &t in ticks {
+            for &(t, kind) in pictures {
                 let mut f = ff::frame::Video::new(ff::format::Pixel::YUV420P, 16, 16);
                 f.set_pts(Some(t));
+                f.set_kind(kind);
                 out.extend(placing.through(f));
             }
             out.extend(placing.rest());
             out.iter().map(|f| f.pts().unwrap()).collect()
         };
+        use ff::picture::Type::{B, P};
+        let run = |ticks: &[i64]| typed(&ticks.iter().map(|&t| (t, P)).collect::<Vec<_>>());
         let damage = 4444 * 90_000;
         assert_eq!(run(&[0, 3000, 6000 + damage, 9000, 12000]), [0, 3000, 6000, 9000, 12000]);
         let jump = 100 * 90_000;
@@ -1450,5 +1471,13 @@ mod tests {
         assert_eq!(run(&plain), plain);
         // The last picture of all, judged by nothing, keeps its time.
         assert_eq!(run(&[0, 3000, 6000 + damage]), [0, 3000, 6000 + damage]);
+        // Over a hole, the reference before it comes behind the B pictures past
+        // it; one B picture with a damaged time is no hole.
+        let past = 40 * 3000;
+        let hole = [(0, P), (past, B), (past + 3000, B), (3000, P), (past + 9000, B), (past + 6000, P)];
+        assert_eq!(typed(&hole)[..4], [0, 3000, past, past + 3000]);
+        assert_eq!(typed(&hole[..4]), [0, 3000, past, past + 3000]);
+        let stray = [(0, P), (3000 + damage, B), (6000, B), (9000, P), (12000, B)];
+        assert_eq!(typed(&stray), [0, 3000, 6000, 9000, 12000]);
     }
 }

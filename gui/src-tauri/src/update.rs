@@ -393,14 +393,48 @@ fn unwritable(at: &Path, e: &std::io::Error) -> String {
 /// from. Moved or renamed under the running program (an AppImage put away
 /// while its update was coming down), the new one was made in the old place,
 /// its folder made again for it where need be, and called ready, and the copy
-/// the user keeps was as old as before.
+/// the user keeps was as old as before. The tar.gz's is asked by the program
+/// in it: another folder may have been given the name since. Not by the two
+/// launchers, which the swap puts back where the user has deleted one.
 fn still_there(k: &Kind) -> Result<(), String> {
-    match k {
-        Kind::LinuxTar { root: at } | Kind::AppImage { image: at } => {
-            std::fs::metadata(at).map(drop).map_err(|e| unwritable(at, &e))
-        }
-        _ => Ok(()),
+    let (at, program) = match k {
+        Kind::LinuxTar { root } => (root, root.join("app/usr/bin/smartcut")),
+        Kind::AppImage { image } => (image, image.clone()),
+        _ => return Ok(()),
+    };
+    std::fs::metadata(program).map(drop).map_err(|e| {
+        trf!(
+            "{} に SmartCut が見つからないため、自動更新できません（{}）。移動したときは、移動先から SmartCut を起動し直してください",
+            "Cannot update automatically: SmartCut is no longer at {} ({}). If you moved it, start it again from its new place",
+            at.display(),
+            e
+        )
+    })
+}
+
+/// Whether the tar.gz's folder and the one it is in may still be written to,
+/// which its renames need. Only looks: `writable` makes a folder to ask, which
+/// a full disk refuses and the swap does not need.
+#[cfg(target_os = "linux")]
+fn may_swap(root: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
     }
+    const W_OK_X_OK: i32 = 2 | 1;
+    for at in [Some(root), root.parent()].into_iter().flatten() {
+        let Ok(path) = std::ffi::CString::new(at.as_os_str().as_bytes()) else { continue };
+        // SAFETY: a NUL-terminated path that lives across the call.
+        if unsafe { access(path.as_ptr(), W_OK_X_OK) } != 0 {
+            return Err(unwritable(at, &std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn may_swap(_: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Whether files can be put in `dir` (made if it is not there), said as the
@@ -439,31 +473,75 @@ fn writable(dir: &Path) -> Result<(), String> {
 /// another folder needs its own write permission (its `..` changes), so one
 /// made read-only refused the swap at every way out, and the window offered
 /// the same update as ready at every start. Asked by making something in it.
+/// So did the folder it is in, made read-only since the download: what was
+/// fetched stands in a folder of its own there, which can still be written to.
 ///
-/// Nor can one that is a mount point of its own be renamed, by anybody, nor
-/// an image that is one be replaced: offered and refused the same way. And
-/// not one with something mounted inside it (the user's disk or share on a
-/// folder kept there): that goes along with the folder put aside and cannot
-/// be moved back out of it.
+/// Nor one with a mount in the way (see `no_mount`).
 fn swappable(k: &Kind) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    if let Kind::LinuxTar { root: at } | Kind::AppImage { image: at } = k {
-        const EBUSY: i32 = 16;
-        if mounted_on(at) {
-            return Err(unwritable(at, &std::io::Error::from_raw_os_error(EBUSY)));
-        }
-        if let Some(inner) = mounted_in(at) {
-            return Err(unwritable(&inner, &std::io::Error::from_raw_os_error(EBUSY)));
-        }
-    }
+    no_mount(k)?;
     match k {
         Kind::LinuxTar { root } => {
+            may_swap(root)?;
             static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = ASKED.fetch_add(1, Ordering::Relaxed);
             writable(&root.join(format!(".smartcut-probe-{}-{n}", std::process::id())))
         }
         _ => Ok(()),
     }
+}
+
+/// A folder that is a mount point of its own cannot be renamed, by anybody,
+/// nor an image that is one be replaced: offered and refused as a read-only
+/// one is. And not a folder with something mounted inside it (the user's disk
+/// or share on a folder kept there): that goes along with the folder put aside
+/// and cannot be moved back out of it. Only looks, and makes nothing: asked on
+/// the way out too, where the folder may have been moved away or the disk be
+/// full.
+fn no_mount(k: &Kind) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Kind::LinuxTar { root: at } | Kind::AppImage { image: at } = k {
+        if mounted_on(at) {
+            return Err(trf!(
+                "{} 自体がマウントポイントのため、自動更新できません。新しいバージョンをダウンロードして、手動で入れ替えてください",
+                "Cannot update automatically: {} is itself a mount point. Download the new version and replace it by hand",
+                at.display()
+            ));
+        }
+        if let Some(inner) = mounted_in(at) {
+            return Err(trf!(
+                "SmartCut のフォルダーの中にディスクか共有フォルダーがマウントされているため、自動更新できません（{}）。マウントを解除してから、SmartCut を起動し直してください",
+                "Cannot update automatically: a disk or a share is mounted inside SmartCut's folder ({}). Unmount it, then start SmartCut again",
+                inner.display()
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Kind::LinuxTar { root } = k {
+        if theirs_apart(root) {
+            return Err(trf!(
+                "{} は独立したサブボリュームで、SmartCut 以外のファイルも入っているため、自動更新できません。それらのファイルをフォルダーの外へ移してから、SmartCut を起動し直してください",
+                "Cannot update automatically: {} is a subvolume of its own and holds files that are not SmartCut's. Move those files out of the folder, then start SmartCut again",
+                root.display()
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = k;
+    Ok(())
+}
+
+/// Whether `root` is a btrfs subvolume of its own, with things of the user's
+/// at its top. The folder itself can be swapped, but nothing in it renamed
+/// into the new one, which is an ordinary folder: what the user kept there
+/// would stay in the folder put aside.
+#[cfg(target_os = "linux")]
+fn theirs_apart(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let above = root.parent().and_then(device);
+    above.is_some()
+        && device(root).is_some_and(|own| Some(own) != above)
+        && std::fs::read_dir(root).is_ok_and(|mut all| all.any(|e| e.is_ok_and(|e| !is_release_name(&e.file_name()))))
 }
 
 /// Whether something is mounted on `at` itself: it is on another mount than
@@ -1007,6 +1085,10 @@ pub fn want_restart(app: &tauri::AppHandle) -> Result<(), String> {
             )
             .into());
         }
+        // Mounted, or made read-only, since the download: said now, not after
+        // a restart into the same old version.
+        no_mount(kind())?;
+        may_swap(root)?;
     }
     if matches!(kind(), Kind::WindowsSetup | Kind::WindowsPortable { .. }) && others_running() {
         return Err(tr!(
@@ -1129,7 +1211,11 @@ pub fn on_exit() {
             // cleared `new` since it was made.
             let left = if tree_in_use(root) {
                 Some("another SmartCut runs out of the folder; left for later".to_string())
-            } else if let Err(e) = swappable(kind()) {
+            } else if let Err(e) = still_there(kind()) {
+                // Moved, renamed or deleted since: a new one is not put where
+                // the user no longer has any, nor over what stands there now.
+                Some(e)
+            } else if let Err(e) = no_mount(kind()) {
                 // As it is now: a disk may have been mounted in it since.
                 Some(e)
             } else if !is_tree(kind(), &staged.path) {
@@ -1746,7 +1832,16 @@ mod tests {
         std::fs::write(&image, "old").unwrap();
         assert!(still_there(&k).is_ok() && prepare(&k, &dir, &file, "999.0.0").is_ok());
         assert_eq!(std::fs::read(&image).unwrap(), head);
-        assert!(still_there(&Kind::LinuxTar { root: base.join("gone") }).is_err());
+        // The tar.gz's by the program in it: not a folder of that name with
+        // something else in it, but one whose launchers were deleted.
+        let root = base.join("SmartCut");
+        let tar = Kind::LinuxTar { root: root.clone() };
+        assert!(still_there(&tar).is_err());
+        std::fs::create_dir_all(root.join("app/usr/bin")).unwrap();
+        assert!(still_there(&tar).is_err() && may_swap(&root).is_ok());
+        std::fs::write(root.join("app/usr/bin/smartcut"), head).unwrap();
+        assert!(still_there(&tar).is_ok() && !is_tree(&tar, &root));
+        assert!(cfg!(not(target_os = "linux")) || may_swap(&base.join("gone")).is_err());
         assert!(still_there(&Kind::WindowsSetup).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1776,6 +1871,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!mounted_on(&dir) && !mounted_on(&dir.join("gone")));
         assert!(mounted_in(&dir).is_none());
+        // Another device than the folder above, with other names in it; and not.
+        assert!(theirs_apart(Path::new("/proc")));
+        std::fs::write(dir.join("mine.txt"), "").unwrap();
+        assert!(!theirs_apart(&dir));
+        // Asking on the way out makes nothing where the folder is gone.
+        let gone = Kind::LinuxTar { root: dir.join("gone") };
+        assert!(no_mount(&gone).is_ok() && !dir.join("gone").exists());
+        let _ = std::fs::remove_file(dir.join("mine.txt"));
         let _ = std::fs::remove_dir(&dir);
     }
 

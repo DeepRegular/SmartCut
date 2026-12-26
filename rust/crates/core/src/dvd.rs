@@ -1184,9 +1184,8 @@ impl Volume {
         }
         // A title's name on an image whose `VIDEO_TS` is in a folder of it
         // names that folder as a path through the image. See
-        // [`crate::disc::inside_image`].
-        let (file, under) = crate::disc::inside_image(at)
-            .unwrap_or_else(|| (at.to_path_buf(), String::new()));
+        // [`crate::disc::image_named`].
+        let (file, under) = crate::disc::image_named(at);
         let image = udf::Image::open(&file)?;
         let prefix = prefix_of(&image, &under)
             .ok_or_else(|| anyhow!("{}: no VIDEO_TS directory on this image", at.display()))?;

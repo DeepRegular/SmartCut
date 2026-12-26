@@ -313,6 +313,10 @@ where two parts of the stream say different things on purpose.
 pictures rewritten at a boundary cannot carry it, and a cut that has to rewrite
 any says so. Where the recording's base layer stands on its own, such a cut
 gives Dolby Vision up throughout rather than dropping it only at the seams.
+Which file it goes into matters too: a `.mp4` or a `.mkv` still says it is Dolby
+Vision, and so does a `.ts` cut from a `.ts` that does. A `.mov` cannot, even
+where the recording is one (an iPhone's clip); the cut says so, and writing it
+as `.mp4` keeps the mark.
 
 **VP9 and AV1** are cut the same way as the rest, which took less than it
 looked like it would. Neither carries a parameter set the way H.264 does: a VP9

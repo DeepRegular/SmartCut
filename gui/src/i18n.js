@@ -1115,6 +1115,7 @@ const CATALOG = {
     "out.verifySoundEarly": "音声 #{i} が映像より {secs} 秒進んでいる",
     "out.verifyCount": "ベリファイで不一致: フレームが {got} 枚あります（{want} 枚のはずです）",
     "out.verifyUnlike": "ベリファイで不一致: 元の録画と違うフレームが {n} 枚あります（最初は {at}）",
+    "out.verifyDoubled": "ベリファイで不一致: 直前のフレームと同じ時刻のフレームが {n} 枚あります（最初は {at}）",
     "out.verifyCopies":
       "ベリファイで不一致: 無劣化でコピーしたはずの {planned} フレームのうち {n} フレームが元の録画と違います",
     "out.verifyNoPictures": "ベリファイで不一致: 映像を 1 フレームも復号できません",
@@ -1165,6 +1166,7 @@ const CATALOG = {
     "batch.opened": "バッチ出力ツールを起動しました",
     "batch.alreadyUp": "バッチ出力ツールはすでに起動しています",
     "batch.queueFailed": "キューを保存できませんでした: {e}",
+    "batch.queueHangs": "キューの保存が終わりません。設定を保存しているドライブが応答していないようです",
     "batch.run": "バッチ開始",
     "batch.stopAll": "すべて中止",
     "batch.stopJob": "中止",
@@ -1192,6 +1194,7 @@ const CATALOG = {
     "batch.already": "すでにキューに入っています: {name}",
     "batch.added": "キューに追加しました: {name}",
     "batch.overwritten": "キューのジョブを上書きしました: {name}",
+    "batch.savingFirst": "キューに入れる前に、プロジェクト「{name}」を保存しています。保存が終わらないときは、名前を付けて別の場所に保存してください",
     "batch.stopping": "中止しています…",
     "batch.replaceTitle": "バッチ出力の開始",
     "batch.replaceBody":
@@ -1363,6 +1366,7 @@ const CATALOG = {
     "editor.ok": "OK",
     "editor.cancel": "キャンセル",
     "editor.cutWait": "カットを反映しています。終わりしだいウィンドウを閉じます…",
+    "editor.cutLost": "録画のフレームを読み込めないため、最後に行ったカットがまだ反映されていません。閉じると、このカットは失われます。よろしいですか？",
     "editor.walkWait": "録画を最後まで読み込むのを待っています…",
     "editor.walkWait.stop": "待つのをやめる",
     "editor.walkWait.give": "このまま渡す",
@@ -1633,6 +1637,9 @@ const CATALOG = {
     "engine.sys.away": "ドライブかネットワークの共有につながりません",
     "engine.sys.memory": "メモリが足りません",
     "engine.sys.busy": "ほかのプログラムが使用中です",
+    "engine.sys.invalidArg": "受け付けられない指定があります。ファイル名の記号が原因のこともあります",
+    "engine.sys.short": "ファイルが途中で終わっています",
+    "engine.sys.otherDrive": "別のドライブにあるため移動できません",
     "engine.fileFailed": "{path}: {e}",
     // The reason after a sentence that can come without one.
     "engine.cause": "（{e}）",
@@ -1641,6 +1648,13 @@ const CATALOG = {
     "engine.reading": "{path} を読み込めません{because}",
     "engine.removing": "{path} を削除できません{because}",
     "engine.openingBare": "{path} を開けません",
+    "engine.pipe": "{path} は名前付きパイプなので開けません。録画は何度も読み直しますが、パイプは 1 回しか読めません。いったんファイルに保存してから、そのファイルを開いてください",
+    "engine.seekFailed": "録画の途中へ移動して読み込むことができません{because}",
+    "engine.bracketed": "{head}（{e}）{tail}",
+    "engine.stamping": "{path} に時刻を書き込めません{because}",
+    "engine.av1Rewrite": "映像全体を再エンコードして .mp4 を書き直しましたが、失敗しました{because}",
+    "engine.noVc1": "この録画の VC-1 の映像は再エンコードできません（{e}）",
+    "engine.soundUndeclared": "音声の形式を出力ファイルに記録できず、このままでは再生しても音が出ません（{e}）",
     // A division refused.
     "engine.divide.nothing": "カット後に残る部分がほとんどないので、分割できません",
     "engine.divide.least": "2 本以上に分割してください",
@@ -1687,6 +1701,8 @@ const CATALOG = {
     "engine.tsPrivate":
       "{path} には {codec} の音声を入れられません（TS に入れると、どのプレーヤーでも再生できません）。拡張子を音声コーデックに合わせるか、.wav か .mka にしてください",
     "engine.truehdAlone": "{path}: TrueHD の音声だけを書き出すときは、.mka か .thd にしてください",
+    "engine.soundUnread":
+      "{path}: {codec} の音声を .{kind} に書き出しても、再生できるファイルになりません。拡張子を {name} か .mka にしてください",
     "engine.aiffBig": "{path} は 4 GB を超えるので、AIFF では書き出せません。.wav か .caf にしてください",
     "engine.noEncoderFor": "再エンコードに必要な {codec} のエンコーダーが、この SmartCut に入っていません",
     "engine.writeFailed": "ファイルへの書き込みに失敗しました（{e}）",
@@ -2825,6 +2841,7 @@ const CATALOG = {
     "out.verifySoundEarly": "sound #{i} is {secs}s ahead of the pictures",
     "out.verifyCount": "Check failed: {got} frame{got?s} written, {want} expected",
     "out.verifyUnlike": "Check failed: {n} frame{n?s} unlike the recording (first at {at})",
+    "out.verifyDoubled": "Check failed: {n} frame{n?s} at the same time as the one before (first at {at})",
     "out.verifyCopies": "Check failed: {n} of the {planned} frames meant to be copied differ from the recording",
     "out.verifyNoPictures": "Check failed: not one picture could be decoded",
     "out.verifyDamaged": "Check failed: {n} frame{n?s} decoded with errors",
@@ -2879,6 +2896,7 @@ const CATALOG = {
     "batch.opened": "The batch tool has been started",
     "batch.alreadyUp": "The batch tool is already running",
     "batch.queueFailed": "The queue could not be saved: {e}",
+    "batch.queueHangs": "The queue is still not saved: the drive your settings are on does not seem to answer",
     "batch.run": "Start batch",
     "batch.stopAll": "Stop everything",
     "batch.stopJob": "Stop",
@@ -2906,6 +2924,7 @@ const CATALOG = {
     "batch.already": "Already in the queue: {name}",
     "batch.added": "Added to the queue: {name}",
     "batch.overwritten": "The job in the queue has been overwritten: {name}",
+    "batch.savingFirst": "Saving the project {name} before it goes into the queue. If that does not finish, save it somewhere else with Save As",
     "batch.stopping": "Stopping…",
     "batch.replaceTitle": "Start the batch",
     "batch.replaceBody":
@@ -3073,6 +3092,8 @@ const CATALOG = {
     "editor.ok": "OK",
     "editor.cancel": "Cancel",
     "editor.cutWait": "Finishing the cut. The window closes when it is done…",
+    "editor.cutLost":
+      "The last cut has not been applied yet: the frames of the recording cannot be read. If you close the window now, that cut is lost. Close it anyway?",
     "editor.walkWait": "Waiting for the recording to be read to the end…",
     "editor.walkWait.stop": "Stop waiting",
     "editor.walkWait.give": "Hand over now",
@@ -3330,6 +3351,9 @@ const CATALOG = {
     "engine.sys.away": "the drive or the network share does not answer",
     "engine.sys.memory": "Cannot allocate memory",
     "engine.sys.busy": "in use by another program",
+    "engine.sys.invalidArg": "Invalid argument",
+    "engine.sys.short": "the file ends too soon",
+    "engine.sys.otherDrive": "on another drive",
     "engine.fileFailed": "{path}: {e}",
     // The reason after a sentence that can come without one.
     "engine.cause": ": {e}",
@@ -3338,6 +3362,13 @@ const CATALOG = {
     "engine.reading": "cannot read {path}{because}",
     "engine.removing": "cannot remove {path}{because}",
     "engine.openingBare": "cannot open {path}",
+    "engine.pipe": "{path} is a pipe, which can be read only once, and a recording is read several times: write it to a file first, and open that",
+    "engine.seekFailed": "seek failed{because}",
+    "engine.bracketed": "{head} ({e}){tail}",
+    "engine.stamping": "cannot write the arrival times of {path}{because}",
+    "engine.av1Rewrite": "writing the .mp4 again with all of its pictures re-encoded failed{because}",
+    "engine.noVc1": "cannot write VC-1 for this recording: {e}",
+    "engine.soundUndeclared": "the cut's sound could not be declared as what it is, so it would play silent: {e}",
     // A division refused.
     "engine.divide.nothing": "there is nothing left to divide",
     "engine.divide.least": "divide into at least two parts",
@@ -3386,6 +3417,8 @@ const CATALOG = {
     "engine.tsPrivate":
       "{path} cannot carry {codec} sound: no player reads it in a transport stream. Name the file for the codec, or .wav or .mka",
     "engine.truehdAlone": "{path}: TrueHD sound on its own goes into a .mka or a .thd",
+    "engine.soundUnread":
+      "{path}: {codec} sound written into a .{kind} cannot be read back. Name the file {name} or .mka",
     "engine.aiffBig": "{path} would be over 4 GB, which an AIFF file cannot state. Name it .wav or .caf instead",
     "engine.noEncoderFor": "no encoder for {codec}",
     "engine.writeFailed": "the file could not be written: {e}",
@@ -3711,8 +3744,14 @@ const SYS_SAID = {
     "Transport endpoint is not connected|No such device(?: or address)?",
   memory: "Cannot allocate memory",
   busy: "Device or resource busy|Text file busy",
+  invalidArg: "Invalid argument",
+  short: "failed to fill whole buffer",
+  otherDrive: "Invalid cross-device link",
 };
 const OS_ERROR = "(?: \\(os error \\d+\\))?";
+/// A reason at the end of a sentence that names a file: one numbered by the
+/// system, or its words as libav hands them on, which numbers nothing.
+const REASON = `[^:]*\\(os error \\d+\\)|${Object.values(SYS_SAID).join("|")}`;
 
 /// The reason a sentence of the backend's ends with, where it gave one: some
 /// of its calls hand over the outermost line alone.
@@ -3990,10 +4029,23 @@ const ENGINE = [
   [/^cannot start audio output: ([\s\S]*)$/, "engine.noAudioOut", (m) => ({ e: m[1] })],
   [/^no audio output device$/, "engine.noAudioDevice", () => ({})],
   [/^the audio output stopped: ([\s\S]*)$/, "engine.audioStopped", (m) => ({ e: m[1] })],
+  // The file's name once, where the line comes with it in front.
+  [
+    /^(?:([\s\S]+): (?=\1 is a pipe, ))?([\s\S]*) is a pipe, which can be read only once, [\s\S]*$/,
+    "engine.pipe",
+    (m) => ({ path: m[2] }),
+  ],
+  [/^seek failed(?:: ([\s\S]*))?$/, "engine.seekFailed", (m) => ({ because: cause(m[1]) })],
+  // A file's whole path with no reason after it, whose name holds a colon.
+  [
+    /^cannot open ((?:\/|[A-Za-z]:|\\\\)(?![\s\S]*\.\w{2,5}: )[^\n]*: [^\n]*\.\w{2,5})$/,
+    "engine.openingBare",
+    (m) => ({ path: m[1] }),
+  ],
   [/^cannot open ([\s\S]*): ([^:]*)$/, "engine.cannotOpen", (m) => ({ path: m[1], e: m[2] })],
   // Handed over with its causes (`{e:#}`): what was being written, then why.
   [
-    /^(?:[\s\S]*: )?writing (?:picture \d|a repeated picture|sound |the last of the sound|what was held back)[\s\S]*: ([^:]*)$/,
+    /^(?:[\s\S]*: )?writing (?:picture \d|a repeated picture|sound |silence in a hole|the last of the sound|what was held back)[\s\S]*: ([^:]*)$/,
     "engine.writeFailed",
     (m) => ({ e: m[1] }),
   ],
@@ -4192,7 +4244,7 @@ const ENGINE = [
     "engine.stillKind",
     (m) => ({ path: m[1] }),
   ],
-  [/^no picture at (-?[\d.]+)s$/, "engine.noPictureAt", (m) => ({ at: m[1] })],
+  [/^no picture at (-?[\d.]+)s(?: in [\s\S]*)?$/, "engine.noPictureAt", (m) => ({ at: m[1] })],
   [/^another recording was opened in the meantime$/, "engine.anotherOpened", () => ({})],
   [/^the batch queue is busy; try again$/, "engine.queueBusy", () => ({})],
   [/^nothing to write: the list is empty$/, "engine.listEmpty", () => ({})],
@@ -4204,21 +4256,57 @@ const ENGINE = [
   ],
   [/^([\s\S]*): TrueHD sound on its own goes into a \.mka [\s\S]*$/, "engine.truehdAlone", (m) => ({ path: m[1] })],
   [
+    /^([\s\S]*): (\w+) sound written into a \.([\w,]+) cannot be read back\. Name the file (\.\w+) or \.mka, [\s\S]*$/,
+    "engine.soundUnread",
+    (m) => ({ path: m[1], codec: codecSaid(m[2]), kind: m[3], name: m[4] }),
+  ],
+  [
     /^([\s\S]*) would be over 4 GB, which an AIFF file cannot state\. [\s\S]*$/,
     "engine.aiffBig",
     (m) => ({ path: m[1] }),
+  ],
+  [
+    /^writing AV1 MP4 with one configuration after full-video fallback(?:: ([\s\S]*))?$/,
+    "engine.av1Rewrite",
+    (m) => ({ because: cause(m[1]) }),
+  ],
+  [/^(?:[\s\S]*: )?cannot write VC-1 for this recording: ([\s\S]*)$/, "engine.noVc1", (m) => ({ e: m[1] })],
+  [
+    /^the cut's sound could not be declared as what it is, so it would play silent: ([\s\S]*)$/,
+    "engine.soundUndeclared",
+    (m) => ({ e: m[1] }),
+  ],
+  [
+    /^stamping ([\s\S]+?\.m2ts)(?:: (?:reading the stream back: )?([\s\S]*))?$/,
+    "engine.stamping",
+    (m) => ({ path: m[1], because: cause(m[2]) }),
+  ],
+  [
+    /^opening ([\s\S]+?) to stamp its arrival times(?:: ([\s\S]*))?$/,
+    "engine.stamping",
+    (m) => ({ path: m[1], because: cause(m[2]) }),
+  ],
+  // The check's reading of the file just written.
+  [
+    /^reading ((?:\/|[A-Za-z]:|\\\\)[\s\S]+?) back(?:: ([\s\S]*))?$/,
+    "engine.reading",
+    (m) => ({ path: m[1], because: cause(m[2]) }),
   ],
   // What was being done to which file, with the system's reason or without.
   // Last of all, so that a sentence with more to say has said it. A reason is
   // one that ends as the system's do: a name may hold a colon too.
   [/^making ([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/, "engine.making", (m) => ({ path: m[1], because: cause(m[2]) })],
   [
-    /^(?:cannot write|writing(?! (?:picture \d|a repeated picture|sound |the last of the sound|what was held back))) (?:the (?:index|playlist|arrival times) of )?([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/,
+    new RegExp(
+      `^(?:cannot write|writing(?! (?:picture \\d|a repeated picture|sound |silence in a hole|the last of the sound|what was held back))) (?:the (?:index|playlist|arrival times) of )?([\\s\\S]+?)(?:: (${REASON}))?$`,
+    ),
     "engine.writing",
     (m) => ({ path: m[1], because: cause(m[2]) }),
   ],
   [
-    /^(?:cannot read|reading|opening) (\/[\s\S]+?|[A-Za-z]:[\s\S]+?|\\\\[\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/,
+    new RegExp(
+      `^(?:cannot read|reading|opening) (\\/[\\s\\S]+?|[A-Za-z]:[\\s\\S]+?|\\\\\\\\[\\s\\S]+?)(?:: (${REASON}))?$`,
+    ),
     "engine.reading",
     (m) => ({ path: m[1], because: cause(m[2]) }),
   ],
@@ -4228,6 +4316,16 @@ const ENGINE = [
     new RegExp(`^([\\s\\S]+): ((?:${Object.values(SYS_SAID).join("|")})${OS_ERROR})$`),
     "engine.fileFailed",
     (m) => ({ path: m[1], e: m[2] }),
+  ],
+  // A line the backend said in Japanese already, with the system's own words
+  // in its brackets: the last ones on the line, and numbered, as a file may
+  // be called 「アニメ (File exists)」.
+  [
+    new RegExp(
+      `^(?=[^\\n]*[ぁ-んァ-ヶ])([^\\n]*?)(?: ?\\(|（)((?:${Object.values(SYS_SAID).join("|")}) \\(os error \\d+\\))(?:\\)|）)(?![^\\n]*\\(os error )([\\s\\S]*)$`,
+    ),
+    "engine.bracketed",
+    (m) => ({ head: m[1], e: m[2], tail: m[3] }),
   ],
 ];
 
