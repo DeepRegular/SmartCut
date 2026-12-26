@@ -11782,7 +11782,7 @@ mod tests {
         assert!(gone(root.join("b.ts")));
         assert!(!gone(root.join("disc.iso/BDMV/STREAM/00001.m2ts")));
         assert!(!gone(shut.join("a.ts@0-10")));
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
         let hidden = gone(shut.join("a.ts"));
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!hidden);
