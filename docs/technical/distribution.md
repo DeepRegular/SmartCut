@@ -10,7 +10,7 @@ JAMMY=/path/to/root gui/jammy/build.sh    # AppImage + tar.gz
 # -> <root>/build/smartcut/gui/src-tauri/target/release/bundle/appimage/
 ```
 
-The artifact is **179.9 MB and carries 633 shared libraries**. WebKitGTK 4.1 is in
+The artifact is **180.0 MB and carries 633 shared libraries**. WebKitGTK 4.1 is in
 there, and so are `libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswscale`
 and `libswresample` — so **the machine running it does not need ffmpeg installed**.
 linuxdeploy follows `ldd` and picks them up.
@@ -147,14 +147,14 @@ only). The bundle *files* Tauri writes are named after `productName` instead —
 
 | Artifact | Size | FFmpeg | Requires |
 |---|---|---|---|
-| `SmartCut-0.9.22-linux-x86_64.tar.gz` | 196.4 MB | Bundled | glibc 2.35 or newer. No FUSE needed |
-| `smartcut_0.9.22_amd64.deb` | 32.2 MB | Bundled (`/usr/lib/smartcut`) | Ubuntu 22.04 or later, Debian 13 or later |
+| `SmartCut-0.9.22-linux-x86_64.tar.gz` | 196.5 MB | Bundled | glibc 2.35 or newer. No FUSE needed |
+| `smartcut_0.9.22_amd64.deb` | 32.3 MB | Bundled (`/usr/lib/smartcut`) | Ubuntu 22.04 or later, Debian 13 or later |
 
 **The tar.gz contains the same AppDir as the AppImage, extracted.** The 633 libraries
 linuxdeploy gathered by following `ldd` sit in `app/` as they are, `./smartcut` is a
 short script that calls AppRun, and `./smartcut-cli` points `LD_LIBRARY_PATH` at
 `app/usr/lib` and calls the CLI. It runs anywhere the AppImage runs, and removes the need
-to care about FUSE. Being gzip, it is 16 MB larger than the squashfs+zstd AppImage.
+to care about FUSE. Being gzip, it is 17 MB larger than the squashfs+zstd AppImage.
 
 ### The same library, three times over
 
@@ -272,7 +272,7 @@ Not on Flathub: a signed OSTree repository goes on GitHub Pages, and a bundle
 | Runtime | `org.gnome.Platform//50` (freedesktop 25.08) |
 | SDK extensions | `rust-stable//25.08`, `llvm20//25.08` |
 | FFmpeg | 7.1.5, built from source in the manifest with its encoders |
-| Size | 32.4 MB (the runtime is not in it) |
+| Size | 31.1 MB (the runtime is not in it) |
 | Settings and queue | `~/.var/app/dev.smartcut.app/` (apart from the AppImage's and the deb's) |
 
 FFmpeg and its encoders (x264, x265, SVT-AV1, dav1d, libvpx, aom, rav1e, NVENC,
@@ -378,8 +378,8 @@ Cross-built from the Linux development VM to `x86_64-pc-windows-msvc`.
 
 | Artifact | Size | Contents |
 |---|---|---|
-| NSIS installer | 58.3 MB | 187.8 MB installed (the GUI's exe, the CLI's exe and 8 FFmpeg DLLs) |
-| Portable zip | 73.0 MB | The same set. Unzip and run `smartcut.exe` for the GUI, `smartcut-cli.exe` for the command line |
+| NSIS installer | 58.4 MB | 188.0 MB installed (the GUI's exe, the CLI's exe and 8 FFmpeg DLLs) |
+| Portable zip | 73.1 MB | The same set. Unzip and run `smartcut.exe` for the GUI, `smartcut-cli.exe` for the command line |
 
 **The command-line tool ships under the name the Linux packages give it.** Its cargo
 binary is called `smartcut`, which on Windows is the GUI's name, so the script builds it
