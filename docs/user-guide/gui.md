@@ -1300,7 +1300,7 @@ project keeps is the settings a preset put in force, not the preset.
 | Mode | What happens |
 |---|---|
 | **Smart rendering** (default) | Rebuilds only the few frames a boundary falls inside, so nothing from the far side of a cut is heard. **Cut in silence and the result is byte-identical to a copy** (in MP3, the data the first frame after the seam needs is added to the unused end of the frame before it) |
-| **Copy through** | Lossless to the byte, but a little of the cut-away side survives at the join |
+| **Copy through** | Lossless to the byte, but a little of the cut-away side survives at the join. MP3 can drop out for about 0.1 seconds there, or play a short noise |
 | **Re-encode everything** | Cuts to sample precision, at the price of rebuilding the whole track |
 
 ![The audio settings, under Re-encode everything](../images/usage-output-audio.png)
@@ -1787,7 +1787,8 @@ frame at a time. Six things are checked:
 Each sound track is also measured against the pictures, over the ranges as
 they are written: on a recorder's title, less the time at a seam that no cut
 writes. Where the recording's own track has no sound for a while inside the
-ranges, that much is allowed for. One that runs more
+ranges, that much is allowed for, and where its sound runs on past the last
+picture, the file's has to as well. One that runs more
 than half a second long or short is mentioned — the row says
 `(see the sound)` — and so is one laid out more than half a second past the last
 picture, whatever its length; but neither fails the check: a broadcast track that

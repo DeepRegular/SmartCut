@@ -120,9 +120,23 @@ const MP4_REFUSES: &[&str] = &[
 /// DTS and 16 bit big-endian linear PCM, the packs a DVD's own sound comes
 /// in. The muxer turns anything else away at the header with "Invalid
 /// argument" -- AAC, E-AC-3, Opus, Vorbis, FLAC and 24 bit PCM among them --
-/// and a cut planned and stopped with that and nothing else. Its pictures
-/// are not listed: the muxer writes whatever it is given as a video stream.
+/// and a cut planned and stopped with that and nothing else.
 const PS_AUDIO: &[&str] = &["mp1", "mp2", "mp3", "ac3", "dts", "pcm_s16be"];
+
+/// And its pictures. The muxer turns none away: it writes whatever it is
+/// given as a video stream and names no codec, and a reader tells what it is
+/// by looking at the pictures, which it does for these five alone. Pictures
+/// in 38 codecs, a Blu-ray's VC-1 among them, were cut into a `.mpg` and a
+/// `.vob` with FFmpeg 7.1. These came back picture for picture; VP8, VP9, AV1,
+/// MJPEG, H.263, the Microsoft MPEG-4s, FFV1, ProRes, DNxHD, JPEG 2000, VC-1
+/// and the rest came back as a stream of no codec or none at all, while the
+/// cut said it had written them.
+const PS_VIDEO: &[&str] = &["mpeg1video", "mpeg2video", "mpeg4", "h264", "hevc"];
+
+/// The sound a NUT file takes and drops the block length of, which it cannot
+/// be decoded without: a cut to one said it was written, and not one frame
+/// could be read. [`crate::sound`] refuses the same four.
+const NUT_LOSES: &[&str] = &["wmav1", "wmav2", "adpcm_ima_wav", "adpcm_ms"];
 
 /// What a Matroska file refuses, which is one thing: 8-bit PCM is stored the
 /// way a WAV stores it, unsigned, and the muxer has no tag for the signed
@@ -201,7 +215,7 @@ pub fn family(output: &str) -> &'static str {
         "mov" => "mov",
         "mkv" => "mkv",
         "webm" => "webm",
-        "mpg" | "mpeg" | "vob" => "ps",
+        "mpg" | "mpeg" | "vob" | "dvd" => "ps",
         // Not offered by the window; a name the command line can be given.
         // Asked about by [`pictures_refused`], and [`holds`] for its sound.
         "avi" => "avi",
@@ -209,6 +223,7 @@ pub fn family(output: &str) -> &'static str {
         // file under: asked about by [`holds`] alone.
         "asf" | "wmv" | "wma" => "asf",
         "ogg" | "oga" | "ogv" | "spx" | "opus" => "ogg",
+        "nut" => "nut",
         _ => "",
     }
 }
@@ -238,8 +253,7 @@ pub fn holds(family: &str, codec: &str) -> bool {
     match family {
         "ts" => TS_VIDEO.contains(&codec) || TS_AUDIO.contains(&codec),
         "mp4" => !MP4_REFUSES.contains(&codec),
-        // The pictures as they are, the sound from the list.
-        "ps" => !is_sound(codec) || PS_AUDIO.contains(&codec),
+        "ps" => PS_VIDEO.contains(&codec) || PS_AUDIO.contains(&codec),
         "mov" => !MOV_REFUSES.contains(&codec),
         "webm" => WEBM.contains(&codec),
         "mkv" => !MKV_REFUSES.contains(&codec),
@@ -251,9 +265,14 @@ pub fn holds(family: &str, codec: &str) -> bool {
         // An ASF file names its sound the same way, from the same table, and
         // turns away one it has no tag for at the header with "Operation not
         // permitted" -- Opus, ALAC, TrueHD, MLP and big-endian PCM, measured
-        // with FFmpeg 7.1. Its pictures it writes whatever they are.
-        "asf" => !is_sound(codec) || riff_sound(codec),
+        // with FFmpeg 7.1. Its pictures it names by the same fourcc an AVI
+        // does, and stopped at the header with "Invalid argument" for those
+        // with none: HEVC, ProRes, DNxHD, HAP, GIF, QuickTime Animation and
+        // uncompressed pictures.
+        "asf" if is_sound(codec) => riff_sound(codec),
+        "asf" => riff_pictures(codec),
         "ogg" => OGG.contains(&codec),
+        "nut" => !NUT_LOSES.contains(&codec),
         // An unknown name is not this module's to refuse.
         _ => true,
     }
@@ -418,6 +437,18 @@ fn riff_sound(codec: &str) -> bool {
         }
         let tables = [ff::ffi::avformat_get_riff_audio_tags(), std::ptr::null()];
         ff::ffi::av_codec_get_tag(tables.as_ptr(), (*d).id) != 0
+    }
+}
+
+/// Whether an ASF file or an AVI has a fourcc for these pictures; a name
+/// libav does not know is not refused on.
+fn riff_pictures(codec: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(codec) else { return true };
+    // SAFETY: as in [`riff_sound`].
+    unsafe {
+        let d = ff::ffi::avcodec_descriptor_get_by_name(name.as_ptr());
+        let tables = [ff::ffi::avformat_get_riff_video_tags(), std::ptr::null()];
+        d.is_null() || ff::ffi::av_codec_get_tag(tables.as_ptr(), (*d).id) != 0
     }
 }
 
@@ -601,6 +632,9 @@ mod tests {
         for codec in ["h264", "vp8", "vp9", "av1", "mpeg2video", "mpeg4", "theora", "ffv1", "wmv2"] {
             assert!(holds("asf", codec), "{codec}");
         }
+        for codec in ["hevc", "prores", "dnxhd", "hap", "gif", "qtrle", "rawvideo"] {
+            assert!(!holds("asf", codec), "{codec}");
+        }
         // And its Ogg muxer.
         for codec in ["vorbis", "opus", "flac", "speex", "theora", "vp8"] {
             assert!(holds("ogg", codec), "{codec}");
@@ -608,6 +642,8 @@ mod tests {
         for codec in ["aac", "ac3", "mp2", "mp3", "dts", "truehd", "pcm_s16le", "h264", "vp9", "av1", "mpeg2video"] {
             assert!(!holds("ogg", codec), "{codec}");
         }
+        // And its NUT muxer.
+        assert!(!holds(family("x.nut"), "wmav2") && !holds("nut", "adpcm_ms") && holds("nut", "aac"));
     }
 
     #[test]
@@ -630,11 +666,14 @@ mod tests {
         assert!(holds("mov", "prores") && !holds("mov", "wavpack"));
         // A .m4v is written by the MP4 muxer.
         assert_eq!(family("x.m4v"), "mp4");
-        // A program stream: its pictures as they come, its sound by list.
+        // A program stream, its pictures and its sound by list.
         assert_eq!(family("x.VOB"), "ps");
         assert_eq!(family("x.mpg"), "ps");
-        for codec in ["mpeg2video", "mpeg1video", "h264", "ac3", "mp2", "dts", "pcm_s16be"] {
+        for codec in ["mpeg2video", "mpeg1video", "mpeg4", "h264", "hevc", "ac3", "mp2", "dts", "pcm_s16be"] {
             assert!(holds("ps", codec), "{codec}");
+        }
+        for codec in ["av1", "vp9", "vp8", "vc1", "wmv3", "mjpeg", "h263", "msmpeg4v3", "ffv1", "prores", "dnxhd"] {
+            assert!(!holds("ps", codec), "{codec}");
         }
         for codec in ["aac", "eac3", "opus", "vorbis", "flac", "pcm_s24be", "pcm_s16le", "truehd"] {
             assert!(!holds("ps", codec), "{codec}");

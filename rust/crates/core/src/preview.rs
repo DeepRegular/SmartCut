@@ -638,7 +638,22 @@ pub fn play_from(
         // half of it is 55 ms, so playing from a picture began on the one
         // before it -- a picture of what was cut, at every range's head.
         let mut early: Option<(f64, ff::frame::Video)> = None;
+        // **A seek by the clock that landed an entry point late is made again
+        // from further back, before anything of it is played.** An `.avi` is
+        // sought by the time its packets are stored at, two pictures ahead
+        // of the time they are shown at where there are B pictures: with
+        // another key picture coded three pictures on, the read opened there,
+        // and a range longer than the slip played without its first two
+        // pictures, which the cut writes. Not where no entry point stands at
+        // or before the start -- a play from nought, the first picture a
+        // frame in: the first there is comes later, and nothing is further
+        // back.
+        let entered = src.points.first().is_some_and(|p| p.time <= entry + fd / 2.0);
+        let mut opening = attempt == 0 && !src.byte_seekable && entered;
         let first = walk(src, entry, margin, false, true, Cores::All, false, None, true, !on_the_entry, |t, frame| {
+            if std::mem::take(&mut opening) && t > entry + fd / 2.0 && t > from + fd / 2.0 {
+                return false;
+            }
             if !woven {
                 if t < own_from {
                     // Held by reference, not copied: this is every picture
@@ -4802,5 +4817,74 @@ mod tests {
         assert!(landed_late(None, 1.0, 0.1));
         assert!(landed_late(Some(1.2), 1.0, 0.1));
         assert!(!landed_late(Some(1.05), 1.0, 0.1));
+    }
+
+    /// An `.avi` with B pictures is sought two pictures early; with another
+    /// key picture coded three on, playback opened there and left out the
+    /// range's first two pictures.
+    #[test]
+    fn playback_of_an_avi_opens_on_the_ranges_own_picture() {
+        crate::init().expect("init");
+        let at = std::env::temp_dir().join(format!("smartcut-play-{}.avi", std::process::id()));
+        let path = at.to_string_lossy().into_owned();
+        let tick = ff::Rational::new(1, 25);
+        let codec = ff::encoder::find(ff::codec::Id::MPEG4).expect("libavcodec's own");
+        let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().video().expect("context");
+        enc.set_width(64);
+        enc.set_height(64);
+        enc.set_format(ff::format::Pixel::YUV420P);
+        enc.set_time_base(tick);
+        enc.set_frame_rate(Some(ff::Rational::new(25, 1)));
+        enc.set_gop(300);
+        enc.set_max_b_frames(2);
+        enc.set_flags(ff::codec::Flags::GLOBAL_HEADER);
+        // No key pictures but the ones asked for.
+        let mut opts = ff::Dictionary::new();
+        opts.set("sc_threshold", "1000000000");
+        let mut enc = enc.open_as_with(codec, opts).expect("open");
+        let mut octx = ff::format::output(&path).expect("the file");
+        let mut stream = octx.add_stream(codec).expect("stream");
+        stream.set_parameters(&enc);
+        stream.set_time_base(tick);
+        octx.write_header().expect("header");
+        let tb = octx.stream(0).expect("stream").time_base();
+        for n in 0..=100i64 {
+            if n < 100 {
+                let mut frame = ff::frame::Video::new(ff::format::Pixel::YUV420P, 64, 64);
+                for plane in 0..3 {
+                    for (i, b) in frame.data_mut(plane).iter_mut().enumerate() {
+                        *b = if plane == 0 { (i % 61 * 3) as u8 + n as u8 / 2 } else { 128 };
+                    }
+                }
+                frame.set_pts(Some(n));
+                if n % 25 == 0 || n % 25 == 3 {
+                    frame.set_kind(ff::picture::Type::I);
+                }
+                enc.send_frame(&frame).expect("a frame");
+            } else {
+                enc.send_eof().expect("the end");
+            }
+            let mut packet = ff::Packet::empty();
+            while enc.receive_packet(&mut packet).is_ok() {
+                packet.set_stream(0);
+                packet.rescale_ts(tick, tb);
+                packet.write_interleaved(&mut octx).expect("a packet");
+            }
+        }
+        octx.write_trailer().expect("trailer");
+        drop(octx);
+
+        let src = crate::scan(&path).expect("open");
+        assert!(!src.byte_seekable);
+        let fd = src.video.frame_duration();
+        for point in &src.points {
+            let mut shown = Vec::new();
+            play_from(&src, point.time, point.time + 8.5 * fd, 64, |_| Pace::Show, |t, _| shown.push(t))
+                .expect("play");
+            assert_eq!(shown.len(), 9, "from {}: {shown:?}", point.time);
+            assert!((shown[0] - point.time).abs() < fd / 2.0, "from {}: {shown:?}", point.time);
+        }
+        assert!(src.points.len() > 4, "{}", src.points.len());
+        let _ = std::fs::remove_file(&at);
     }
 }

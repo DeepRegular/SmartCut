@@ -302,6 +302,45 @@ pub(crate) fn on_its_own_clock(src: &crate::Source) -> std::borrow::Cow<'_, Vide
     }
 }
 
+/// Where a recording's entry points were read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexRead {
+    /// Off the pictures themselves, by a walk of the whole recording.
+    Pictures,
+    /// Off the map a disc keeps beside its clip, 512 ticks coarse.
+    DiscMap,
+    /// Off the container's own table, which says nothing of where the last
+    /// picture ends.
+    SeekTable,
+}
+
+/// Which of them `src` was opened on, now or when its saved index was made.
+///
+/// **Not by [`crate::Source::index_name`] alone**: a saved index answers to
+/// its own name whatever it was made from, and the second open of a file was
+/// then planned by other rules than the first. An `.mp4` whose last picture
+/// begins where its length ends lost it, and a pressed disc's coarse map was
+/// taken for a camera's stamps, its bounds moved 2 ms ahead of what was asked.
+/// What a saved one does keep is whether the pictures were read
+/// ([`crate::Source::leading_known`]: only the walk says so), and a transport
+/// stream has no table of its own ([`crate::index::ContainerIndex`]): what was
+/// not walked there is a disc's map. Not by where the file lies now: a clip
+/// copied out of its disc is opened on the index made there.
+fn index_read(src: &crate::Source) -> IndexRead {
+    read_from(src.index_name, src.leading_known, src.on_a_ts)
+}
+
+/// [`index_read`], of what it asks.
+fn read_from(name: &str, leading_known: bool, on_a_ts: bool) -> IndexRead {
+    match name {
+        "disc index" => IndexRead::DiscMap,
+        "container seek table" => IndexRead::SeekTable,
+        "seek index" if !leading_known && on_a_ts => IndexRead::DiscMap,
+        "seek index" if !leading_known => IndexRead::SeekTable,
+        _ => IndexRead::Pictures,
+    }
+}
+
 /// [`on_its_own_clock`], the clock alone.
 fn on_the_clock_kept(src: &crate::Source) -> std::borrow::Cow<'_, VideoInfo> {
     use std::borrow::Cow;
@@ -309,7 +348,7 @@ fn on_the_clock_kept(src: &crate::Source) -> std::borrow::Cow<'_, VideoInfo> {
     use std::sync::{Mutex, OnceLock};
     let video = &src.video;
     // Not of a disc's own map, which keeps its times 512 ticks coarse.
-    if src.index_name != "disc index" && stamps_wander(video, &src.points) {
+    if index_read(src) != IndexRead::DiscMap && stamps_wander(video, &src.points) {
         return Cow::Owned(VideoInfo { time_base: MILLISECOND, ..video.clone() });
     }
     let fd = video.frame_duration();
@@ -1822,6 +1861,12 @@ fn plan_asking(
             if s.frames == 0 && stills && s.end - s.start > eps {
                 s.frames = 1;
             }
+            // Nor is the whole range one such rounding because it is short:
+            // an `.avi`'s slack is three tenths of a picture, and 2.9 s asked
+            // for inside a slide of ten was left out, sound and all.
+            if s.frames == 0 && stills && (s.start, s.end) == (t_in, t_out) && t_out - t_in > eps.min(0.01) {
+                s.frames = 1;
+            }
             // And a picture the rate left no room for: see [`plan_range_on`].
             if s.frames == 0
                 && s.kind == SegmentKind::Reencode
@@ -2023,7 +2068,7 @@ fn past_the_stated_end(src: &crate::Source, plan: &RangePlan) -> Option<f64> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     let (fd, end) = (src.video.frame_duration(), src.duration);
-    if src.index_name != "container seek table"
+    if index_read(src) != IndexRead::SeekTable
         || src.video.has_b_frames <= 0
         || src.video.variable_rate
         || end <= 0.0
@@ -2773,6 +2818,46 @@ mod tests {
         // Frames among them.
         let frames = [(0.0, false), (fd, false), (2.0 * fd, true), (2.5 * fd, true), (3.0 * fd, false)];
         assert_eq!(second_fields(&frames, fd), [false, false, false, true, false]);
+    }
+
+    /// A saved index is asked by the rules of what it was made from.
+    #[test]
+    fn a_saved_index_is_read_as_the_open_that_made_it() {
+        for (name, known, on_a_ts) in [
+            ("container seek table", false, false),
+            ("disc index", false, true),
+            ("packet scan", true, false),
+            ("packet scan", true, true),
+        ] {
+            assert_eq!(read_from("seek index", known, on_a_ts), read_from(name, known, on_a_ts), "{name} {on_a_ts}");
+        }
+        assert_eq!(read_from("seek index", false, true), IndexRead::DiscMap);
+        assert_eq!(read_from("seek index", false, false), IndexRead::SeekTable);
+        assert_eq!(read_from("no index", false, false), IndexRead::Pictures);
+    }
+
+    /// An `.avi` of a picture every ten seconds: a range shorter than its
+    /// slack, inside one of them, is a range all the same.
+    #[test]
+    fn a_short_range_inside_a_slide_is_kept() {
+        let slides = VideoInfo { frame_rate: 0.1, base_rate: 0.1, time_base: 10.0, field_order: 1, ..video() };
+        assert!(crate::cut::comes_as_stills(&slides));
+        let points: Vec<AccessPoint> = (0..4)
+            .map(|n| f64::from(n) * 10.0)
+            .map(|time| AccessPoint {
+                time,
+                lead_start: time,
+                lead_indices: Vec::new(),
+                droppable: true,
+                pos: -1,
+                measured: true,
+            })
+            .collect();
+        let plan = |a, b| plan_range(&slides, 40.0, &points, a, b, &PlanOptions::default());
+        let short = plan(12.0, 14.9);
+        assert_eq!(short.segments.len(), 1);
+        assert_eq!((short.t_in, short.t_out, short.segments[0].frames), (12.0, 14.9, 1));
+        assert!(plan(12.0, 12.005).segments.is_empty());
     }
 
     /// No copy goes across an edit, or on into what one hides at the end, and

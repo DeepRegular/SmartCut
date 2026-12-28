@@ -1132,7 +1132,14 @@ fn with_pictures<T>(
 /// proxy, and while a proxy is still being built it is a seek and a GOP out of
 /// the recording itself with an encoder already on every core -- which is
 /// exactly when the strip was unusable.
-async fn off_thread<T: Send + 'static>(
+///
+/// Nor is `#[tauri::command(async)]` on a plain function a thread to wait on:
+/// it runs on one of the runtime's own, one a core, which every other
+/// command's answer goes through as well. The queue and the settings kept in
+/// a home folder on a share that had stopped answering took all of them, one
+/// poll each, and nothing in the window -- a cut that had ended among it --
+/// was answered until the share came back.
+pub(crate) async fn off_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
@@ -7367,9 +7374,12 @@ struct Checked {
     gap_in_source: Option<f64>,
 }
 
-/// Whether the check under way has been told to stop.
+/// Whether the check under way has been told to stop. One of its own for
+/// each check: the window goes on without one that is held by a share that has
+/// stopped answering, and the next check, putting the one flag down again,
+/// would have set that one going when the share came back.
 #[derive(Default)]
-struct VerifyStop(AtomicBool);
+struct VerifyStop(Mutex<std::sync::Arc<AtomicBool>>);
 
 /// 環境設定's answer about a plan (see [`build_plan`]) as each output of this
 /// session was planned with it, by the output's local path.
@@ -7452,7 +7462,7 @@ fn note_replanned(
 
 #[tauri::command]
 fn stop_verify(stop: State<VerifyStop>) {
-    stop.0.store(true, Ordering::SeqCst);
+    locked(&stop.0).store(true, Ordering::SeqCst);
 }
 
 /// Read a file this window has just written back, and check it against the
@@ -7473,7 +7483,8 @@ async fn verify_output(
     master: Option<usize>,
     compare: String,
 ) -> Result<Checked, String> {
-    app.state::<VerifyStop>().0.store(false, Ordering::SeqCst);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    *locked(&app.state::<VerifyStop>().0) = stop.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let output = local_path(&output)?.to_string_lossy().into_owned();
         let compare = match compare.as_str() {
@@ -7508,7 +7519,7 @@ async fn verify_output(
         for (n, c) in clips.iter().enumerate() {
             // Between recordings as well as inside the read: a join of a
             // dozen discs spends seconds on each before a picture is read.
-            if app.state::<VerifyStop>().0.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) {
                 return Err("stopped".to_string());
             }
             let mut src = scan_cached(&app, &c.path)?.0;
@@ -7581,7 +7592,6 @@ async fn verify_output(
             .collect();
         let reporter = app.clone();
         let whose = clips.first().map(|c| c.path.clone()).unwrap_or_default();
-        let stop = app.state::<VerifyStop>();
         let after: Vec<smartcut_core::transition::Transition> = clips
             .iter()
             .map(|c| c.after.clone().map(Crossing::into_transition).unwrap_or_default())
@@ -7633,7 +7643,7 @@ async fn verify_output(
             Some(Box::new(move |f| {
                 let _ = reporter.emit("verify-progress", (whose.clone(), f));
             })),
-            &stop.0,
+            &stop,
         )
         .map_err(|e| format!("{e:#}"))?;
         for line in report.lines() {
@@ -9776,13 +9786,17 @@ fn queued_paths(batch: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Stri
 
 /// Where to write a list that is going into the queue. The name is the list
 /// window's; the folder is this side's.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn queue_temp_path(app: tauri::AppHandle, stem: String, ext: String) -> Result<String, String> {
-    let dir = queue_dir(&app)?;
-    let batch = batch_dir(&app)?;
-    with_queue_lock(&batch, || free_in(&dir, &stem, &ext, &queued_paths(&batch)?))
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn queue_temp_path(app: tauri::AppHandle, stem: String, ext: String) -> Result<String, String> {
+    off_thread(move || queue_temp_path_now(&app, &stem, &ext)).await
+}
+
+fn queue_temp_path_now(app: &tauri::AppHandle, stem: &str, ext: &str) -> Result<String, String> {
+    let dir = queue_dir(app)?;
+    let batch = batch_dir(app)?;
+    with_queue_lock(&batch, || free_in(&dir, stem, ext, &queued_paths(&batch)?))
 }
 
 /// Take a copy of a project that is already on disc, for ジョブ追加.
@@ -9846,12 +9860,16 @@ fn queue_copy_now(app: &tauri::AppHandle, path: &str) -> Result<String, String> 
 /// saved and then queued is not the queue's to throw away, and a path outside
 /// the folder is answered `false` and left alone -- as is one already gone,
 /// which is the answer for every row of a queue written before this existed.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn drop_temp_project(app: tauri::AppHandle, path: String) -> Result<bool, String> {
-    let dir = queue_dir(&app)?;
-    let at = std::path::Path::new(&path);
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn drop_temp_project(app: tauri::AppHandle, path: String) -> Result<bool, String> {
+    off_thread(move || drop_temp_project_now(&app, &path)).await
+}
+
+fn drop_temp_project_now(app: &tauri::AppHandle, path: &str) -> Result<bool, String> {
+    let dir = queue_dir(app)?;
+    let at = std::path::Path::new(path);
     if at.parent() != Some(dir.as_path()) || !at.is_file() {
         return Ok(false);
     }
@@ -9870,13 +9888,37 @@ fn drop_temp_project(app: tauri::AppHandle, path: String) -> Result<bool, String
 /// what this answers as the rows, and the next save of a window shown an
 /// empty queue wrote every job it had read away. Both callers keep the rows
 /// they have when this fails.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn batch_read(app: tauri::AppHandle) -> Result<BatchQueue, String> {
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn batch_read(app: tauri::AppHandle) -> Result<BatchQueue, String> {
+    // Asked every two seconds, and the window stops waiting for an answer
+    // before a folder that has stopped answering gives one: each asking left
+    // a thread behind, and there is an end to those too. A few are any number
+    // of windows' worth; past that the queue cannot be read this instant.
+    static OUT: AtomicU64 = AtomicU64::new(0);
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OUT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let ahead = OUT.fetch_add(1, Ordering::SeqCst);
+    let back = Back;
+    if ahead >= 16 {
+        return Err("the batch queue does not answer".to_string());
+    }
+    off_thread(move || {
+        let _back = back;
+        batch_read_now(&app)
+    })
+    .await
+}
+
+fn batch_read_now(app: &tauri::AppHandle) -> Result<BatchQueue, String> {
     // Nor is a folder that could not be had this instant (a roaming profile
     // on a share that stalled) an empty queue, for the same reason.
-    let dir = batch_dir(&app)?;
+    let dir = batch_dir(app)?;
     let at = dir.join("batch.json");
     // Bytes, as in [`read_queue`]: one that is not UTF-8 does not parse.
     match std::fs::read(&at) {
@@ -9897,15 +9939,19 @@ fn batch_read(app: tauri::AppHandle) -> Result<BatchQueue, String> {
 /// at the end rather than written away; and a row's `edited` is never moved
 /// back. The tool used to put its own rows down whole, and a job added in the
 /// seconds before it did was gone.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn batch_write(
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn batch_write(
     app: tauri::AppHandle,
     queue: BatchQueue,
     known: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let dir = batch_dir(&app)?;
+    off_thread(move || batch_write_now(&app, queue, known)).await
+}
+
+fn batch_write_now(app: &tauri::AppHandle, queue: BatchQueue, known: Option<Vec<String>>) -> Result<(), String> {
+    let dir = batch_dir(app)?;
     with_queue_lock(&dir, || {
         let mut queue = queue;
         let now = read_queue(&dir)?;
@@ -10067,11 +10113,15 @@ fn with_queue_lock<T>(
 /// nothing it has written is read back stale and put down again.
 ///
 /// A path already in the queue is not added twice.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn batch_append(app: tauri::AppHandle, jobs: Vec<BatchJob>) -> Result<BatchQueue, String> {
-    let dir = batch_dir(&app)?;
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn batch_append(app: tauri::AppHandle, jobs: Vec<BatchJob>) -> Result<BatchQueue, String> {
+    off_thread(move || batch_append_now(&app, jobs)).await
+}
+
+fn batch_append_now(app: &tauri::AppHandle, jobs: Vec<BatchJob>) -> Result<BatchQueue, String> {
+    let dir = batch_dir(app)?;
     with_queue_lock(&dir, || {
         let mut queue = read_queue(&dir)?;
         for job in jobs {
@@ -10096,12 +10146,15 @@ fn batch_append(app: tauri::AppHandle, jobs: Vec<BatchJob>) -> Result<BatchQueue
 /// said again about the list as it now stands, and it lands only on a row
 /// that is still waiting: a row that has run says how it went, and how many
 /// recordings the project holds is not news worth that line.
-// Off the main thread: the queue's lock can be waited on for seconds, and
-// the window does not draw while a plain command runs.
-#[tauri::command(async)]
-fn batch_touch(app: tauri::AppHandle, path: String, note: Option<String>) -> Result<(), String> {
-    let dir = batch_dir(&app)?;
-    with_queue_lock(&dir, || touch_job(&dir, &path, note))
+// Off the main thread: the queue's lock can be waited on for seconds. See
+// [`off_thread`].
+#[tauri::command]
+async fn batch_touch(app: tauri::AppHandle, path: String, note: Option<String>) -> Result<(), String> {
+    off_thread(move || {
+        let dir = batch_dir(&app)?;
+        with_queue_lock(&dir, || touch_job(&dir, &path, note))
+    })
+    .await
 }
 
 fn touch_job(dir: &std::path::Path, path: &str, note: Option<String>) -> Result<(), String> {
@@ -10151,17 +10204,33 @@ fn now_secs() -> u64 {
 /// Its own name goes in beside the time, for [`batch_gone`]: a beat is taken
 /// away by the tool that wrote it and by nobody else.
 // Off the main thread: the beat is now synced to the disc before it is named.
-#[tauri::command(async)]
-fn batch_beat(app: tauri::AppHandle) {
+#[tauri::command]
+async fn batch_beat(app: tauri::AppHandle) {
+    let _ = off_thread(move || {
+        batch_beat_now(&app);
+        Ok(())
+    })
+    .await;
+}
+
+fn batch_beat_now(app: &tauri::AppHandle) {
     // Under [`BEAT_GONE`], and not once [`batch_gone`] has run: off the main
     // thread, a beat still being synced as the tool left was named after
     // its name had come off the door, and for half a minute the list was
     // told a tool was running that was not -- バッチに登録 started none.
-    let gone = locked(&BEAT_GONE);
+    //
+    // Not waited for: held, a beat before this one is still on its way to a
+    // folder that has stopped answering (or the tool is leaving), and one
+    // every ten seconds behind it was a thread each.
+    let gone = match BEAT_GONE.try_lock() {
+        Ok(gone) => gone,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     if *gone {
         return;
     }
-    if let Ok(dir) = batch_dir(&app) {
+    if let Ok(dir) = batch_dir(app) {
         let beat = format!("{} {}", std::process::id(), now_secs());
         let _ = write_whole(&dir.join("batch.beat"), beat.as_bytes());
     }
@@ -10171,6 +10240,9 @@ fn batch_beat(app: tauri::AppHandle) {
 /// Set by [`batch_gone`], with the lock held, and asked by [`batch_beat`]
 /// under it.
 static BEAT_GONE: Mutex<bool> = Mutex::new(false);
+
+/// How long what is written on the way out is waited for.
+const EXIT_WAITS: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The tool saying it has gone. Called as its process leaves.
 ///
@@ -10792,11 +10864,20 @@ struct PrefsOut {
 /// its own time -- tens of seconds -- with the list window stopped until it
 /// did. Numbered, so that a call held up like that and answered after a later
 /// one does not put the older settings back over the newer.
-#[tauri::command(async)]
-fn set_prefs(want: PrefsIn) -> Result<(), String> {
+#[tauri::command]
+async fn set_prefs(want: PrefsIn) -> Result<(), String> {
+    let ticket = prefs_ticket();
+    off_thread(move || set_prefs_now(want, ticket)).await
+}
+
+/// Taken as the call comes in, not on the thread it waits on.
+fn prefs_ticket() -> u64 {
     static ASKED: AtomicU64 = AtomicU64::new(0);
+    ASKED.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn set_prefs_now(want: PrefsIn, ticket: u64) -> Result<(), String> {
     static SETTLED: Mutex<u64> = Mutex::new(0);
-    let ticket = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
     let asked = match want.cache_dir.trim() {
         "" => Ok(None),
         chosen => usable_cache_dir(chosen).map(Some),
@@ -11509,15 +11590,30 @@ pub fn run() {
             // and none of them worth a file. `quit` goes through here too --
             // `exit` asks the loop to leave, it does not walk out of it.
             if let tauri::RunEvent::Exit = event {
-                geometry::save(app);
-                // A window that closes normally has either saved its work or
-                // been told to throw it away; either way its copy goes.
-                recovery::on_exit(app);
-                smartcut_core::log::close();
-                // And the tool takes its name off the door as it goes, so
-                // that the list window knows at once. See `batch_gone`.
-                if batch {
-                    batch_gone(app);
+                // On a thread of its own, and waited for: in the ordinary way
+                // that is milliseconds. Not for good, though. With the folder
+                // of settings on a share that had stopped answering, the
+                // window stood there frozen until the share came back. What
+                // is given up on then is where the windows were, the copy of
+                // work already saved or let go (offered at the next start)
+                // and the tool's name on the door, which the clock takes off.
+                let (done, all) = std::sync::mpsc::channel::<()>();
+                let app = app.clone();
+                let written = std::thread::Builder::new().spawn(move || {
+                    geometry::save(&app);
+                    // A window that closes normally has either saved its work
+                    // or been told to throw it away; either way its copy goes.
+                    recovery::on_exit(&app);
+                    // And the tool takes its name off the door as it goes, so
+                    // that the list window knows at once. See `batch_gone`.
+                    if batch {
+                        batch_gone(&app);
+                    }
+                    smartcut_core::log::close();
+                    let _ = done.send(());
+                });
+                if written.is_ok() {
+                    let _ = all.recv_timeout(EXIT_WAITS);
                 }
                 // Last: it may start the new version, which should find
                 // everything above already done.
@@ -11655,7 +11751,7 @@ mod tests {
         };
         // A folder that is not there yet is made rather than refused: what
         // the picker hands back is a place, not a place already in use.
-        assert!(set_prefs(want(&good.display().to_string())).is_ok());
+        assert!(set_prefs_now(want(&good.display().to_string()), prefs_ticket()).is_ok());
         assert_eq!(prefs::cache_dir(), Some(good));
         assert_eq!(prefs::clean_join(), Some(2.0));
         assert_eq!(prefs::proxy_width(), Some(960));
@@ -11665,13 +11761,13 @@ mod tests {
         // settings sent with it are settled all the same.
         let file = root.join("not-a-folder");
         std::fs::write(&file, b"").unwrap();
-        assert!(set_prefs(want(&file.display().to_string())).is_err());
+        assert!(set_prefs_now(want(&file.display().to_string()), prefs_ticket()).is_err());
         assert_eq!(prefs::cache_dir(), None);
         assert_eq!(prefs::proxy_width(), Some(960));
 
         // And empty means the platform's own place, which is not this side's
         // to name -- `None` is how that is said.
-        assert!(set_prefs(want("")).is_ok());
+        assert!(set_prefs_now(want(""), prefs_ticket()).is_ok());
         assert_eq!(prefs::cache_dir(), None);
 
         let _ = std::fs::remove_dir_all(&root);

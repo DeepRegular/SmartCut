@@ -3911,6 +3911,9 @@ async function refreshPoster(clip) {
     }
   } catch (e) {
     jlog(`clip_poster: ${e}`);
+    // Asked again at the editor's next report, but not at each of them: one
+    // comes by with every mark and cut.
+    setTimeout(() => clip.posterSig === sig && (clip.posterSig = ""), 5000);
   }
 }
 
@@ -8108,6 +8111,18 @@ function audioCodecOut() {
   return reencodingAudio() && settings.audioCodec ? settings.audioCodec : null;
 }
 
+/// The screen's answers about the sound as the engine is sent them. Taken with
+/// the file's name: a container changed in the seconds before the cut began
+/// sent the new one's codec for a file named by the old one.
+const audioAsked = () => ({
+  audioCopy: settings.audio === "copy",
+  audioReencode: reencodingAudio(),
+  audioCodec: audioCodecOut(),
+  audioBitrate: audioBitrateOut(),
+  audioSampleRate: audioRateOut(),
+  audioBits: audioBitsOut(),
+});
+
 /// What a chosen codec is called on screen. Empty for 入力と同じ, which is
 /// not a codec but the absence of a choice.
 function codecLabel() {
@@ -8543,7 +8558,7 @@ function joinedChapters(list) {
 
 /// A name made safe to be a folder's, the way the engine makes one.
 ///
-/// The same replacements `disc::filename` makes and the same 180 byte cut:
+/// The same replacements `disc::row_filename` makes and the same 180 byte cut:
 /// this is a title somebody typed for a disc, and a title is free to hold a
 /// slash or a colon where a path is not. Full width stand-ins rather than
 /// removals, because a title that reads the same is worth more than a name
@@ -9571,12 +9586,11 @@ function renderCrossing() {
   }
   // What the output loses, which only the overlapping kinds take: both clips
   // are on screen at once for those seconds, so the file comes out that much
-  // shorter. See `crate::transition`.
-  const lost = set
-    .filter((c) => OVERLAPPING.includes(c.after.kind))
-    .reduce((n, c) => n + Math.min(30, Math.max(0, Number(c.after.seconds) || 0)), 0);
+  // shorter. See `crate::transition`. What each runs, not what it was asked
+  // to: a short piece beside it holds it to half of that.
+  const lost = set.reduce((n, c) => n + crossingOverlap(c, list[list.indexOf(c) + 1]), 0);
   el("cross-note").textContent =
-    lost > 0
+    lost >= 0.05
       ? t("outset.crossSetShort", { n: set.length, of: joins.length, secs: fmtSecs(lost) })
       : t("outset.crossSet", { n: set.length, of: joins.length });
 }
@@ -11116,7 +11130,21 @@ async function openRunLog(list, share) {
     head.push(`  ${i + 1}. ${c.path}`, `     ${t("log.kept")}: ${kept || "-"}`);
   });
   try {
-    runLog = await invoke("run_log_open", { stamp, head });
+    // Nor is one whose folder does not answer, for longer than `inTime` gives
+    // it or past 中止: the run stood at 待機中 with the button doing nothing.
+    // Given up here, it is given up on the other side as well: opened after
+    // all, it would take the lines of the run after this one.
+    const asked = invoke("run_log_open", { stamp, head });
+    if (!(await orStopped(inTime(asked)))) {
+      invoke("run_log_close").catch(() => {});
+      // Behind what the run has said of its rows, not over it.
+      if (!abort) {
+        if (sticky) note(`${sticky} ${t("out.logHangs")}`);
+        else sayNote("out.logHangs");
+      }
+      throw new Error("no answer");
+    }
+    runLog = await asked;
     runLogging = true;
   } catch (e) {
     // A log that cannot be written is not a reason to stop a run that can.
@@ -11199,7 +11227,7 @@ async function verifyWritten(row, out, sent, share, master, sound) {
   renderOutScreen();
   runLogLine(t("out.verifying", { name: out }));
   try {
-    const r = await invoke("verify_output", {
+    const asked = invoke("verify_output", {
       output: out,
       // With what follows each clip, as `export_joined` was sent it: the
       // last clip's is not. See `CheckClip`.
@@ -11216,6 +11244,15 @@ async function verifyWritten(row, out, sent, share, master, sound) {
       master: sent.length > 1 ? master : null,
       compare: compareFor(sent, share, sound),
     });
+    let r = await orStopped(asked);
+    if (!r) {
+      // 中止, which the check sees between two reads. Given a moment to; a
+      // recording whose share has stopped answering ends none, and the run,
+      // its file whole, stood there until the share was back. Told once more,
+      // for a press that came before the check had begun.
+      invoke("stop_verify").catch(() => {});
+      r = await Promise.race([asked, new Promise((_, no) => setTimeout(() => no("stopped"), 3000))]);
+    }
     const said = verdict(r);
     runLogLine(said.detail);
     return said;
@@ -11366,6 +11403,7 @@ async function writeJoined(list) {
   const out = joinedPath(list);
   // Taken with the name, which it names; see the same in `startExport`.
   const sound = soundOnly();
+  const audio = audioAsked();
   // The engine refuses to write over a recording of the join itself; the
   // list's other rows -- one still unread, one that would not open -- are
   // recordings it does not know about, as they are for a file apiece.
@@ -11475,19 +11513,14 @@ async function writeJoined(list) {
       clips: sent,
       master: Math.max(0, list.indexOf(master)),
       output: out,
-      audioCopy: settings.audio === "copy",
+      ...audio,
       // A joined file declares its sound once, so the counts are the
       // master's -- each track's own where that row has one, and the
       // screen's where it has not. The same rule every other question about
       // a join follows. A row that asked for a count and is not the master
       // has asked it of a file that cannot answer per row; `renderOutset`
       // says so beside the picker.
-      audioReencode: settings.audio === "reencode",
-      audioCodec: audioCodecOut(),
       ...channelsAsked(master),
-      audioBitrate: audioBitrateOut(),
-      audioSampleRate: audioRateOut(),
-      audioBits: audioBitsOut(),
       soundOnly: sound,
       subtitles: settings.subtitles,
       dataBroadcast: prefs.get("dataBroadcast") !== false,
@@ -12071,6 +12104,7 @@ async function startExport() {
     // the screen stands after the waits below, a container changed in them
     // wrote pictures into an audio file's name, or sound alone into a `.ts`.
     const sound = soundOnly();
+    const audio = audioAsked();
     if (out === clip.path) {
       clip.out = { state: "error", progress: 0, note: t("out.sameName") };
       runLogLine(`${t("log.failed")}: ${clip.path}: ${clip.out.note}`);
@@ -12179,16 +12213,11 @@ async function startExport() {
         path: clip.path,
         ranges,
         output: out,
-        audioCopy: settings.audio === "copy",
         // Only the screen's answer. A track the row asked a count of has
         // asked for that track to be written, and the engine settles it
         // track by track -- sending it here would re-encode the others too.
-        audioReencode: reencodingAudio(),
-        audioCodec: audioCodecOut(),
+        ...audio,
         ...channelsAsked(clip),
-        audioBitrate: audioBitrateOut(),
-        audioSampleRate: audioRateOut(),
-        audioBits: audioBitsOut(),
         soundOnly: sound,
         // What the editor's track menu switched off for this clip. Per clip
         // and not per list: the audio settings above are one answer for the
@@ -13127,9 +13156,12 @@ function retitleMain() {
   }
   // The window must not close on work that is not on disc, and stopping it
   // is the one thing this side cannot do for itself.
-  if (unsaved !== shownDirty) {
-    shownDirty = unsaved;
-    invoke("set_dirty", { dirty: unsaved });
+  // Nor on a list on its way into the queue: closed in that second or two, the
+  // window went without a word and the job was never added.
+  const held = unsaved || enlisting !== 0;
+  if (held !== shownDirty) {
+    shownDirty = held;
+    invoke("set_dirty", { dirty: held });
   }
   keepSafe(unsaved);
 }
@@ -13408,6 +13440,70 @@ async function cutLandedNow(stop = () => false) {
   }
 }
 
+/// Each project file's last write on its way: see `writeInOrder`.
+const writesOut = new Map();
+
+/// A project's file written after the write of the same file before it.
+///
+/// Two sent at once end in either order. On a share that took seconds to
+/// answer (a NAS waking its disks), Ctrl+S, one more cut and Ctrl+S again
+/// could leave the first over the second, and the window closed on the second
+/// one's 「保存しました」 lost that cut without a question.
+///
+/// One still waiting its turn takes the newer body, rather than a third
+/// going behind it: Ctrl+S held down is one write more, not thirty. And the
+/// turn is waited for no longer than a save is (`inTime`).
+function writeInOrder(path, body, shape) {
+  const last = writesOut.get(path);
+  if (last && !last.sent) {
+    Object.assign(last, { body, shape });
+    return last.done;
+  }
+  const mine = { body, shape, sent: !last, late: false };
+  mine.done = (async () => {
+    try {
+      if (last && !(await inTime(last.done.catch(() => {})))) last.late = true;
+      mine.sent = true;
+      lastSent.set(path, mine);
+      await invoke("write_project", { path, body: mine.body });
+      if (mine.late) writeAgain(path);
+      return mine.shape;
+    } finally {
+      if (writesOut.get(path) === mine) writesOut.delete(path);
+    }
+  })();
+  writesOut.set(path, mine);
+  return mine.done;
+}
+
+/// What was last sent to each project's file: see `writeAgain`.
+const lastSent = new Map();
+
+/// After a write that was given up on and came back after all, over the newer
+/// one that had not waited for it: the newer one once more. Not where one is
+/// still to be sent, which is newer yet.
+function writeAgain(path) {
+  const next = writesOut.get(path);
+  if (next && !next.sent) return;
+  const { body, shape } = lastSent.get(path);
+  // The `*` is up until then: the save that came back late has put down the
+  // shape it wrote (`writeProjectNow`), which is what the file holds.
+  const holds = (what) => {
+    if (path !== projectPath) return;
+    savedShape = what;
+    retitleMain();
+  };
+  // The shape of the body that went in, not of one sent after it: that one
+  // may yet fail.
+  writeInOrder(path, body, shape).then(
+    holds,
+    (e) => {
+      jlog(`write_project, again: ${e}`);
+      holds("");
+    },
+  );
+}
+
 /// Put the list down as a file, and say nothing about it.
 ///
 /// The writing half of 保存, without the part that says this is now the
@@ -13434,15 +13530,13 @@ async function putProject(path, settled = outputSettled, forRun = false, took = 
   // caller before it, the edit the editor sent as its walk landed in that
   // wait was in the file and not in the shape, and a `*` stood over a list
   // that was saved.
-  if (took) took.shape = shapeOf();
+  const shape = shapeOf();
+  if (took) took.shape = shape;
   try {
     // Indented, and with the paths first in every row: a project is a plain
     // file about files, and someone who opens one in an editor to see which
     // recordings it names should be able to read it.
-    await invoke("write_project", {
-      path,
-      body: JSON.stringify(captureProject(settled, forRun), null, 2),
-    });
+    await writeInOrder(path, JSON.stringify(captureProject(settled, forRun), null, 2), shape);
   } catch (e) {
     sayRaw(String(e));
     return false;
@@ -13613,12 +13707,23 @@ async function askReplace(title = t("project.replaceTitle"), body = t("project.r
   if (cutPendingId !== null || saving()) {
     if (replaceWaits) return false;
     replaceWaits = true;
+    // Said where it takes long: a save onto a share that has gone was waited
+    // for without a word, and the question came 13 s after the key.
+    let said = null;
+    const slow = setTimeout(() => {
+      if (!saving()) return;
+      sayNote("project.savingFirst", { name: nameOf(projectPath || t("project.untitled")) });
+      said = sticky;
+    }, 1000);
     const until = Date.now() + 11000;
     try {
       await cutLandedNow(() => Date.now() > until);
       while (saving() && Date.now() < until + 3000) await new Promise((r) => setTimeout(r, 50));
     } finally {
+      clearTimeout(slow);
       replaceWaits = false;
+      // Not left standing over a wait that is over and said nothing itself.
+      if (said && sticky === said && !saving()) note("");
     }
     if (exporting || starting) {
       sayNote("project.busyWriting");
@@ -13706,6 +13811,11 @@ async function openProject() {
   await loadProject(Array.isArray(picked) ? picked[0] : picked, null, true);
 }
 
+/// How many projects have been picked by hand, and which of them was the last
+/// to go up: see `loadProject`.
+let projectsPicked = 0;
+let projectShown = 0;
+
 /// Put a project file's list up, in place of whatever is there. `false` where
 /// the file could not be read, or is from a later version of the program.
 ///
@@ -13716,6 +13826,7 @@ async function openProject() {
 /// worse trade -- the other nineteen rows are still exactly right.
 async function loadProject(path, given = null, picked = false) {
   const was = shapeOf();
+  const turn = picked ? ++projectsPicked : 0;
   let doc = given;
   if (!doc) {
     try {
@@ -13743,12 +13854,19 @@ async function loadProject(path, given = null, picked = false) {
     path && (picked || path !== queuedJob) && !isTool() && (await queuedCopy(path))
       ? { born: await bornInQueue(path) }
       : null;
+  // One picked after this is up already: this file was the slower to read (a
+  // share waking), and its list is not the one asked for last. Nothing below
+  // would have asked, the later one being just as its file has it.
+  if (picked && turn < projectShown) return false;
   // Asked again where the list has moved while the file was read or that
   // question stood, as after the picker (`openProject`).
   if (
     picked && (shapeOf() !== was || cutPendingId !== null || exporting || starting) &&
     !(await askReplace())
   ) return false;
+  // Nor where the later one went up while that was asked.
+  if (picked && turn < projectShown) return false;
+  if (picked) projectShown = turn;
   // Not merely emptied: a lane reading a row has to be told to stop, and the
   // editor open on one has nothing left to be about. All of which `remove`
   // already knows how to do.
@@ -14181,9 +14299,15 @@ function inTime(what) {
   ]).finally(() => clearTimeout(timer));
 }
 
+/// Whether a write of it is out that `inTime` has given up on. The ones behind
+/// it are not waited for as well: each wait of a job was as long again, and
+/// すべて中止 took a minute to end a queue whose folder had gone.
+let queueLost = false;
+
 /// `false` where one is out that does not come back.
 async function queueWritten() {
   let last;
+  if (queueLost) return false;
   do if (!(await inTime((last = queueWriting)))) return false;
   while (last !== queueWriting);
   return true;
@@ -14205,10 +14329,15 @@ async function readQueue() {
 async function saveQueue() {
   queueSaves += 1;
   const put = (queueWriting = queueWriting.then(putQueueDown));
-  if (await inTime(put)) return;
+  if (!queueLost && (await inTime(put))) return;
+  queueLost = true;
+  // At every one: a job's own lines have gone over the last by then.
   sayNote("batch.queueHangs");
   const said = sticky;
-  put.then(() => sticky === said && note(""));
+  put.then(() => {
+    queueLost = false;
+    if (sticky === said) note("");
+  });
 }
 
 async function putQueueDown() {
@@ -15102,12 +15231,14 @@ el("enlist-export").addEventListener("click", async () => {
   const was = line.textContent;
   const slow = setTimeout(() => enlisting === mine && sayWait(), 1000);
   const waiting = t("batch.savingFirst", { name: nameOf(projectPath) });
+  retitleMain();
   try {
     await enlistList(() => enlisting === mine);
   } finally {
     clearTimeout(slow);
     if (enlisting === mine) {
       enlisting = 0;
+      retitleMain();
       // Not left standing over a save that failed, which says so itself.
       if (line.textContent === waiting) line.textContent = was;
     }
@@ -15806,6 +15937,20 @@ function listSettled(calledOff) {
   });
 }
 
+/// `wait`, or nothing once the job is called off. Not `orStopped`: `abort` is
+/// the last run's until the next one starts, and this is before it does.
+async function orCalledOff(wait, calledOff) {
+  let tick;
+  const off = new Promise((r) => {
+    tick = setInterval(() => (batchStopped || calledOff()) && r(), 50);
+  });
+  try {
+    return await Promise.race([wait, off]);
+  } finally {
+    clearInterval(tick);
+  }
+}
+
 /// Walk the queue.
 ///
 /// Every job is attempted. One that fails is recorded as failed and the next
@@ -15946,13 +16091,23 @@ async function walkQueue() {
       // a queue written by hand, or a host taken back out of 環境設定 since --
       // fails, and says which. `addPickedProject` asks when a job is added.
       let doc = null;
+      // Nor waited for past the job's being called off, or for good: a folder
+      // that has stopped answering held the queue at this job, and すべて中止
+      // with it.
+      let came = true;
       try {
-        doc = JSON.parse(await invoke("read_project", { path: job.path }));
+        const asked = invoke("read_project", { path: job.path });
+        came = await orCalledOff(inTime(asked), calledOff);
+        if (came) doc = JSON.parse(await asked);
       } catch {
         doc = null;
       }
       const strange = doc ? unknownShares(doc) : [];
-      if (strange.length) {
+      if (!came) {
+        const off = batchStopped || calledOff();
+        job.state = off ? "skipped" : "error";
+        job.note = t(!off ? "batch.cannotOpen" : batchStopped ? "batch.stoppedHere" : "batch.jobStopped");
+      } else if (strange.length) {
         job.state = "error";
         job.note = t("batch.sharesUnknown", { hosts: strange.join(t("sep")) });
       } else if (!(await loadProject(job.path, doc))) {

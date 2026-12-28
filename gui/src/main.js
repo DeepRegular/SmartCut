@@ -688,6 +688,10 @@ const snapshot = () => ({
 /// for as long as this is set.
 let settling = 0;
 
+/// Whether what is being put down is a detection's answer, which has a step of
+/// its own (`putDetected`).
+let detecting = false;
+
 /// Put a recording's own marks down without writing them into the history.
 async function settle(fn) {
   settling += 1;
@@ -827,7 +831,12 @@ function putDetected(fn) {
     const step = snapshot();
     const sig = editSignature();
     settle(() => {
-      onWalkClock(fn);
+      detecting = true;
+      try {
+        onWalkClock(fn);
+      } finally {
+        detecting = false;
+      }
       if (editSignature() === sig) return;
       past.push(step);
       if (past.length > HISTORY_DEPTH) past.shift();
@@ -867,7 +876,7 @@ function remember(state = snapshot(), hand = null) {
   // away without asking. What a settle puts down itself runs from the answer
   // to a read, never inside an input event.
   const byHand = hand !== null ? hand : !!(window.event && window.event.isTrusted);
-  if (settling && !byHand) return;
+  if (settling && !byHand) return false;
   // An edit made while the row is still coming up -- a cut placed during the
   // walk, which is allowed -- is somebody's work, and the arrival that ends
   // after it must not count it as what the row arrived with.
@@ -891,6 +900,7 @@ function remember(state = snapshot(), hand = null) {
   if (past.length > HISTORY_DEPTH) past.shift();
   undone = [];
   paintHistory();
+  return true;
 }
 
 function paintHistory() {
@@ -1142,19 +1152,37 @@ function paintCards(times, imgs) {
   });
 }
 
+/// `more` among the marks in `list`, one to a frame.
+function withMarks(list, more) {
+  const all = list.concat(more).sort((a, b) => a - b);
+  return all.filter((t, i) => i === 0 || t - all[i - 1] > endHalf());
+}
+
+/// Marks the recording brought, into the steps of the history. See
+/// `addKeyframes`.
+function marksToSteps(put) {
+  for (const step of past.concat(undone)) step.keyframes = withMarks(step.keyframes, put);
+}
+
 /// `focus` is the mark to leave selected. Adding one by hand selects it; a
 /// batch (CM detection) selects nothing, there being no one mark it is about.
 ///
 /// `hand` as in `remember`, for one put down after a wait (`markPress`).
 function addKeyframes(times, focus = null, hand = null) {
-  const all = keyframes.concat(times.filter((t) => isFinite(t)).map(onFrame));
-  all.sort((a, b) => a - b);
-  const next = all.filter((t, i) => i === 0 || t - all[i - 1] > endHalf());
+  const put = times.filter((t) => isFinite(t)).map(onFrame);
+  const next = withMarks(keyframes, put);
   if (focus !== null) focus = onFrame(focus);
   // A mark is not a cut, but it is still something that was done, and 取消
   // steps back through what was done. A press that puts nothing down -- the
   // same frame marked twice -- is not something that was done.
-  if (next.length !== keyframes.length) remember(undefined, hand);
+  //
+  // The recording's own marks -- the disc's chapters, a `.keyframe` over a
+  // share -- can land after a step made by hand while they were on their way,
+  // and that step knows nothing of them: 取消 of an I or a cut made during the
+  // walk took every chapter away with it. Given to the steps as well.
+  // One the hand has put down already is new to the steps before it.
+  const more = next.length !== keyframes.length;
+  if (more ? !remember(undefined, hand) && !detecting : settling && !detecting && !(hand ?? byHand())) marksToSteps(put);
   keyframes = next;
   // The new mark alone, for the reason `afterCutsChanged` gives.
   if (focus !== null && isFinite(focus)) {
@@ -7546,8 +7574,38 @@ function showMore(on) {
     paintDetectCm();
   }
   moreMenu().hidden = !on;
+  placeMore();
   el("more").setAttribute("aria-expanded", String(!!on));
   el("more").classList.toggle("open", !!on);
+}
+
+/// The ≡ menu to the left of its button where it is taller than the room
+/// above it: twenty lines, and hung above the button in a window of the size
+/// this one opens at, the first ones -- the detections -- were cut off by the
+/// top of the editor, which does not scroll that far up.
+function placeMore() {
+  const m = moreMenu();
+  if (m.hidden) return;
+  Object.assign(m.style, { position: "", left: "", right: "", top: "", bottom: "", maxHeight: "", overflowY: "" });
+  const box = m.getBoundingClientRect();
+  // Nor past its left edge, with the button on a line of its own.
+  const inside = document.querySelector(".editor").getBoundingClientRect();
+  if (box.top >= inside.top && box.left >= inside.left) return;
+  const btn = el("more").getBoundingClientRect();
+  const room = window.innerHeight;
+  // On the other side where only that one has the width: the button stays in
+  // sight, which is what puts the menu away again.
+  const left = btn.left - 4 - box.width;
+  const right = btn.right + 4;
+  Object.assign(m.style, {
+    position: "fixed",
+    left: `${left < 6 && right + box.width <= window.innerWidth - 6 ? right : Math.max(6, left)}px`,
+    right: "auto",
+    top: `${Math.max(6, Math.min(btn.bottom, room - 6) - box.height)}px`,
+    bottom: "auto",
+    maxHeight: `${room - 12}px`,
+    overflowY: "auto",
+  });
 }
 
 el("more").addEventListener("click", (ev) => {
@@ -7846,14 +7904,17 @@ function onBounds(cuts, own) {
 /// opening the recording again should find it as it was left. Whether that
 /// happens when a keyframe list is sitting there too is 環境設定.
 async function loadSidecarTrim() {
-  return (await readTrimFile(markPath("trim"))) === true;
+  return (await readTrimFile(markPath("trim"), true)) === true;
 }
 
 /// An AviSynth Trim line, wherever it is, onto the timeline.
 ///
 /// True when it cut, false when there was nothing in it to cut by, `null`
 /// where it could not be read.
-async function readTrimFile(path) {
+///
+/// `own` for the line the recording came with, read on the way in: it goes
+/// under what was done by hand while it was being read. See `lineArrives`.
+async function readTrimFile(path, own = false) {
   const gen = openGen;
   let body;
   try {
@@ -7863,6 +7924,9 @@ async function readTrimFile(path) {
     el("status").textContent = tr("trim.readFailed", { e });
     return null;
   }
+  // A ✂ still asking the stage where it ends drops itself where the cuts have
+  // changed under it (`exactEnd`): this one goes in after it.
+  if (own && body && cutAsking()) await cutsLanded();
   // A cut for the recording before the one now up; see `readKeyframeFile`.
   if (gen !== openGen) return null;
   if (body === null || body === undefined) return false;
@@ -7874,11 +7938,56 @@ async function readTrimFile(path) {
   // And on the ends of the playlist's cuts whatever the visit (`unplayedCuts`):
   // a line written with them in it and read back by hand on a later visit,
   // where `partCuts` is empty, came back up to half a frame off them too.
-  const own = partCuts.concat(unplayedCuts);
-  const read = own.length ? onBounds(out, own) : out;
-  if (out.length) onWalkClock(() => applyCuts(partCuts.length ? normalise(read.concat(partCuts)) : read));
+  // Of any cut there already, where the line goes under them (`own`).
+  const came = partCuts.concat(unplayedCuts, own ? cuts : []);
+  const read = came.length ? onBounds(out, came) : out;
+  const line = partCuts.length ? normalise(read.concat(partCuts)) : read;
+  if (out.length) onWalkClock(() => (own ? lineArrives(line) : applyCuts(line)));
   el("status").textContent = tr("trim.read", { n: out.length, file: leaf(path) });
   return true;
+}
+
+/// The Trim line the recording came with, under what was done by hand while
+/// it was being read, on this visit or on one left before it was in.
+///
+/// Put in place of the cuts, as one read from the menu is, it took a cut made
+/// in that wait away; and the steps of the history from that wait held a
+/// timeline without the line, so that 取消 gave back all it cuts. IN, OUT and
+/// the playhead stay on their pictures, as in `applyPlays`.
+///
+/// Every cut the row has stays, whoever made it: what a disc's playlist
+/// leaves out and what a division cut away are among them, and on a visit
+/// after one left early nothing but the row's own cuts still says so
+/// (`partCuts` is a first visit's).
+function lineArrives(line) {
+  const merged = (list) => normalise(line.concat(list));
+  const live = selGone ? null : selEnds({ selA, selB });
+  const at = playhead;
+  const had = keyframes.slice();
+  const steps = past.concat(undone).map((step) => ({ step, e: onCuts(step.cuts, () => selEnds(step)) }));
+  applyCuts(merged(cuts));
+  if (live) {
+    const s = selOnto(live);
+    selA = s.gone ? 0 : s.a;
+    selB = s.gone ? outDur : s.b;
+    selGone = s.gone;
+  }
+  playhead = outToSrc(clamp(srcToOutSeam(at), 0, lastStop()));
+  // And the marks at the line's own joins, one of which can be inside a cut
+  // made by hand: back in sight once 取消 has taken that cut back.
+  const joins = onCuts(line, () => joinTimes().filter((t) => !playsJoin(t)));
+  keyframes = withMarks(keyframes, joins);
+  marksToSteps(keyframes.filter((t) => !had.includes(t)));
+  for (const { step, e } of steps) {
+    step.cuts = merged(step.cuts);
+    const s = onCuts(step.cuts, () => selOnto(e));
+    step.selA = s.a;
+    step.selB = s.b;
+    if (s.gone) step.selGone = true;
+  }
+  renderKeyframes();
+  updateReadouts();
+  draw();
 }
 
 /// The mark files beside the recording, if there are any.
@@ -7962,9 +8071,13 @@ async function recountEarly(before) {
     selGone,
     selA,
     selB,
+    steps: past.concat(undone).map((step) => ({ step, was: { ...step } })),
   };
   const shown = src;
   let reset = null;
+  // IN and OUT set by hand on a row that came up with nothing selected: kept
+  // on their pictures.
+  const chosen = before.selGone && !selGone ? selEnds({ selA, selB }) : null;
   await settle(async () => {
     // As `pointsArrived` moves what it finds: a cut to the old end runs to
     // the end the walk found.
@@ -7978,12 +8091,35 @@ async function recountEarly(before) {
     keyframes = keys.filter((t, i) => i === 0 || t - keys[i - 1] > endHalf());
     activeKey = before.activeKey === null ? null : onFrame(before.activeKey);
     pickedKeys = [];
+    // And the steps made in between, which hold what the file put down
+    // (`addKeyframes`, `lineArrives`): theirs is what this puts back, and
+    // what a step has beyond the file's stays -- nothing kept or marked is
+    // changed by hand now (`touched`), but a cut taken back is still there
+    // for やり直し.
+    for (const step of past.concat(undone)) {
+      const e = onCuts(step.cuts, () => selEnds(step));
+      step.cuts = normalise(cuts.concat(cutsBeyond(step.cuts, held.cuts)));
+      const more = step.keyframes.filter((t) => !held.keyframes.some((h) => Math.abs(h - t) <= endHalf()));
+      step.keyframes = withMarks(keyframes, more);
+      const s = onCuts(step.cuts, () => selOnto(e));
+      step.selA = s.a;
+      step.selB = s.b;
+      if (s.gone) step.selGone = true;
+    }
     rebuildTimeline();
     selGone = before.selGone;
     selA = Math.min(before.selA, outDur);
     selB = before.selB >= before.outDur - 1e-9 ? outDur : Math.min(before.selB, outDur);
+    if (chosen) {
+      const s = selOnto(chosen);
+      if (!s.gone) {
+        selA = s.a;
+        selB = s.b;
+        selGone = false;
+      }
+    }
     reset = editSignature();
-    if (kind === "trim") await readTrimFile(markPath("trim"));
+    if (kind === "trim") await readTrimFile(markPath("trim"), true);
     else await readKeyframeFile(markPath("keyframe"));
   });
   if (gen !== openGen) {
@@ -7994,6 +8130,7 @@ async function recountEarly(before) {
       keyframes = held.keyframes;
       activeKey = held.activeKey;
       pickedKeys = held.pickedKeys;
+      for (const { step, was } of held.steps) Object.assign(step, was);
       rebuildTimeline();
       selGone = held.selGone;
       selA = held.selA;
@@ -8542,6 +8679,7 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     // past the end and dropped, a Trim line cut nothing -- and as `early`
     // they were not read again after it, so the row came up without them.
     const early = filesDue && src.points.length === 0 && src.head !== null && src.duration > 0;
+    const moves = playheadMoves;
     let marks = false;
     // What the timeline held before the files were read, and the head they
     // were counted from, for the one case the walk answers differently: see
@@ -8588,13 +8726,18 @@ async function openPath(picked, saved, side, name, chapters, dropPids, detected,
     for (const said of late) if (said.id === editId) takeFlatFound(said);
     paintDetectCm();
     paintDetectFlat();
-    await showFrame(!first ? saved.playhead : 0);
+    // Not back to where the row opens from a place the playhead was moved to
+    // while the files were read: a share taking its time over a `.keyframe`,
+    // the editor jumped to the start under the hand.
+    const still = playheadMoves === moves;
+    if (still) await showFrame(!first ? saved.playhead : 0);
+    else await showFrame(playhead, true);
     if (overtaken()) return;
     // Where the row put the playhead, which is on the walk's clock as its
     // cuts are: not moved when the walk lands unless a hand moved it -- and
     // then the one saved rather than its image, which the outline's end (a
     // dropped copy sooner) can have clamped.
-    if (rawKept) {
+    if (rawKept && still) {
       rawKept.at = playhead;
       rawKept.was = !first && Number.isFinite(saved.playhead) ? saved.playhead : playhead;
     }
@@ -10293,8 +10436,11 @@ const selEnds = (s) => ({
 function selOnto(e) {
   const a = e.a === null ? 0 : clamp(srcToOutSeam(e.a), 0, outDur);
   if (e.b === null) return { a, b: outDur, gone: false };
-  const b = clamp(srcToOutSeam(e.b + frame()) - frame(), 0, outDur);
-  return b < a - 1e-9 ? { a, b: a, gone: true } : { a, b, gone: false };
+  const end = srcToOutSeam(e.b + frame()) - frame();
+  const b = clamp(end, 0, outDur);
+  // Inside a cut at the head the end falls before the timeline's start, and
+  // held to it the selection was the first picture kept.
+  return b < a - 1e-9 || end < -frame() / 2 ? { a, b: a, gone: true } : { a, b, gone: false };
 }
 
 /// The cuts a disc title's row arrived with, for `applyPlays` to count the
@@ -11163,6 +11309,7 @@ function relayout() {
   // and a narrower window holds fewer cells, so it wants a fresh reel too
   holdReel();
   scheduleStrip();
+  placeMore();
 }
 
 /// Everything this session has done to the recording, in source time.

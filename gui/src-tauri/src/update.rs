@@ -1284,6 +1284,7 @@ fn aside(staging: &Path) -> PathBuf {
 fn swap_folder(root: &Path, new: &Path) -> Result<(), String> {
     let staging = root.parent().ok_or("no parent")?.join(".smartcut-update");
     let old = aside(&staging);
+    open_as(root, new);
     if exchange(root, new) {
         // One step: there is no moment with nothing in `root`'s name. The old
         // folder is now where the new one was.
@@ -1305,6 +1306,64 @@ fn swap_folder(root: &Path, new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(staging.join(NEW_VERSION));
     Ok(())
 }
+
+/// `new` given the group and the permissions `root` has. The archive's own let
+/// everybody read, and a folder the user had closed to others (`0700`), with
+/// their recordings and projects in it, was open to them after an update.
+/// Where the group cannot be given -- one the user is not in -- the one it
+/// has gets no more than everybody does. Left as unpacked where `root` is
+/// read-only: that one is not swapped, and `new` has to stay removable.
+#[cfg(unix)]
+fn open_as(root: &Path, new: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (Ok(was), Ok(is)) = (std::fs::metadata(root), std::fs::metadata(new)) else { return };
+    let mode = was.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        return;
+    }
+    let given = was.gid() == is.gid() || std::os::unix::fs::chown(new, None, Some(was.gid())).is_ok();
+    let mode = if given && acl_as(root, new) {
+        mode
+    } else {
+        (mode & 0o1707) | ((mode & 0o007) << 3)
+    };
+    let _ = std::fs::set_permissions(new, std::fs::Permissions::from_mode(mode));
+}
+
+/// `new` given the access list `root` has, if any (`setfacl`): with one, the
+/// group's bits of the mode are the most anybody in the list has, and set on a
+/// folder without it they were the group's own. `false` where it has one that
+/// cannot be given.
+#[cfg(target_os = "linux")]
+fn acl_as(root: &Path, new: &Path) -> bool {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize) -> isize;
+        fn setxattr(path: *const c_char, name: *const c_char, value: *const c_void, size: usize, flags: c_int) -> c_int;
+    }
+    const ERANGE: i32 = 34;
+    let at = |p: &Path| CString::new(p.as_os_str().as_bytes());
+    let (Ok(from), Ok(to)) = (at(root), at(new)) else { return false };
+    let mut list = [0u8; 4096];
+    [c"system.posix_acl_access", c"system.posix_acl_default"].iter().all(|name| {
+        // SAFETY: NUL-terminated paths and names, and `list` with its own size.
+        let n = unsafe { getxattr(from.as_ptr(), name.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+        if n < 0 {
+            return std::io::Error::last_os_error().raw_os_error() != Some(ERANGE);
+        }
+        // SAFETY: as above; the call before wrote `n` bytes of `list`.
+        unsafe { setxattr(to.as_ptr(), name.as_ptr(), list.as_ptr().cast(), n as usize, 0) == 0 }
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn acl_as(_: &Path, _: &Path) -> bool {
+    true
+}
+
+#[cfg(not(unix))]
+fn open_as(_: &Path, _: &Path) {}
 
 /// The names at the top of the tar.gz's folder, in every release so far: the
 /// release's, never the user's. A release that adds a name at the top adds it
@@ -1708,7 +1767,48 @@ mod tests {
         std::fs::write(root.join("mine.ts"), "cut").unwrap();
         std::fs::create_dir_all(root.join("projects")).unwrap();
         std::fs::write(root.join("projects/a.scproj"), "{}").unwrap();
+        // Closed to others by the user, and so afterwards.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            set(&new, 0o755);
+            set(&root, 0o555);
+            open_as(&root, &new);
+            assert_eq!(mode(&new), 0o755);
+            // Its group too, another of the user's, with what goes with one.
+            use std::os::unix::fs::MetadataExt;
+            let gid = |p: &Path| std::fs::metadata(p).unwrap().gid();
+            let own = gid(&root);
+            let groups = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let others = groups.lines().find_map(|l| l.strip_prefix("Groups:")).unwrap_or("");
+            if let Some(other) = others.split_whitespace().filter_map(|g| g.parse().ok()).find(|g| *g != own) {
+                std::os::unix::fs::chown(&root, None, Some(other)).unwrap();
+                set(&root, 0o2750);
+                open_as(&root, &new);
+                assert_eq!((gid(&new), mode(&new)), (other, 0o2750));
+                std::os::unix::fs::chown(&root, None, Some(own)).unwrap();
+            }
+            // An access list: the group's own bits are not the mode's there.
+            set(&root, 0o700);
+            let acl = |args: &[&str], p: &Path| {
+                std::process::Command::new(args[0]).args(&args[1..]).arg(p).output().ok().filter(|o| o.status.success())
+            };
+            if acl(&["setfacl", "-m", "u:65534:rwx"], &root).is_some() {
+                open_as(&root, &new);
+                let list = |p| acl(&["getfacl", "-cpn"], p).map(|o| o.stdout);
+                assert_eq!(list(&new), list(&root));
+                assert!(acl(&["setfacl", "-b"], &root).is_some() && acl(&["setfacl", "-b"], &new).is_some());
+            }
+            set(&root, 0o700);
+        }
         swap_folder(&root, &new).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o7777, 0o700);
+        }
         assert_eq!(std::fs::read_to_string(root.join("v")).unwrap(), "new");
         // What the user kept in the folder comes along; nothing of the old
         // release does.

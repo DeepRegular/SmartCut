@@ -201,20 +201,20 @@ is which of the four shapes each is nearest. No other codec's headers are rewrit
 and a header that cannot be is said in a `note:` and left as the recording states
 it.
 
-### Dolby Vision is in the pictures, and cannot be written back
+### Dolby Vision is in the pictures, and cannot always be written back
 
 In a Dolby Vision recording the colour is decided by an RPU on every picture,
 in a NAL type nothing else uses; the sequence header describes the base layer
 at most, and in some recordings says nothing about colour at all. Copied
 pictures keep their RPUs, and a range whose ends fall on entry points comes
 through with every one intact, in `.ts`, `.mp4` and `.mkv` alike. A re-encoded
-picture has none: libx265 will write RPUs, but only for the profiles libavcodec
-can configure it for, and only when the pictures handed to it carry Dolby
-Vision metadata of that profile. What then becomes of the Dolby Vision is
-below.
+picture gets one from libx265, which writes RPUs only for the profiles
+libavcodec can configure it for, and only when the pictures handed to it carry
+Dolby Vision metadata of that profile. Profiles 5, 8.1 and 8.4 pass, and there
+every picture of the output has its own RPU, the seams included.
 
-So the attempt is made once, up front, by opening an encoder and seeing
-whether it takes. Where it does not — the profile 4 recording measured here is
+The attempt is made once, up front, by opening an encoder and seeing whether it
+takes. Where it does not — the profile 4 recording measured here is
 refused outright — the cut says so, and what happens next depends on what is
 underneath the Dolby Vision. The record's `dv_bl_signal_compatibility_id`
 says what the base layer is on its own: HDR10, SDR or HLG, or, at 0, nothing a

@@ -272,5 +272,100 @@ over "a cut wholly inside one" --cut 3.5-3.8 $((HOLED+1)) "$(awk -v r="$RUN" 'BE
 over "--keep opening inside one" --keep 3.369367-7 83 3.64
 over "the same, its sound whole" --keep 3.369367-7 83 3.64 hole.ts
 
+# A clip split between two pictures: the second edit opens inside a picture,
+# which libavformat stamps ahead of the last one of the first. Written so, the
+# times went back once, and everything after the joint was shown out of place.
+if [ ! -f "$FX/split.mov" ]; then
+  ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=320x240:rate=25:duration=5" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=5" \
+    -c:v libx264 -preset veryfast -g 250 -bf 2 -video_track_timescale 12800 -c:a aac "$FX/whole.mov"
+  python3 - "$FX/whole.mov" "$FX/split.mov" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+u32 = lambda o: struct.unpack('>I', d[o:o + 4])[0]
+def kids(at, kind):
+    o, end, found = at + 8, at + u32(at), []
+    while o < end:
+        if d[o + 4:o + 8] == kind: found.append(o)
+        o += u32(o)
+    return found
+o = 0
+while d[o + 4:o + 8] != b'moov': o += u32(o) or len(d)  # moov is last: no offset moves
+moov, edits = o, [(0.64, 2.126), (1.7, 4.6)]
+scale = u32(kids(moov, b'mvhd')[0] + 20)
+for trak in reversed(kids(moov, b'trak')):
+    clock = u32(kids(kids(trak, b'mdia')[0], b'mdhd')[0] + 20)
+    old = kids(trak, b'edts'); at = old[0] if old else trak + 8 + u32(trak + 8)
+    size = u32(at) if old else 0
+    first = max(0, struct.unpack('>i', d[at + 28:at + 32])[0]) if old else 0
+    body = b''.join(struct.pack('>IiI', round((b - a) * scale), first + round(a * clock), 1 << 16) for a, b in edits)
+    new = struct.pack('>I4sI4sII', 24 + len(body), b'edts', 16 + len(body), b'elst', 0, len(edits)) + body
+    d[at:at + size] = new
+    for box in (moov, trak): d[box:box + 4] = struct.pack('>I', u32(box) + len(new) - size)
+open(sys.argv[2], 'wb').write(d)
+PY
+fi
+for ext in mp4 mov mkv ts; do
+  name="a clip split inside a picture, .$ext"; made="$OUT/split.$ext"
+  if ! err=$("$CUT" "$FX/split.mov" --keep 0.5-99 -o "$made" 2>&1); then
+    bad "$name" "$(printf '%s' "$err" | tail -1)"; continue
+  fi
+  # As FFmpeg shows them: count, times that do not go on, widest gap.
+  got=$(ffmpeg -nostdin -hide_banner -copyts -i "$made" -map 0:v:0 -vf showinfo -fps_mode passthrough -f null - 2>&1 |
+        grep -o ' pts_time:[0-9.-]*' | cut -d: -f2 |
+        awk 'NR>1{ if($1<=p) b++; if($1-p>w) w=$1-p } {p=$1} END{printf "%d %d %d", NR, b, w*1000+0.5}')
+  set -- $got
+  if [ "$1" -gt 90 ] && [ "$2" = 0 ] && [ "$3" -le 45 ]; then ok "$name" "$1 pictures, widest gap ${3}ms"
+  else bad "$name" "$1 pictures, $2 going back, widest gap ${3}ms"; fi
+done
+
+# **A recording that mostly stands still, coded in key pictures alone or in
+# open GOPs.** Its average frame is several of the pictures that come while
+# something moves. Within half of one lay the key picture before the entry
+# point, and the copy began there, a picture early and late against its sound;
+# within a quarter of one lay an open GOP's last leading picture, which went in
+# as well and put the ones after it on the wrong instants.
+echo "mostly still: every picture a key, and open GOPs"
+still() {  # file, pictures a second, seconds held every 50, encoder options
+  [ -f "$FX/$1" ] || ffmpeg -nostdin -hide_banner -loglevel error -y \
+    -f lavfi -i testsrc2=s=320x180:r=30:d=10 -frames:v 240 \
+    -vf "settb=1/30000,setpts='(N/$2+$3*floor(N/50))*30000'" \
+    -fps_mode passthrough -enc_time_base 1/30000 -video_track_timescale 30000 "${@:4}" "$FX/$1"
+}
+still keys.mov 30 3 -c:v mjpeg -q:v 4
+still keys.mp4 30 3 -c:v libx264 -preset veryfast -g 1 -pix_fmt yuv420p
+still open60.mp4 60 4 -c:v libx264 -preset veryfast -g 20 -bf 2 -x264-params open-gop=1:scenecut=0 -pix_fmt yuv420p
+[ -f "$FX/keys.mkv" ] || ffmpeg -nostdin -hide_banner -loglevel error -y -i "$FX/keys.mov" -c copy "$FX/keys.mkv"
+# Bounds between two pictures, so that no rounding decides.
+for job in "keys.mov 0.29 99 mov" "keys.mov 0.29 99 mkv" "keys.mp4 0.29 99 mp4" "keys.mkv 0.29 99 mkv" \
+           "keys.mp4 0.39 3.19 ts" "open60.mp4 0.59 14.01 mp4" "open60.mp4 0.59 14.01 mkv"; do
+  set -- $job
+  name="$1 from $2, .$4"; made="$OUT/still.$4"; rm -f "$made"
+  want=$(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$FX/$1" |
+         awk -F, -v a="$2" -v b="$3" '$1>=a && $1<b' | wc -l)
+  said=$("$CUT" "$FX/$1" --keep "$2-$3" -o "$made" --verify 2>&1); rc=$?
+  got=$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$made" 2>/dev/null | tr -d ',\r' | head -1)
+  if [ "$rc" = 0 ] && [ "$got" = "$want" ] && ! grep -q "MISMATCH" <<<"$said"; then ok "$name" "$got pictures, the source's"
+  else bad "$name" "${got:-no} pictures for $want: $(grep -m1 'MISMATCH\|^Error' <<<"$said")"; fi
+done
+
+# A recording of key pictures only whose last one has no length of its own is as
+# long as that picture's time, cut to a microsecond: a copy to the end stopped
+# at that picture, or took it, by how the time happened to round.
+for step in "N/60+4*floor(N/50)" "N/30+9*floor(N/50)" "N/60+3.7*floor(N/37)"; do
+  for ext in mov mp4; do
+    ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=160x120:r=30:d=8 -vf "settb=1/60000,setpts='($step)*60000'" \
+      -fps_mode passthrough -enc_time_base 1/60000 -video_track_timescale 60000 \
+      -c:v libx264 -preset ultrafast -g 1 "$OUT/keys.$ext"
+    rm -f "$OUT/keys.cut.$ext"
+    "$CUT" "$OUT/keys.$ext" --keep 0-999 -o "$OUT/keys.cut.$ext" >/dev/null 2>&1
+    want=$(ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets -of csv=p=0 "$OUT/keys.$ext")
+    got=$(ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets -of csv=p=0 "$OUT/keys.cut.$ext" 2>/dev/null)
+    if [ -n "$got" ] && [ "$got" = "$want" ]; then ok "last of all keys, .$ext" "$got pictures"
+    else bad "last of all keys, .$ext" "${got:-no} pictures of $want"; fi
+  done
+done
+
 echo "=== $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

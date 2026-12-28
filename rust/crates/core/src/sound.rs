@@ -566,7 +566,18 @@ fn run(
         "mov" => matches!(declared, ff::codec::Id::FLAC | ff::codec::Id::OPUS),
         _ => false,
     };
-    if holds == 0 || no_place {
+    // AAC with no header on its frames, in a `.wav`: the frames written one
+    // against the next with nothing to say where each begins, as in a Wave64
+    // (see [`unreadable_in`]). Asked for by name it was reported as written,
+    // and FFmpeg could not decode one frame of it. A broadcast's own frames
+    // carry their headers, and are read back.
+    let bare = octx.format().name() == "wav"
+        && declared == ff::codec::Id::AAC
+        && match setup.mode {
+            AudioMode::Reencode => setup.frame_as.is_none(),
+            _ => setup.source_framing.is_none(),
+        };
+    if holds == 0 || no_place || bare {
         // Signed eight bit samples are the one PCM a Matroska file turns
         // away, and the same samples at 24 bit are not.
         let wide = if declared == ff::codec::Id::PCM_S8 && octx.format().name() == "matroska" {
@@ -574,7 +585,7 @@ fn run(
         } else {
             ""
         };
-        if unreadable_in(octx.format().name(), declared) {
+        if bare || unreadable_in(octx.format().name(), declared) {
             return Err(anyhow!(
                 "{output}: {declared:?} sound written into a .{} cannot be read back. Name the \
                  file {} or .mka, which keep it as it is, or write it as linear PCM with \
@@ -584,7 +595,10 @@ fn run(
                     ff::codec::Id::FLAC => ".flac",
                     ff::codec::Id::AAC => ".m4a",
                     ff::codec::Id::VORBIS => ".ogg",
-                    _ => ".opus",
+                    ff::codec::Id::SPEEX => ".spx",
+                    ff::codec::Id::WMAV1 | ff::codec::Id::WMAV2 => ".wma",
+                    ff::codec::Id::OPUS => ".opus",
+                    _ => ".wav",
                 }
             ));
         }
@@ -956,7 +970,10 @@ fn run(
     // Written once the track's shape is settled (above), by its number.
     let file_shape = settled.or(if mends { crate::adts::channel_config(setup.info.channels) } else { None });
     crate::cut::open_file(&mut octx, output)?;
-    octx.write_header_with(muxer_opts)?;
+    // The few pairs a muxer turns away only here (ADPCM in an `.avi`, FLAC in
+    // an `.ismv`) said "Invalid argument" and nothing of which file or sound.
+    octx.write_header_with(muxer_opts)
+        .map_err(|e| anyhow!("{output} cannot be written with {:?} sound ({e}). Name the file .mka or .wav", setup.target))?;
     let out_tb = f64::from(
         octx.stream(0)
             .ok_or_else(|| anyhow!("no output stream"))?
@@ -1476,6 +1493,7 @@ fn on_its_pictures(
     };
     let (from, _) = crate::cut::sound_span(src, head, afresh);
     let (_, to) = crate::cut::sound_span(src, tail, afresh);
+    let in_cut = (from, to);
     let slack = crate::cut::on_a_picture_slack(&src.video);
     let least = src.video.least_gap();
     let moved = |was: f64, now: f64| {
@@ -1506,6 +1524,32 @@ fn on_its_pictures(
     // inside a held picture were 0.3 s longer than the cut's.
     let fd = src.video.frame_duration();
     let seam = src.joins.iter().any(|s| s.ends.min(s.time) - 2.25 * fd < b && b < s.time + 2.0 * fd);
+    // **On a clock of whole pictures (an .avi's), both on the pictures they
+    // are nearest.** A bound counts as a picture's within `slack`, 12 ms at
+    // 25p there, and was kept as typed, or as the plan's bound two ticks
+    // ahead of the picture, beside an end moved to a picture's own instant:
+    // every range typed in seconds came out up to that much too short or too
+    // long, and it added up, twenty of them 47 ms off the cut and a dozen of
+    // one with a picture dropped 104 ms. An end typed 11 ms into a picture,
+    // which the plan leaves out, had that picture's whole length counted here.
+    // The bounds the editor sends are all ahead by the same, and stay as they
+    // are.
+    let coarse = 3.0 * src.video.time_base >= fd && !afresh && !seam && !crate::cut::comes_as_stills(&src.video);
+    let on = |t: f64| crate::plan::picture_after(src, t - slack, 0.0).filter(|p| (p - t).abs() <= slack);
+    let sent = |t: f64| on(t).is_some_and(|p| (p - t).abs() < 1e-6);
+    let head = a <= first + slack;
+    let typed = coarse && !((head || sent(a)) && sent(b));
+    let settled = |from: f64, to: f64| {
+        if !typed {
+            return (from, to);
+        }
+        let own = |t: f64, asked: f64, cut: f64| {
+            let t = if (cut - asked).abs() <= slack { cut } else { t };
+            on(t).map_or(t, |p| p + fd / 6.0)
+        };
+        let (from, to) = (if head { from } else { own(from, a, in_cut.0) }, own(to, b, in_cut.1));
+        if to > from { (from, to) } else { range }
+    };
     if src.video.variable_rate && !afresh && !seam && to >= b && !crate::cut::comes_as_stills(&src.video) {
         // The two answer with a bound, two ticks ahead of the picture on a
         // coarse clock, as [`crate::cut::sound_span`] has it.
@@ -1516,10 +1560,10 @@ fn on_its_pictures(
             .flatten()
             .map(|s| s + ahead);
         let next = crate::plan::picture_after(src, b, slack).map(|p| p + ahead);
-        return (from, last_shown_to(shown, b, tail.t_out, fd, next));
+        return settled(from, last_shown_to(shown, b, tail.t_out, fd, next));
     }
     let to = if moved(b, to) && to > from && !crate::cut::coded_length_unbounded(&src.video) { to } else { b };
-    (from, to)
+    settled(from, to)
 }
 
 /// Where the cut with pictures puts the next range after one from `a` that
@@ -2491,7 +2535,15 @@ fn take_range(
         // from the head too**, though [`primed_from`] has moved its start
         // there, most of a second in on a broadcast: there is no picture
         // before it for a seek to land on.
-        let lead = if track.codec == "flac" && ictx.format().name() == "ogg" { 2.0 } else { 0.5 };
+        //
+        // **And for MP3 that is decoded, what its frames point back over on
+        // top of the half second.** See [`crate::mp3_seam::run_in`].
+        let run_in = match recoder {
+            Some(_) => crate::mp3_seam::run_in(&track.codec, track.sample_rate),
+            None => 0.0,
+        };
+        let lead = if track.codec == "flac" && ictx.format().name() == "ogg" { 2.0 } else { 0.5 + run_in };
+        let lead = lead + crate::audio::settling(&ictx, &track.codec, track.bit_rate);
         let slack = crate::cut::on_a_picture_slack(&src.video);
         let at_head = src.points.first().is_some_and(|p| range.0 <= p.time + slack);
         let landing = if at_head { 0.0 } else { (range.0 - lead).max(0.0) };
@@ -2840,7 +2892,10 @@ fn take_range(
                 // that ends where it begins, and the opening of every range was
                 // left out -- a whole second of WavPack in a short .mkv. The
                 // window trims what is early.
-                if whole <= 0.0 || t + 2.0 * whole > range.0 {
+                //
+                // Of MP3 as many frames more as one can point back over, as
+                // `take_audio` in [`crate::cut`] takes them.
+                if whole <= 0.0 || t + 2.0 * whole + run_in > range.0 {
                     if t < range.1 {
                         fed_to = Some(t + whole.max(0.0));
                     }
@@ -3822,7 +3877,7 @@ impl Gap {
         };
         let silent = made
             .entry(shape)
-            .or_insert_with(|| silent_frame(id, shape.0, shape.1, bit_rate, keep))
+            .or_insert_with(|| silent_frame(id, shape.0, shape.1, bit_rate, keep, next.get(3).copied()))
             .clone();
         let Some((payload, secs)) = silent else { return Ok(None) };
         let count = (hole / secs).round() as usize;
@@ -4011,7 +4066,7 @@ impl LateStart {
             return Some((vec![if channels == 1 { 0xF8 } else { 0xFC }, 0xFF, 0xFE], 0.02));
         }
         if self.id != Id::AAC {
-            return silent_frame(self.id, channels, rate, self.bit_rate, self.keep);
+            return silent_frame(self.id, channels, rate, self.bit_rate, self.keep, next.get(3).copied());
         }
         let adts = if self.adts {
             let mut header = crate::adts::AdtsFormat::parse(next).filter(|f| f.profile == 1)?;
@@ -4024,7 +4079,7 @@ impl LateStart {
             Some(f) => (aac_channels(f.channel_config)?, *AAC_RATES.get(usize::from(f.sampling_index))?),
             None => self.raw?,
         };
-        let (bytes, long) = silent_frame(self.id, channels, rate, self.bit_rate, None)?;
+        let (bytes, long) = silent_frame(self.id, channels, rate, self.bit_rate, None, None)?;
         // HE-AAC its container does not say is: frames twice as long.
         if secs > long * 1.5 && secs < long * 2.5 {
             return None;
@@ -4117,12 +4172,18 @@ impl LateStart {
 /// `channel_config` names, whatever `keep` says: three channels opened as
 /// the 2.1 the count defaults to were coded with a program config element
 /// of their own, under a header that said 3/0, and did not decode.
+///
+/// `theirs`: the fourth byte of the recording's MP3 frame it stands before,
+/// whose bits it takes. FFmpeg's readers left out a bare .mp3's first frame
+/// where that was one of ours saying otherwise, and the sound ran a frame
+/// early: see [`crate::mp3_seam::says_as`].
 fn silent_frame(
     id: ff::codec::Id,
     channels: u16,
     rate: u32,
     bit_rate: usize,
     keep: Option<ff::channel_layout::ChannelLayout>,
+    theirs: Option<u8>,
 ) -> Option<Silent> {
     use ff::channel_layout::ChannelLayout;
     let codec = ff::encoder::find(id)?;
@@ -4160,6 +4221,9 @@ fn silent_frame(
         // Each frame on its own, owing nothing to the frames before it.
         if id == ff::codec::Id::MP3 {
             opts.set("reservoir", "0");
+            if theirs.is_some_and(|t| !crate::mp3_seam::joint(t)) {
+                opts.set("joint_stereo", "0");
+            }
         }
         enc.open_as_with(codec, opts).ok()
     };
@@ -4201,6 +4265,9 @@ fn silent_frame(
             crate::audio::hush_mp3_spare(&mut bytes);
             // And as many of them as that frame may point back over.
             crate::audio::room_after_mp3(&mut bytes);
+            if let Some(theirs) = theirs {
+                crate::mp3_seam::says_as(&mut bytes, theirs);
+            }
         }
         (bytes, size as f64 / f64::from(rate))
     })
@@ -4806,6 +4873,7 @@ fn write_copied(
     }) else {
         return Ok(());
     };
+    let packet = crate::cut::opus_for_a_ts(octx, packet);
     // What it was, for [`opened`]; copied only while the element is owed,
     // the muxer taking the packet's own bytes.
     let data = OPENING_PCE.with(|p| p.borrow().is_some()).then(|| packet.data().unwrap_or(&[]).to_vec());
@@ -4887,7 +4955,7 @@ fn write_encoded(
         packet.set_duration((secs / clock.tb).round() as i64);
     }
     packet.set_position(-1);
-    let packet = opening(packet);
+    let packet = crate::cut::opus_for_a_ts(octx, opening(packet));
     // What it was, for [`opened`]; copied only while the element is owed,
     // the muxer taking the packet's own bytes.
     let data = OPENING_PCE.with(|p| p.borrow().is_some()).then(|| packet.data().unwrap_or(&[]).to_vec());
@@ -4967,12 +5035,15 @@ fn answer(fmt: *const ff::ffi::AVOutputFormat, name: &str, id: ff::codec::Id) ->
 ///
 /// And AAC in a Wave64 is raw frames with nothing between them to say where
 /// each begins: four seconds were written and one could be decoded. Vorbis has
-/// no place there for its headers either, and not one of its packets could.
+/// no place there for its headers either, and not one of its packets could;
+/// Speex lost all but the first second of five. A `.nut` drops the block
+/// length that WMA and the ADPCM of an `.avi` cannot be decoded without.
 fn unreadable_in(name: &str, id: ff::codec::Id) -> bool {
     use ff::codec::Id;
     match name {
         "caf" => matches!(id, Id::OPUS | Id::FLAC | Id::AAC),
-        "w64" => matches!(id, Id::AAC | Id::VORBIS),
+        "w64" => matches!(id, Id::AAC | Id::VORBIS | Id::SPEEX),
+        "nut" => matches!(id, Id::WMAV1 | Id::WMAV2 | Id::ADPCM_IMA_WAV | Id::ADPCM_MS),
         _ => false,
     }
 }
@@ -5041,6 +5112,7 @@ mod tests {
         for id in [Id::OPUS, Id::FLAC] {
             assert!(!super::file_holds("x.caf", id) && super::file_holds("x.mka", id));
         }
+        assert!(!super::file_holds("x.nut", Id::WMAV2) && super::file_holds("x.nut", Id::AC3));
         assert!(super::file_holds("x.caf", Id::AC3) && super::file_holds("x.caf", Id::PCM_S16BE));
         assert!(!super::file_holds("x.w64", Id::VORBIS) && super::file_holds("x.w64", Id::AC3));
         for name in ["x.aac", "x.m4a", "x.mp4", "x.mka"] {
@@ -5079,7 +5151,7 @@ mod tests {
         use ffmpeg_next::codec::{context::Context, Id};
         crate::init().unwrap();
         for (channels, config) in [(1u16, 1u8), (2, 2), (3, 3), (6, 6)] {
-            let (raw, _) = silent_frame(Id::AAC, channels, 48_000, 0, None).unwrap();
+            let (raw, _) = silent_frame(Id::AAC, channels, 48_000, 0, None, None).unwrap();
             let format = crate::adts::AdtsFormat {
                 mpeg2: true,
                 profile: 1,
@@ -5468,7 +5540,7 @@ mod tests {
             (Id::AC3, 6, 48_000, 1536),
             (Id::MP2, 2, 48_000, 1152),
         ] {
-            let (bytes, secs) = silent_frame(id, channels, rate, 0, None).unwrap_or_else(|| panic!("{id:?} {channels}"));
+            let (bytes, secs) = silent_frame(id, channels, rate, 0, None, None).unwrap_or_else(|| panic!("{id:?} {channels}"));
             assert!(!bytes.is_empty());
             // An AAC frame opens on its first channel element, not on a
             // program config element (id 5) of its own.
@@ -5476,7 +5548,20 @@ mod tests {
             assert!((secs - f64::from(samples) / f64::from(rate)).abs() < 1e-9, "{id:?}");
         }
         // MP2 has no 5.1.
-        assert!(silent_frame(Id::MP2, 6, 48_000, 0, None).is_none());
+        assert!(silent_frame(Id::MP2, 6, 48_000, 0, None, None).is_none());
+    }
+
+    /// Every bit FFmpeg compares between a bare .mp3's first two frames, as
+    /// the recording's frame has it: plain, joint, dual channel, mono.
+    #[test]
+    fn mp3_silence_says_what_the_recordings_frames_do() {
+        use ffmpeg_next::codec::Id;
+        for (channels, theirs) in [(2, 0x00), (2, 0x04), (2, 0x6C), (2, 0x8D), (1, 0xC0), (1, 0xC4)] {
+            let Some((bytes, _)) = silent_frame(Id::MP3, channels, 48_000, 0, None, Some(theirs)) else {
+                return; // A build of FFmpeg without the encoder.
+            };
+            assert_eq!(bytes[3] & 0xCF, theirs & 0xCF, "{channels} {theirs:#x}");
+        }
     }
 
     #[test]

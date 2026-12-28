@@ -309,10 +309,13 @@ None of it changes what a constant-rate recording does.
 recording's own HDR settings, so the picture does not visibly shift partway
 through — including the backward-compatible way a 4K broadcast signals HLG,
 where two parts of the stream say different things on purpose.
-**Dolby Vision** is copied intact wherever the pictures are copied; the
-pictures rewritten at a boundary cannot carry it, and a cut that has to rewrite
-any says so. Where the recording's base layer stands on its own, such a cut
-gives Dolby Vision up throughout rather than dropping it only at the seams.
+**Dolby Vision** is copied intact wherever the pictures are copied, and in the
+common kinds of recording (profiles 5, 8.1 and 8.4, an iPhone's among them) the
+pictures rewritten at a boundary carry it too. In the others they cannot, and a
+cut that has to rewrite any says so: where the recording's base layer stands on
+its own, it gives Dolby Vision up throughout rather than dropping it only at the
+seams. A join of Dolby Vision with other clips, or one with a transition, is not
+marked as Dolby Vision.
 Which file it goes into matters too: a `.mp4` or a `.mkv` still says it is Dolby
 Vision, and so does a `.ts` cut from a `.ts` that does. A `.mov` cannot, even
 where the recording is one (an iPhone's clip); the cut says so, and writing it
@@ -341,7 +344,7 @@ small part of the format. Those pictures cost more bits than the ones they
 replace, but a fragment is under a second long, so the trade is worth making.
 Everything else is copied byte for byte as usual.
 
-**Audio:** AAC, AC-3, E-AC-3, MP2 and a Blu-ray's linear PCM are all smart
+**Audio:** AAC, AC-3, E-AC-3, MP2, MP3 and a Blu-ray's linear PCM are all smart
 rendered. Every track in the file is cut separately, so a bilingual broadcast
 keeps both languages.
 5.1 can be folded down to stereo, and the sound can be written as a different

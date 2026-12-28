@@ -76,13 +76,15 @@ fn plain(id: &str) -> bool {
 ///
 /// Written beside and renamed over, so that a crash in the middle of this
 /// write leaves the last whole copy rather than half of this one.
-#[tauri::command(async)]
-pub fn recovery_put(
-    app: tauri::AppHandle,
-    state: tauri::State<Recovery>,
-    body: String,
-) -> Result<(), String> {
-    let dir = dir(&app)?;
+// Off the runtime's threads, as the other three: see `off_thread`.
+#[tauri::command]
+pub async fn recovery_put(app: tauri::AppHandle, body: String) -> Result<(), String> {
+    crate::off_thread(move || put(&app, &body)).await
+}
+
+fn put(app: &tauri::AppHandle, body: &str) -> Result<(), String> {
+    let state = app.state::<Recovery>();
+    let dir = dir(app)?;
     let mut own = locked(&state.own);
     if state.closed.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
@@ -129,12 +131,16 @@ pub fn recovery_put(
 /// Take this window's copy away: the work is on disc, or there is none.
 ///
 /// The lock stays held, so the name is this window's for the next change.
-#[tauri::command(async)]
-pub fn recovery_drop(app: tauri::AppHandle, state: tauri::State<Recovery>) {
-    let Ok(dir) = dir(&app) else { return };
-    if let Some(own) = locked(&state.own).as_ref() {
-        let _ = std::fs::remove_file(body_at(&dir, &own.id));
-    }
+#[tauri::command]
+pub async fn recovery_drop(app: tauri::AppHandle) {
+    let _ = crate::off_thread(move || {
+        let dir = dir(&app)?;
+        if let Some(own) = locked(&app.state::<Recovery>().own).as_ref() {
+            let _ = std::fs::remove_file(body_at(&dir, &own.id));
+        }
+        Ok(())
+    })
+    .await;
 }
 
 /// What a window that is gone left behind.
@@ -151,9 +157,14 @@ pub struct Orphan {
 ///
 /// A lock with no copy beside it -- a window that saved its work and was
 /// then killed -- is cleared away here too.
-#[tauri::command(async)]
-pub fn recovery_orphans(app: tauri::AppHandle, state: tauri::State<Recovery>) -> Vec<Orphan> {
-    let Ok(dir) = dir(&app) else { return Vec::new() };
+#[tauri::command]
+pub async fn recovery_orphans(app: tauri::AppHandle) -> Vec<Orphan> {
+    crate::off_thread(move || Ok(orphans(&app))).await.unwrap_or_default()
+}
+
+fn orphans(app: &tauri::AppHandle) -> Vec<Orphan> {
+    let state = app.state::<Recovery>();
+    let Ok(dir) = dir(app) else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
     let own = locked(&state.own).as_ref().map(|o| o.id.clone());
     let mut found = Vec::new();
@@ -215,22 +226,31 @@ pub fn recovery_orphans(app: tauri::AppHandle, state: tauri::State<Recovery>) ->
 }
 
 /// Throw away a copy this window took over: put back, or declined.
-#[tauri::command(async)]
-pub fn recovery_forget(app: tauri::AppHandle, state: tauri::State<Recovery>, id: String) {
-    let Ok(dir) = dir(&app) else { return };
+#[tauri::command]
+pub async fn recovery_forget(app: tauri::AppHandle, id: String) {
+    let _ = crate::off_thread(move || {
+        forget(&app, &id);
+        Ok(())
+    })
+    .await;
+}
+
+fn forget(app: &tauri::AppHandle, id: &str) {
+    let state = app.state::<Recovery>();
+    let Ok(dir) = dir(app) else { return };
     let mut claimed = locked(&state.claimed);
-    let Some(at) = claimed.iter().position(|(c, _)| *c == id) else { return };
+    let Some(at) = claimed.iter().position(|(c, _)| c == id) else { return };
     // The copy goes while the lock is still held. With the lock let go first,
     // a second list window starting up in between took the lock, found the
     // copy still there, and offered back work this one had just put back.
-    let _ = std::fs::remove_file(body_at(&dir, &id));
+    let _ = std::fs::remove_file(body_at(&dir, id));
     let _ = std::fs::remove_file(dir.join(format!("{id}.part")));
     let (_, lock) = claimed.remove(at);
-    let gone = std::fs::remove_file(lock_at(&dir, &id)).is_ok();
+    let gone = std::fs::remove_file(lock_at(&dir, id)).is_ok();
     drop(lock);
     // Where an open file cannot be removed, once it is closed.
     if !gone {
-        let _ = std::fs::remove_file(lock_at(&dir, &id));
+        let _ = std::fs::remove_file(lock_at(&dir, id));
     }
 }
 

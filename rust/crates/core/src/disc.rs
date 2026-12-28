@@ -816,10 +816,11 @@ fn read_bluray(at: &Path) -> Result<Disc> {
             // own name with the clip's number is what there is. It is also
             // what the files a cut writes will be called, so it has to be
             // something a person can tell apart at a glance in a folder.
-            let label_row = match &title.name {
-                Some(programme) => format!("{programme}{part}"),
-                None => format!("{label} {}{part}", c.clip),
+            let (called, which) = match &title.name {
+                Some(programme) => (programme, part),
+                None => (&label, format!(" {}{part}", c.clip)),
             };
+            let label_row = format!("{called}{which}");
             seen.insert(key, (entries.len(), many));
             entries.push(Entry {
                 path: c.path.clone(),
@@ -832,7 +833,7 @@ fn read_bluray(at: &Path) -> Result<Disc> {
                     Shape::Bdmv | Shape::Dvd => Vec::new(),
                 },
                 home: home.clone(),
-                stem: filename(&label_row),
+                stem: row_filename(called, &which),
                 label: label_row,
                 made: title.made,
                 ran: title.ran,
@@ -1236,31 +1237,20 @@ fn beside(at: &Path) -> String {
 /// are characters a filesystem will not take. They are turned into their full
 /// width forms rather than dropped, which is what a Japanese recorder does
 /// with the same problem: `?` becomes `？` and the name still reads.
-pub(crate) fn filename(name: &str) -> String {
+///
+/// `which` is what tells the row from the others of its disc, written after
+/// the name: the clip's or the title's number, and which piece of it it is.
+/// Only the name is cut to length. Cut as one text, every title of a disc
+/// with a long name lost its number and they were all one file name -- and
+/// the marks, the cuts and the detection saved beside one title were read
+/// back for the next.
+pub(crate) fn row_filename(name: &str, which: &str) -> String {
     /// What a name is cut to. The limit is on bytes rather than characters
     /// because that is what a filesystem counts, and a title in Japanese is
     /// three bytes a character.
     const LIMIT: usize = 180;
-    let mut out = String::new();
-    for c in name.chars() {
-        let c = match c {
-            '\\' => '＼',
-            '/' => '／',
-            ':' => '：',
-            '*' => '＊',
-            '?' => '？',
-            '"' => '＂',
-            '<' => '＜',
-            '>' => '＞',
-            '|' => '｜',
-            c if (c as u32) < 0x20 => ' ',
-            c => c,
-        };
-        if out.len() + c.len_utf8() > LIMIT {
-            break;
-        }
-        out.push(c);
-    }
+    let which = fitted(which, LIMIT);
+    let out = fitted(name, LIMIT - which.len()) + &which;
     // Windows will not have a name that ends in a dot or a space, and no
     // filesystem is improved by one.
     let out = out.trim_matches([' ', '.', '\u{3000}']).to_string();
@@ -1280,6 +1270,32 @@ pub(crate) fn filename(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// The characters of a name a filesystem will take, as many of them as fit in
+/// `limit` bytes. See [`row_filename`].
+fn fitted(name: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        let c = match c {
+            '\\' => '＼',
+            '/' => '／',
+            ':' => '：',
+            '*' => '＊',
+            '?' => '？',
+            '"' => '＂',
+            '<' => '＜',
+            '>' => '＞',
+            '|' => '｜',
+            c if (c as u32) < 0x20 => ' ',
+            c => c,
+        };
+        if out.len() + c.len_utf8() > limit {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A disc, whichever of its two shapes it arrived in and whichever dialect
@@ -3143,6 +3159,10 @@ fn track_of(pid: i32, attr: &[u8]) -> Option<Track> {
 mod tests {
     use super::*;
 
+    fn filename(name: &str) -> String {
+        row_filename(name, "")
+    }
+
     #[test]
     fn reads_the_index_of_a_disc() {
         let mut raw = vec![0u8; 356];
@@ -3204,6 +3224,11 @@ mod tests {
         let long = "あ".repeat(200);
         let cut = filename(&long);
         assert!(cut.len() <= 180 && cut.chars().all(|c| c == 'あ'));
+        // The number of a title is not what is cut off: without it every
+        // title of the disc is one name.
+        let row = row_filename(&long, " 00014 (1/2)");
+        assert!(row.len() <= 180 && row.starts_with("ああ") && row.ends_with("あ 00014 (1／2)"));
+        assert_eq!(row_filename("a:b", " 3 (1/2)"), filename("a:b 3 (1/2)"));
     }
 
     #[test]

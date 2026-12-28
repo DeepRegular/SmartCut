@@ -43,7 +43,7 @@ use std::io::{Seek, SeekFrom};
 
 use crate::si::{
     boundary, boundary_in, flipped, framing, pcr_of, pid_of, read_fully, sound_clock, sync_at,
-    sync_on, within_a_leap, LEAP, PACKET,
+    sync_on, within_a_leap, PACKET,
 };
 
 /// The stream type a data carousel is sent under: DSM-CC sections.
@@ -91,6 +91,14 @@ const SYNC_WINDOW: usize = 1 << 16;
 /// The clock wraps every 2^33 ticks, which at 90 kHz is a little over 26
 /// hours. A step backwards is that and not a recording read out of order.
 const PCR_WRAP: i64 = 1 << 33;
+
+/// How far back a clock may step and the range still be one: two recordings of
+/// one channel joined end to end, the second starting a few seconds before the
+/// first stops. Four seconds and more back, the recording is cut there into
+/// two ([`crate::restamp`]) and no range reads across it. Read as a wrap, the
+/// smaller step put the clock a day on and ended the data broadcast and the
+/// guide for the rest of its range.
+const STEPPED_BACK: i64 = 4 * 90_000;
 
 /// How far a range is read for its first clock reference before it is given
 /// up on. Many seconds of any broadcast, which sends one every tenth.
@@ -249,7 +257,7 @@ impl Reader {
     }
 
     /// The next sound clock reading, looked at ahead of time, and the file put
-    /// back. Asked only where one is over [`LEAP`] off the last.
+    /// back. Asked only where one is over [`crate::si::LEAP`] off the last.
     fn next_reading(&mut self) -> Result<Option<i64>> {
         let (from, unclocked) = (self.file.stream_position()?, self.unclocked);
         let mut frame = [0u8; crate::si::M2TS_PACKET];
@@ -446,7 +454,10 @@ impl Reader {
                 // the wrap and the sound one after it just short of it is the
                 // same slip back, and the wrap counted for the damaged one is
                 // taken back -- left counted, the clock stood a day on.
-                let slipped = self.last.is_some_and(|was| on_from(ticks, was) <= LEAP);
+                //
+                // And up to [`STEPPED_BACK`] of a sound one that really
+                // steps: followed back, not read as a day gone by.
+                let slipped = self.last.is_some_and(|was| on_from(ticks, was) <= STEPPED_BACK);
                 if slipped {
                     if self.last.is_some_and(|was| ticks > was) {
                         self.wraps -= 1;
@@ -869,6 +880,31 @@ mod tests {
         // One a second and a half.
         let got = run(&|t| t * 135_000, false);
         assert_eq!(got, (0..6).map(|n| (n * 30, n as u16)).collect::<Vec<_>>());
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// A clock set back by less than the four seconds that make two
+    /// recordings of one is followed back, across a wrap in between or not,
+    /// and what lies behind it is carried.
+    #[test]
+    fn a_step_back_of_a_few_seconds_does_not_end_the_range() {
+        let at = std::env::temp_dir().join("smartcut-carousel-step-back.ts");
+        let input = crate::input::Input::plain(&at.to_string_lossy());
+        let span = Span { pos: 0, skip: 0.0, length: 8.0 };
+        for back in [3_000i64, 45_000, 135_000, 350_000] {
+            for from in [900_000, PCR_WRAP - 450_000, PCR_WRAP - 300_000] {
+                let mut out = Vec::new();
+                for tick in 0..60i64 {
+                    let clock = from + tick * 9_000 - if tick >= 50 { back } else { 0 };
+                    out.extend_from_slice(&clock_packet(clock.rem_euclid(PCR_WRAP)));
+                    out.extend_from_slice(&data_packet(tick as u16));
+                }
+                std::fs::write(&at, &out).expect("write the sample");
+                let mut reader = Reader::open(&input, &[DATA], CLOCK, span, 0.0).expect("open");
+                let got: Vec<u16> = drain(&mut reader, 0.0, 9.0).iter().map(numbered).collect();
+                assert_eq!(got, (0..60).collect::<Vec<u16>>(), "{back} {from}");
+            }
+        }
         let _ = std::fs::remove_file(&at);
     }
 

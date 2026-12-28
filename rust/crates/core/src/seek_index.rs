@@ -186,6 +186,9 @@ const FLAG_HAS_TRACK: u32 = 1 << 3;
 const FLAG_END_KNOWN: u32 = 1 << 4;
 const FLAG_VARIABLE_KNOWN: u32 = 1 << 5;
 const FLAG_VARIABLE: u32 = 1 << 6;
+/// Beside [`FLAG_VARIABLE`], see [`SeekIndex::fields_judged`]. No version
+/// before it looks at the bit.
+const FLAG_FIELDS_JUDGED: u32 = 1 << 7;
 
 /// Beside `droppable` in an entry point's flag byte: the point has been read
 /// and is not to be read again. See [`VERSION`] 12.
@@ -250,6 +253,11 @@ pub struct SeekIndex {
     /// has -- and true for one made now. Not written: it is the writing. See
     /// [`Unfit::Older`].
     sets_written: bool,
+    /// Whether `variable` was said by a version that leaves out the pictures
+    /// a lost field put half a frame early ([`index::walk`]). Written only of
+    /// H.264 whose sequence allows fields and whose pictures vary, so that
+    /// every other index is the bytes it always was. See [`Unfit::Older`].
+    fields_judged: bool,
     /// The table a transport stream of recordings joined end to end was
     /// read through when this was made ([`crate::input::Input::cache_salt`]):
     /// its points are on that one clock, and on no other. Written after
@@ -363,7 +371,9 @@ pub enum Unfit {
     /// It was written by 0.8.51 or before for H.264 in start codes outside a
     /// transport stream (a program stream), whose pictures with no time of
     /// their own are placed by another rule since 0.8.52; see
-    /// [`index::IndexSource::build`] below.
+    /// [`index::IndexSource::build`] below. Or by 0.9.23 or before for H.264
+    /// in fields, and says its pictures vary: a handful of lost fields had it
+    /// say so.
     Older,
     /// It was walked on another clock than the recording is read on now: a
     /// transport stream of recordings joined end to end, read on one clock
@@ -406,8 +416,8 @@ impl std::fmt::Display for Unfit {
             ),
             Unfit::Older => write!(
                 f,
-                "the seek index was made by SmartCut 0.8.51 or earlier, which placed this \
-                 recording's pictures with no time of their own by another rule"
+                "the seek index was made by an earlier version of SmartCut, which worked out \
+                 the times of this recording's pictures by another rule"
             ),
         }
     }
@@ -468,6 +478,13 @@ impl index::IndexSource for SeekIndex {
         // keeps its index. The shape is the one [`crate::preview::Untimed`]
         // reads back from a margin, and the one the proxy key marks.
         if !self.sets_written && untimed_ps(&input) {
+            return Err(Unfit::Older.into());
+        }
+        // **One that says a recording in fields varies, by the rule that took
+        // lost fields for it.** Believed, a recorder's 1080i with a dropout
+        // went on being cut and joined as one of no steady rate. Made again,
+        // once: one that varies by the rule of now says which rule it was.
+        if self.misjudged(input.video.field_shape.is_some()) {
             return Err(Unfit::Older.into());
         }
         // **One walked on the smaller of two pictures** ([`VERSION`] 22):
@@ -545,6 +562,21 @@ impl SeekIndex {
         self.joined.as_deref()
     }
 
+    /// Whether this is of one recording, as far as it says: `joined` empty, or
+    /// the mark alone of one that opens on a stamp hiding its first packet
+    /// ([`crate::input::PAST_THE_STAMP`]). Such a one is told what the look
+    /// found ([`LOOKED`]) as any other: left out, a large one was looked at
+    /// again in every process.
+    fn names_no_table(&self) -> bool {
+        self.joined.as_deref().is_none_or(|t| t == crate::input::PAST_THE_STAMP)
+    }
+
+    /// Whether this says the pictures vary by the rule before
+    /// `fields_judged`, of a recording that may be coded in `fields`.
+    fn misjudged(&self, fields: bool) -> bool {
+        fields && self.variable == Some(true) && !self.fields_judged
+    }
+
     /// The index a finished scan and thumbnail pass amount to.
     pub fn of(src: &crate::Source, track: Option<&thumbs::Track>) -> SeekIndex {
         SeekIndex {
@@ -566,6 +598,7 @@ impl SeekIndex {
             whole: src.read_whole,
             sets: src.sets_restated.clone(),
             sets_written: true,
+            fields_judged: src.video.variable_rate && src.video.field_shape.is_some(),
             joined: src.input.cache_salt(),
             overlaps_read: true,
             looked: src
@@ -611,6 +644,9 @@ impl SeekIndex {
             if v {
                 flags |= FLAG_VARIABLE;
             }
+        }
+        if self.fields_judged {
+            flags |= FLAG_FIELDS_JUDGED;
         }
         w.u32(flags);
         w.f64(self.end.unwrap_or(0.0));
@@ -669,14 +705,16 @@ impl SeekIndex {
             None => w.u8(0),
         }
         // And last, only for recordings joined end to end, the table they
-        // were read through.
+        // were read through; or the mark of one that opens on a stamp hiding
+        // its first packet.
         if let Some(table) = &self.joined {
             w.u8(JOINED);
             w.bytes(table.as_bytes());
             if self.overlaps_read {
                 w.u8(OVERLAPS_READ);
             }
-        } else if let Some((rules, len, secs, nanos)) = self.looked {
+        }
+        if let Some((rules, len, secs, nanos)) = self.looked.filter(|_| self.names_no_table()) {
             // And last of all, only for one recording, what the look found
             // ([`LOOKED`]).
             w.u8(LOOKED);
@@ -841,6 +879,7 @@ impl SeekIndex {
             identity: r.u64().ok().zip(r.u64().ok()).filter(|&(len, head)| (len, head) != (0, 0)),
             whole: true,
             sets_written: r.at < r.raw.len(),
+            fields_judged: flags & FLAG_FIELDS_JUDGED != 0,
             sets: sets_met(&mut r),
             joined: (r.u8().ok() == Some(JOINED))
                 .then(|| r.bytes().ok().and_then(|b| String::from_utf8(b.to_vec()).ok()))
@@ -977,7 +1016,8 @@ fn cache_name(dir: &Path, src_path: &str, meta: &std::fs::Metadata) -> PathBuf {
 /// index of recordings joined end to end has its table ([`JOINED`]) and the
 /// byte after it where the overlap mark goes ([`OVERLAPS_READ`]): neither,
 /// so they read the index as they always did. Only on an index of one
-/// recording, which has nothing there.
+/// recording, which has nothing there, or no more than the mark of
+/// [`SeekIndex::names_no_table`], ahead of this one.
 const LOOKED: u8 = 0xCC;
 const LOOKED_END: &[u8; 4] = b"SCLK";
 const LOOKED_LEN: usize = 1 + 1 + 8 + 8 + 4 + 4;
@@ -1108,6 +1148,7 @@ pub(crate) fn saved_as_before(at: &Path, len: u64) {
         whole: true,
         sets: Some(Vec::new()),
         sets_written: true,
+        fields_judged: false,
         joined: None,
         overlaps_read: true,
         looked: None,
@@ -1171,7 +1212,7 @@ pub(crate) fn mark_looked(file: &Path, meta: &std::fs::Metadata) {
             // Not on one written before the sets went with it (0.8.51 and
             // before): the bytes after its identity are where those read the
             // sets.
-            if !ix.sets_written || ix.joined.is_some() || ix.identity.is_some_and(|(len, _)| len != meta.len()) {
+            if !ix.sets_written || !ix.names_no_table() || ix.identity.is_some_and(|(len, _)| len != meta.len()) {
                 return Ok(());
             }
             let wrote = std::io::Write::write_all(&mut f, &mark);
@@ -1527,6 +1568,7 @@ mod tests {
             whole: true,
             sets: None,
             sets_written: true,
+            fields_judged: false,
             joined: None,
             overlaps_read: true,
             looked: None,
@@ -1582,6 +1624,7 @@ mod tests {
             whole: true,
             sets: None,
             sets_written: true,
+            fields_judged: false,
             joined: None,
             overlaps_read: true,
             looked: None,
@@ -1622,6 +1665,7 @@ mod tests {
             whole: true,
             sets,
             sets_written: true,
+            fields_judged: false,
             joined: None,
             overlaps_read: true,
             looked: None,
@@ -1644,6 +1688,24 @@ mod tests {
         // Nothing at all is 0.8.51's: made again for H.264 in a program
         // stream only ([`Unfit::Older`]).
         assert_eq!((back.sets, back.identity, back.sets_written), (None, Some((5, 6)), false));
+        let _ = std::fs::remove_file(&at);
+    }
+
+    /// An index that says H.264 in fields varies is made again once, and one
+    /// that says by which rule is believed; no other index is touched.
+    #[test]
+    fn fields_said_to_vary_are_judged_again_once() {
+        let at = std::env::temp_dir().join(format!("smartcut-scix-fields-{}.scix", std::process::id()));
+        saved_as_before(&at, 5);
+        let mut ix = SeekIndex::load(&at).unwrap();
+        assert!(!ix.misjudged(true) && !ix.misjudged(false));
+        ix.variable = Some(true);
+        ix.save(&at).unwrap();
+        let mut ix = SeekIndex::load(&at).unwrap();
+        assert!(ix.misjudged(true) && !ix.misjudged(false));
+        ix.fields_judged = true;
+        ix.save(&at).unwrap();
+        assert!(!SeekIndex::load(&at).unwrap().misjudged(true));
         let _ = std::fs::remove_file(&at);
     }
 
@@ -1712,6 +1774,37 @@ mod tests {
         assert_eq!(read_back(&at), (true, false, false));
         mark_looked(&rec, &meta);
         assert_eq!(std::fs::metadata(&at).unwrap().len(), told.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The index of one recording that opens on a stamp hiding its first
+    /// packet says what the look found as any other does, behind its mark;
+    /// one of recordings joined end to end never.
+    #[test]
+    fn one_behind_a_mark_is_told_too() {
+        let dir = std::env::temp_dir().join(format!("smartcut-scix-mark-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("rec.m2ts");
+        std::fs::write(&rec, vec![0x47u8; 4096]).unwrap();
+        let meta = std::fs::metadata(&rec).unwrap();
+        let (len, mtime) = (meta.len(), meta.modified().unwrap());
+        let at = dir.join("rec.scix");
+        held_at(&rec, &at);
+        let mark = crate::input::PAST_THE_STAMP;
+        for (joined, told) in [(mark.to_string(), true), (format!("cat192;0:0:0{mark}"), false)] {
+            saved_as_before(&at, len);
+            let mut ix = SeekIndex::load(&at).unwrap();
+            (ix.joined, ix.overlaps_read) = (Some(joined.clone()), true);
+            ix.save(&at).unwrap();
+            assert!(!vouches(&rec, len, mtime));
+            mark_looked(&rec, &meta);
+            assert_eq!(vouches(&rec, len, mtime), told, "{joined}");
+            // Saved again with what is read, and read as before.
+            SeekIndex::load(&at).unwrap().save(&at).unwrap();
+            assert_eq!(vouches(&rec, len, mtime), told, "{joined}");
+            let back = SeekIndex::load(&at).unwrap();
+            assert_eq!((back.joined, back.overlaps_read), (Some(joined), true));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

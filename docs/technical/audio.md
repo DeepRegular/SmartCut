@@ -240,7 +240,7 @@ track is written at 24 bits there. An `.ogg` or `.oga` of FLAC opens on the same
 header, and is re-encoded the same way; up to 0.8.44 it was copied, and a player
 read ten seconds kept out of a forty-second recording as forty.
 
-So smart rendering reaches **AAC**, **AC-3**, **E-AC-3**, **MP2** and **Blu-ray LPCM** —
+So smart rendering reaches **AAC**, **AC-3**, **E-AC-3**, **MP2**, **MP3** and **Blu-ray LPCM** —
 everything lossy a broadcast or a disc carries that there is an encoder for. DTS and
 TrueHD are copied on purpose, and anything with no encoder at all is copied with a note
 saying so.

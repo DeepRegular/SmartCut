@@ -368,8 +368,10 @@ pub fn save(app: &tauri::AppHandle) {
     // at the same moment, and one shared name had each truncating the
     // other's before the rename.
     let temp = path.with_extension(format!("json.{}.new", std::process::id()));
-    if std::fs::write(&temp, text).is_ok() {
-        let _ = std::fs::rename(&temp, &path);
+    if std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &path)).is_err() {
+        // On a full disc, or where the old file is held open (Windows): one
+        // left behind by every start would never be cleared away.
+        let _ = std::fs::remove_file(&temp);
     }
 }
 

@@ -419,11 +419,12 @@ So two builds are compared with the heap filled alike, by running both under
   at the right of the picture was read from near its middle. The logo strength of a
   test pattern came out 8413 at ten bits against 2325 at eight; it is 2305 now.
   `Luma8` reads either.
-- **Dolby Vision survives a copy but not a re-encode.** The RPU on every picture is
-  copied with it, so a range whose ends fall on the recording's own entry points comes
-  through with all of them; the pictures rewritten at a seam have none, because
-  libavcodec will only configure libx265 for the profiles it can write. The cut says so.
-  Where the base layer stands on its own (a compatibility id other than 0, or profile 7
+- **Dolby Vision survives a copy, but a re-encode only in some profiles.** The RPU on
+  every picture is copied with it, so a range whose ends fall on the recording's own
+  entry points comes through with all of them. The pictures rewritten at a seam get
+  theirs from libx265, which libavcodec will only configure for the profiles it can
+  write: 5, 8.1 and 8.4 pass. In any other they have none, and the cut says so.
+  There, where the base layer stands on its own (a compatibility id other than 0, or profile 7
   or 8) and the codec is HEVC, the output gives up Dolby Vision throughout: the
   stream-level record, the 0xB0 descriptor in a transport stream's map, and the RPUs and
   enhancement layer of the copied pictures all come off, so nothing is left saying what
@@ -432,7 +433,7 @@ So two builds are compared with the heap filled alike, by running both under
   profile 4 recording, which libavcodec refuses outright; it has an enhancement layer
   and compatibility id 0, so it keeps its Dolby Vision. Its GOPs are 4.2 seconds, so a
   range that misses an entry point re-encodes a long way. See
-  [the Rust core](rust-core.md#dolby-vision-is-in-the-pictures-and-cannot-be-written-back).
+  [the Rust core](rust-core.md#dolby-vision-is-in-the-pictures-and-cannot-always-be-written-back).
 - **An HLG transfer written the backward-compatible way is only kept for HEVC.** The
   sequence header says `bt2020-10` and an SEI beside it says HLG; both are reproduced
   across a seam by telling libx265 `atc-sei`, which libx264 has no equivalent of. No
@@ -485,7 +486,7 @@ So two builds are compared with the heap filled alike, by running both under
   per-frame field, so they sit legally among frames that have one, but they are not
   byte-for-byte the same shape as the recording's.
 - **`smart` reaches every lossy codec there is an encoder for, and no further.** AAC,
-  AC-3, E-AC-3, MP2 and Blu-ray LPCM are smart rendered; DTS and TrueHD are lossless
+  AC-3, E-AC-3, MP2, MP3 and Blu-ray LPCM are smart rendered; DTS and TrueHD are lossless
   and are carried through byte for byte on purpose, and a codec with no encoder in this
   build is copied with a note saying so — on that material the default behaves exactly
   as `copy` does. What used to stop at AAC was the encoders' delay: only AAC's is a

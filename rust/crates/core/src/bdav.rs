@@ -1625,7 +1625,11 @@ fn read_clip(
     // fast forward fetches, cut off half way. A PES that follows the entry
     // by less than a picture is the rest of it: the next picture in decoding
     // order is never shown sooner than a whole picture after a key one.
-    let half = (src.video.frame_duration() * 90_000.0 * 0.75) as u64;
+    //
+    // No longer than a film's picture, which is the longest coded as fields:
+    // a slide show states seconds a picture, and the still after a seam, cut
+    // short by it, was taken for the entry's second field.
+    let half = (src.video.frame_duration().min(1.0 / 23.0) * 90_000.0 * 0.75) as u64;
     let after = |packet: u32| -> u32 {
         let mut at = timing.pictures.partition_point(|begins| *begins <= packet);
         let own = at

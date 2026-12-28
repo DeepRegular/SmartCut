@@ -1970,10 +1970,25 @@ fn assemble(
     // where it was, or put at 0, a cut from the start began on the pictures
     // hidden (28 of them, once) or had its sound half a second out.
     let fd = video.frame_duration();
-    let opens = opens.filter(|&o| o > fd / 2.0).unwrap_or(0.0);
-    let hidden = points.iter().take_while(|p| p.time < opens - fd / 2.0).count();
+    // And hidden is a picture ahead by half the shortest one there is, not by
+    // half the average: of a recording of stills, 9.8 a second and 30 where
+    // it moves, `-ss` a picture past the key left that one 33 ms ahead, and it
+    // was taken for the first shown. The copy from it began on it, and every
+    // picture came that much late against the sound.
+    let (opens, hidden_head) = opens.unzip();
+    let hidden_head: Vec<i64> = hidden_head.unwrap_or_default();
+    let half = match opens {
+        Some(_) => hidden_ahead(fd, video.base_rate, idx.closest.unwrap_or(video.closest)),
+        None => fd / 2.0,
+    };
+    let opens = opens.filter(|&o| o > half).unwrap_or(0.0);
+    // Or by its byte: an index of 0.9.23 or before has such a one at 0.
+    let hidden = points
+        .iter()
+        .take_while(|p| p.time < opens - half || (p.time < opens + half && hidden_head.contains(&p.pos)))
+        .count();
     if hidden > 0 {
-        if points.get(hidden).is_some_and(|p| p.time <= opens + fd / 2.0) {
+        if points.get(hidden).is_some_and(|p| p.time <= opens + half) {
             points.drain(..hidden);
         } else {
             points.drain(..hidden - 1);
@@ -2168,6 +2183,13 @@ fn assemble(
         Some(end) if end > duration => end,
         _ => guessed.unwrap_or(duration),
     };
+    // **Nor does a recording end a rounding ahead of its last entry point.**
+    // An `.mp4` or `.mov` whose last picture has no length of its own is as
+    // long as that picture's time, cut to a microsecond; where that is the
+    // point's own time less a fraction, a copy to the end stopped at the
+    // point, and an all-key recording lost its last picture.
+    let last = points.last().map_or(duration, |p| p.time);
+    let duration = if last > duration && last - duration < 1e-3 { last } else { duration };
 
     let mut src = Source {
         path: path.to_string(),
@@ -2250,8 +2272,9 @@ pub struct Outline {
     /// shown ones or after them; `None` for every other. See [`EditKeys`].
     pub(crate) edit_keys: Option<EditKeys>,
     /// When the first picture is shown, where the edit list hides the ones
-    /// before it. See [`opens_hidden`].
-    pub(crate) opens: Option<f64>,
+    /// before it, and where the key pictures among those lie. See
+    /// [`opens_hidden`].
+    pub(crate) opens: Option<(f64, Vec<i64>)>,
     /// Container start time. MPEG-TS does not begin at zero.
     pub start_time: f64,
     /// The chapter points the container itself carries, in seconds on the
@@ -2404,8 +2427,9 @@ pub fn outline_with_head(path: &str) -> Result<Outline> {
     let (mut o, mut ictx) = outline_of(path)?;
     // Not a key picture an edit list hides ahead of the first one shown: the
     // walk's first point stands at that one, where [`assemble`] puts it.
-    let half = o.video.frame_duration() / 2.0;
-    let opens = o.opens.filter(|&at| at > half);
+    // By the same half of a picture as there.
+    let half = hidden_ahead(o.video.frame_duration(), o.video.base_rate, o.video.closest);
+    let opens = o.opens.as_ref().map(|o| o.0).filter(|&at| at > half);
     o.head = first_picture(&mut ictx, &o.video, o.start_time)
         .map(|t| opens.filter(|&at| t < at - half).unwrap_or(t));
     Ok(o)
@@ -4092,6 +4116,16 @@ fn holds_at(gaps: &[f64], base_rate: f64) -> bool {
         && of(gaps.iter().sum::<f64>()) / gaps.len() as f64 > 1.001
 }
 
+/// How far ahead of the first picture an MP4 shows a key picture stands that
+/// its edit list hides, at the least: half the shortest a picture is up, by
+/// the average's frame `fd`, the declared rate, and the `closest` two pictures
+/// measured (nought where none were).
+fn hidden_ahead(fd: f64, base_rate: f64, closest: f64) -> f64 {
+    let declared = if base_rate > 0.0 && base_rate <= 240.0 { 1.0 / base_rate } else { fd };
+    let closest = if closest > 0.0 { closest } else { fd };
+    (fd.min(declared).min(closest) / 2.0).max(1e-3)
+}
+
 /// Whether an MP4's edit list says this picture is decoded and not shown.
 pub(crate) fn hidden_by_edit(packet: &ff::Packet) -> bool {
     use ff::packet::Ref;
@@ -4099,22 +4133,34 @@ pub(crate) fn hidden_by_edit(packet: &ff::Packet) -> bool {
 }
 
 /// When the first picture shown is, from the start of the recording, of an MP4
-/// whose edit list hides the ones its table begins with. `None` of any other.
+/// whose edit list hides the ones its table begins with, and the bytes of the
+/// key pictures among those. `None` of any other.
 fn opens_hidden(
     ictx: &ff::format::context::Input,
     stream: &ff::format::stream::Stream,
     start_time: f64,
-) -> Option<f64> {
+) -> Option<(f64, Vec<i64>)> {
     if !ictx.format().name().split(',').any(|n| n.trim() == "mov") {
         return None;
     }
-    let hidden = unsafe {
-        let e = ff::ffi::avformat_index_get_entry(stream.as_ptr() as *mut ff::ffi::AVStream, 0);
-        !e.is_null() && (*e).flags() & ff::ffi::AVINDEX_DISCARD_FRAME != 0
-    };
+    let (mut hidden, mut keys) = (0, Vec::new());
+    unsafe {
+        let st = stream.as_ptr() as *mut ff::ffi::AVStream;
+        loop {
+            let e = ff::ffi::avformat_index_get_entry(st, hidden);
+            if e.is_null() || (*e).flags() & ff::ffi::AVINDEX_DISCARD_FRAME == 0 {
+                break;
+            }
+            if (*e).flags() & ff::ffi::AVINDEX_KEYFRAME != 0 {
+                keys.push((*e).pos);
+            }
+            hidden += 1;
+        }
+    }
     // libavformat's own, which it takes off the edits.
     let at = stream.start_time();
-    (hidden && at != ff::ffi::AV_NOPTS_VALUE).then(|| at as f64 * f64::from(stream.time_base()) - start_time)
+    (hidden > 0 && at != ff::ffi::AV_NOPTS_VALUE)
+        .then(|| (at as f64 * f64::from(stream.time_base()) - start_time, keys))
 }
 
 /// The key pictures of an MP4 whose edit list hides pictures between shown
@@ -4682,5 +4728,15 @@ mod tests {
         assert!(!holds_at(&at(29.97, 300, &[2.0]), 59.94));
         assert!(!holds_at(&at(30.0, 207, &[26.0, 0.01]), 30.0));
         assert!(!holds_at(&at(30.0, 20, &[]), 30.0));
+    }
+
+    #[test]
+    fn a_key_hidden_a_picture_ahead_is_hidden() {
+        // 9.8 a second on the average, 30 where it moves: measured or stated.
+        assert!(1.0 / 30.0 > hidden_ahead(1.0 / 9.8, 30.0, 0.0));
+        assert!(1.0 / 30.0 > hidden_ahead(1.0 / 9.8, 90_000.0, 1.0 / 30.0));
+        // A constant recording's is half its frame, as it was.
+        assert_eq!(hidden_ahead(0.04, 25.0, 0.0), 0.02);
+        assert_eq!(hidden_ahead(0.04, 25.0, 0.04), 0.02);
     }
 }

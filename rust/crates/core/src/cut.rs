@@ -822,6 +822,12 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     // pictures 0.23 s behind their sound for the whole range. Not where a
     // seam is just ahead, whose next picture is the next stretch's.
     let stills = comes_as_stills(video);
+    // **And a hundredth of a second at the most there.** An `.avi` counts in
+    // whole pictures, and the slack for its clock comes to 0.29 of one: 2.9 s
+    // of a picture of a tenth a second. A range opening that little before a
+    // picture opens on it, and its sound stayed at the asked start, up to
+    // those 2.9 s ahead of its pictures.
+    let slack = if stills { slack.min(0.01) } else { slack };
     let stretch_from = src.joins.iter().filter(|s| s.time <= from + tol).map(|s| s.time).next_back();
     let up_at_from = stills
         && src
@@ -833,7 +839,15 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
     let seam_ahead = |t: f64| src.joins.iter().any(|s| s.time > t + tol && s.time < t + 2.25 * fd);
     let stills_own = plan.segments.first().is_some_and(own) && !seam_ahead(from);
     if stills_own && up_at_from {
-        if let Some(p) = after(from).filter(|p| p - from > slack) {
+        // **Not where the next picture is past the range**, one kept wholly
+        // inside a picture: the cutter never meets that one, and lays the
+        // picture on screen from the asked start. Counted back from it, a
+        // slide show of a tenth a second cut `--keep 2.4-9 --keep 14.4-26`
+        // had 10 s of sound from 0 s beside 5 s of picture, and the second
+        // range lost its own first 5 s; one kept for less than half a field
+        // had its sound from after its end.
+        let inside = |p: f64| plan.segments.len() == 1 && p > to + slack;
+        if let Some(p) = after(from).filter(|&p| p - from > slack && !inside(p)) {
             from = still_up_from(src, from, p).unwrap_or(p);
         }
     } else if stills && up_at_from && plan.segments.first().is_some_and(own) {
@@ -937,7 +951,10 @@ pub(crate) fn sound_span(src: &Source, plan: &RangePlan, afresh: bool) -> (f64, 
             let n = ((to - from) / unit).round().max(1.0);
             let reach = (3.0 * video.time_base).min(fd / 3.0).max(fd * 1e-3);
             let last = crate::plan::picture_on_screen(src, to - tol - reach - 1e-9).filter(|&p| p > from + tol);
-            to = last.map_or(from + n * unit, |p| (from + n * unit).max(p + unit));
+            // The picture itself, where the clock puts the bound on it well
+            // ahead (an `.avi`, a sixth of a picture).
+            let ahead = if ahead > 0.01 { ahead } else { 0.0 };
+            to = last.map_or(from + n * unit, |p| (from + n * unit).max(p + ahead + unit));
         }
     }
     (from, to)
@@ -2108,6 +2125,9 @@ impl Writer {
         sound: Option<usize>,
     ) -> Result<std::result::Result<(), ff::Error>> {
         let index = packet.stream();
+        if index == 0 {
+            self.mp3_not_waiting(&packet)?;
+        }
         let mp3 = self.audio.iter_mut().filter(|t| t.out_index == index).find_map(|t| t.mp3.as_mut());
         let packet = match mp3 {
             Some(seams) => match seams.pass(packet) {
@@ -2119,12 +2139,42 @@ impl Writer {
         self.hand_over(packet, sound)
     }
 
+    /// Let go the frame an MP3 track keeps back for the next one
+    /// ([`crate::mp3_seam::Seams`]) where `picture` has gone past it without
+    /// one: the sound is over, or pauses.
+    ///
+    /// **Handed over with the next frame, or at the end of the file, it was
+    /// stored where the pictures had got to by then**: sound that ends 28 s
+    /// before the pictures had its last frame at the end of the `.mkv`, `.mp4`
+    /// or `.avi`, 28 s behind everything beside it, where no player that has
+    /// read past it sounds it. The muxer waits ten seconds for a stream before
+    /// it writes on without it, so by half that the frame still goes in its
+    /// own place. Not much sooner: a recording may store its pictures a second
+    /// or more ahead of its sound, and a frame let go before its next one came
+    /// has no bytes laid behind it at a join.
+    fn mp3_not_waiting(&mut self, picture: &ff::Packet) -> Result<()> {
+        const WAITED: f64 = 5.0;
+        let Some(now) = picture.dts().map(|d| d as f64 * f64::from(self.out_tb)) else { return Ok(()) };
+        for k in 0..self.audio.len() {
+            let t = &mut self.audio[k];
+            let Some(mp3) = t.mp3.as_mut() else { continue };
+            if t.last_out.is_none_or(|at| now - at as f64 * t.out_tb <= WAITED) {
+                continue;
+            }
+            if let Some(kept) = mp3.last() {
+                self.hand_over(kept, None)?.context("writing the sound before a pause")?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Writer::write`] of a packet that waits for nothing after it.
     fn hand_over(
         &mut self,
         packet: ff::Packet,
         sound: Option<usize>,
     ) -> Result<std::result::Result<(), ff::Error>> {
+        let packet = opus_for_a_ts(&self.octx, packet);
         if let Some(held) = self.held.as_mut() {
             if held.bytes + packet.size() <= HELD_AT_MOST {
                 held.bytes += packet.size();
@@ -4775,9 +4825,13 @@ fn take_audio(
     // of sound after 27 s over the next range's first picture and lost that
     // range's own first quarter second -- up to half a field, two and a half
     // seconds at a tenth a second. As the sound-only writer ends it.
-    let stills_end = comes_as_stills(&src.video)
-        && !src.video.variable_rate
-        && audio.range_out < seg.end - on_a_picture_slack(&src.video);
+    //
+    // **By [`sound_span`]'s own slack for stills**, a hundredth of a second:
+    // an `.avi`'s, 0.29 of a picture, let the sound of a slide show run up to
+    // that far past its range, and the next range open as much late.
+    let slack = on_a_picture_slack(&src.video).min(0.01);
+    let stills = comes_as_stills(&src.video) && !src.video.variable_rate;
+    let stills_end = stills && audio.range_out < seg.end - slack;
     //
     // **Nor into a frame that begins right on the range's end**, to the bit
     // or not: the frame at 35.52 s of 48 kHz sound is stamped 1704960, which
@@ -4851,8 +4905,15 @@ fn take_audio(
         // A packet with no duration to go by is taken too, as
         // `sound::take_range` takes it: left out, the one the range opens in
         // went missing, a whole frame of sound.
+        //
+        // **And of MP3 as many as a frame can point back over.** Its sound
+        // begins in the frames before it, and with one of those the range's
+        // first frames were decoded from what the decoder still held of the
+        // range before: wrong tones for 40-150 ms after every seam. The
+        // window drops all of them. See [`crate::mp3_seam::run_in`].
         let claimed = if first_segment {
-            (dur <= 0.0 || t + 2.0 * dur > audio.range_in) && t < seg_end
+            let run_in = crate::mp3_seam::run_in(&audio.info.codec, audio.info.sample_rate);
+            (dur <= 0.0 || t + 2.0 * dur + run_in > audio.range_in) && t < seg_end
         } else {
             t >= seg.start && t < seg_end
         };
@@ -4900,10 +4961,7 @@ fn take_audio(
     // lost. Vorbis, whose blocks are of two sizes, is asked by a rule of its
     // own ([`Stated::block_before_a_hole`]); TrueHD and MLP, whose MP4 samples
     // hold several frames, are left as they are.
-    let range_end = if comes_as_stills(&src.video)
-        && !src.video.variable_rate
-        && audio.range_out < audio.planned_out - on_a_picture_slack(&src.video)
-    {
+    let range_end = if stills && audio.range_out < audio.planned_out - slack {
         audio.range_out
     } else {
         audio.range_out.max(audio.planned_out)
@@ -8195,6 +8253,43 @@ fn put_back_together<'a, I>(
     track.came = time(packet).map(|(t, dur)| t + dur);
 }
 
+/// `packet` as `octx` takes it: an Opus packet of one byte, for a transport
+/// stream, in the other form that says the same.
+///
+/// **Silence coded with DTX is such packets**, the byte that says how the
+/// frames are coded and frames of no length behind it, and libavformat's
+/// transport stream muxer refuses any Opus packet under two bytes: a call or
+/// a browser's recording could not be cut to a `.ts` across a pause,
+/// "Invalid data found when processing input". RFC 6716 has a second way to
+/// write the same frames (3.2.5, code 3): their number in a byte of its own.
+pub(crate) fn opus_for_a_ts(octx: &ff::format::context::Output, packet: ff::Packet) -> ff::Packet {
+    if packet.size() != 1
+        || !octx.format().name().contains("mpegts")
+        || octx.stream(packet.stream()).is_none_or(|s| s.parameters().id() != ff::codec::Id::OPUS)
+    {
+        return packet;
+    }
+    let Some(data) = packet.data().and_then(opus_in_two_bytes) else { return packet };
+    let mut out = ff::Packet::copy(&data);
+    // The times, the flags, the stream and the side data.
+    // SAFETY: both packets are whole and held here; only `out`'s properties
+    // are written, its data left as it is.
+    if unsafe { ff::ffi::av_packet_copy_props(ff::packet::Mut::as_mut_ptr(&mut out), ff::packet::Ref::as_ptr(&packet)) } < 0 {
+        return packet;
+    }
+    out.set_stream(packet.stream());
+    out
+}
+
+/// One Opus packet of a single byte, as two: one frame of no length, or two.
+fn opus_in_two_bytes(data: &[u8]) -> Option<[u8; 2]> {
+    match *data {
+        [toc] if toc & 3 == 0 => Some([toc | 3, 1]),
+        [toc] if toc & 3 == 1 => Some([toc | 3, 2]),
+        _ => None,
+    }
+}
+
 /// Whether a field coded on its own, shown at `t`, can be the other half of
 /// the frame whose first field was shown at `first`: half a frame on, or on
 /// the same stamp.
@@ -8279,7 +8374,11 @@ fn sound_stored_ahead(
     if std::env::var("SMARTCUT_DEBUG").is_ok() {
         crate::say!("  sound looked for ahead of the pictures: met {met:.4}, segment from {:.4}", seg.start);
     }
-    let landing = (seg.start - 0.5).max(0.0);
+    let run_in = match audio.mode {
+        AudioMode::Reencode => crate::mp3_seam::run_in(&audio.info.codec, audio.info.sample_rate),
+        _ => 0.0,
+    };
+    let landing = (seg.start - 0.5 - run_in).max(0.0);
     let reel = std::ptr::from_ref(src) as usize;
     let known = writer.audio.get(audio.track).and_then(|t| t.known);
     if known.is_some_and(|(of, from, to)| of == reel && (landing < from || landing > to + 1.0)) {
@@ -8430,6 +8529,131 @@ where
     Ok(())
 }
 
+/// Whether a picture at `t` is the entry point `at`: within half a frame of
+/// it, and no other entry point is nearer to the picture.
+///
+/// **Half a frame of the average is not half a picture.** Of a recording coded
+/// in key pictures alone that mostly stands still (MJPEG, ProRes, H.264 with
+/// `-g 1`: 12 a second on the average, 30 where it moves), the picture before
+/// the entry point was within it too, and a key picture: every copy began one
+/// picture early, 33 ms late against its sound.
+///
+/// Asked of the entry points rather than of a shorter frame, so that a picture
+/// whose time is not quite the one the index gave (one placed by its order) is
+/// met as it always was, wherever there is no other it could be. An entry
+/// point within a millisecond of another is the same one listed twice.
+fn is_entry_point(points: &[crate::AccessPoint], at: f64, t: f64, fd: f64) -> bool {
+    if (t - at).abs() >= fd / 2.0 {
+        return false;
+    }
+    // The point asked for, as the list has it: `at` itself nearly always.
+    let own = points
+        .iter()
+        .map(|p| p.time)
+        .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+        .filter(|own| (own - at).abs() < fd / 2.0)
+        .unwrap_or(at);
+    let off = (t - at).abs().min((t - own).abs());
+    !points.iter().any(|p| (p.time - t).abs() + 1e-3 < off)
+}
+
+/// How far ahead of a copy's first picture one is that is shown before it: a
+/// quarter of a frame, or half the shortest a picture is up where that is
+/// less. `shortest_half` is [`crate::hidden_ahead`]'s answer.
+///
+/// A recording that mostly stands still has pictures closer together than a
+/// quarter of its average frame (60 a second where it moves, 12 on the
+/// average), and an open GOP's last leading picture went into the copy: one
+/// too many, and those after it up to 0.37 s early. Anywhere else a quarter of
+/// a frame stays, which allows for times that are not quite even.
+fn leads_by(fd: f64, shortest_half: f64) -> f64 {
+    if fd / 4.0 < shortest_half * 1.5 {
+        fd / 4.0
+    } else {
+        shortest_half
+    }
+}
+
+#[cfg(test)]
+mod entry_point_tests {
+    use super::{is_entry_point, leads_by};
+
+    fn at(times: &[f64]) -> Vec<crate::AccessPoint> {
+        times
+            .iter()
+            .map(|&time| crate::AccessPoint {
+                time,
+                lead_start: time,
+                lead_indices: Vec::new(),
+                droppable: true,
+                pos: -1,
+                measured: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_picture_before_is_not_the_entry_point() {
+        // 30 a second where it moves, 12 on the average, all of them keys.
+        let fd = 1.0 / 12.0;
+        let points = at(&[9.0, 9.0 + 1.0 / 30.0, 9.0 + 2.0 / 30.0, 12.0]);
+        let asked = points[1].time;
+        for (i, p) in points.iter().enumerate() {
+            assert_eq!(is_entry_point(&points, asked, p.time, fd), i == 1, "{i}");
+        }
+        // A picture placed a little off the time the index gave is still it.
+        assert!(is_entry_point(&points, asked, asked + 0.01, fd));
+        assert!(is_entry_point(&points, asked, asked - 0.01, fd));
+    }
+
+    #[test]
+    fn an_entry_point_is_met_as_it_was_where_nothing_else_is_near() {
+        let fd = 1001.0 / 30000.0;
+        let one = at(&[0.0, 0.5, 1.0]);
+        for off in [0.0, 1e-5, -1e-3, 0.016, -0.016] {
+            assert!(is_entry_point(&one, 0.5, 0.5 + off, fd), "{off}");
+            // Nor does the list have to hold it, or anything.
+            assert!(is_entry_point(&[], 0.5, 0.5 + off, fd), "{off}");
+            assert!(is_entry_point(&one, 0.7, 0.7 + off, fd), "{off}");
+        }
+        assert!(!is_entry_point(&one, 0.5, 0.5 + fd / 2.0, fd));
+        // The time asked for beside the point the list has.
+        assert!(is_entry_point(&one, 0.51, 0.5, fd));
+        // One key listed twice, either way round, and out of order.
+        let twice = at(&[1.0, 0.5005, 0.5, 0.0]);
+        for a in [0.5, 0.5005] {
+            assert!(is_entry_point(&twice, a, 0.5, fd) && is_entry_point(&twice, a, 0.5005, fd));
+        }
+        // On a millisecond clock at a constant rate, all of them keys.
+        let ms: Vec<f64> = (0..300).map(|n| (n as f64 * fd * 1e3).round() / 1e3).collect();
+        let keys = at(&ms);
+        for (n, &asked) in ms.iter().enumerate() {
+            let met: Vec<usize> = (0..300).filter(|&i| is_entry_point(&keys, asked, ms[i], fd)).collect();
+            assert_eq!(met, [n]);
+        }
+    }
+
+    #[test]
+    fn a_leading_picture_is_told_by_the_shortest_there_is() {
+        let half = crate::hidden_ahead;
+        // 60 where it moves, 12 on the average; and 30 of 7.
+        for (fast, average) in [(60.0, 12.0), (30.0, 7.0), (30.0, 1.0)] {
+            let fd = 1.0 / average;
+            assert!(leads_by(fd, half(fd, fast, 0.0)) < 0.9 / fast);
+            // What the pictures were measured at, where the rate says nothing.
+            assert!(leads_by(fd, half(fd, 90000.0, 1.0 / fast)) < 0.9 / fast);
+        }
+        // Constant, fields declared, pulldown, a wandering phone, nothing
+        // measured: a quarter of a frame, as it was.
+        let fd = 1001.0 / 30000.0;
+        for (fd, rate, closest) in
+            [(fd, 1.0 / fd, 0.0), (fd, 2.0 / fd, 0.0), (fd * 1.25, 1.0 / fd, 0.0), (fd, 30.0, 0.0295), (fd, 0.0, 0.0)]
+        {
+            assert_eq!(leads_by(fd, half(fd, rate, closest)), fd / 4.0);
+        }
+    }
+}
+
 /// Take the segment's packets straight from the source, untouched.
 fn copy_segment(
     src: &Source,
@@ -8473,6 +8697,7 @@ fn copy_segment(
     // first, looked like a seek that had overshot, and stopped the cut. See
     // [`stretch_bytes`].
     let (floor, wall) = stretch_bytes(src, seg, fd / 2.0);
+    let ahead_of_it = leads_by(fd, crate::hidden_ahead(fd, src.video.base_rate, src.video.closest));
     let mut read_at: Option<u64> = None;
     // Owed to the copy's first picture: see [`head_palette`].
     let mut palette_owed = head_palette(&ictx, &src.input.url, ist_index);
@@ -8629,7 +8854,8 @@ fn copy_segment(
     let until_at: Option<u64> = seg.copy_until.filter(|_| pes_timed).and_then(|until| {
         src.points
             .iter()
-            .find(|p| (p.time - until).abs() < fd / 2.0)
+            .filter(|p| (p.time - until).abs() < fd / 2.0)
+            .min_by(|a, b| (a.time - until).abs().total_cmp(&(b.time - until).abs()))
             .and_then(|p| u64::try_from(p.pos).ok())
     });
     // One flag per stream being gathered. The read stops when every one of
@@ -8931,7 +9157,14 @@ fn copy_segment(
         };
         if !started {
             // Roll forward to the entry point.
-            if !((t - seg.start).abs() < fd / 2.0 && entry_like(&packet)) {
+            //
+            // **A key picture an edit list hides is not it, unless it stands
+            // where the entry point does.** The list of them leaves such a one
+            // out (see [`crate::assemble`]), so nothing there says that it is
+            // another: a ProRes clip trimmed by `ffmpeg -ss ... -c copy` began
+            // on the picture before the first one it shows.
+            let hidden = (t - seg.start).abs() > 1e-3 && crate::hidden_by_edit(&packet);
+            if hidden || !(is_entry_point(&src.points, seg.start, t, fd) && entry_like(&packet)) {
                 // A keyframe beyond the target means the entry point is
                 // already behind us, and this is the first picture a copy
                 // could have started on instead.
@@ -8954,7 +9187,18 @@ fn copy_segment(
         //
         // Nor held back by a field whose other half was lost: the picture
         // after it opens a frame of its own.
-        first_field = first_field.filter(|&(_, first)| one_frame(first, t, fd));
+        //
+        // **Nor by a second field that lost its first**, taken above for one
+        // that opens a pair. Where no B picture comes to put the pairs right
+        // again, such a field stands open when the ending access point
+        // arrives half a frame on, and the copy ran on into it and the frame
+        // after.
+        first_field = first_field.filter(|&(_, first)| {
+            one_frame(first, t, fd)
+                && !seg.copy_until.is_some_and(|until| {
+                    first < until - fd / 4.0 && (t - until).abs() < fd / 4.0 && entry_like(&packet)
+                })
+        });
         if last_copied && first_field.is_none() {
             video_done = true;
             continue;
@@ -8977,8 +9221,8 @@ fn copy_segment(
             // ends after it; left out, the re-encode after the copy, which
             // begins at that end, never had it (`--keep 30-40.7`: 320 of 321).
             let unmet = until - seg.end > crate::index::STRAY && t > seg.end + fd;
-            let met_as_read =
-                (t - until).abs() >= fd / 2.0 && (read_t - until).abs() < fd / 2.0 && entry_like(&packet);
+            let met = is_entry_point(&src.points, until, t, fd);
+            let met_as_read = !met && is_entry_point(&src.points, until, read_t, fd) && entry_like(&packet);
             // **Not on a picture before that entry point whose time alone is
             // past it.** Every picture decoded ahead of an entry point is shown
             // ahead of it, so one read before the point's byte and shown past
@@ -8998,7 +9242,7 @@ fn copy_segment(
                 && !doubted
                 && packet.pts() == Some(pts)
                 && t > until + fd
-                && (t - until).abs() >= fd / 2.0
+                && !met
                 && read_at.zip(until_at).is_some_and(|(at, k)| at.saturating_add(UNTIL_SLACK) < k)
                 && next_picture_shown(ist_index, in_tb, src.start_time, &mut ahead, &mut packets)
                     .is_some_and(|next| next <= until + fd);
@@ -9012,7 +9256,7 @@ fn copy_segment(
             }
             if met_as_read && t < seg.end - fd / 2.0 {
                 last_copied = true;
-            } else if (((t - until).abs() < fd / 2.0 || met_as_read) && entry_like(&packet))
+            } else if ((met || met_as_read) && entry_like(&packet))
                 || t > until + fd
                 || unmet
             {
@@ -9031,7 +9275,7 @@ fn copy_segment(
         // they have no display slot here -- and the planner has established
         // that none of them is a reference.
         let a = *anchor.get_or_insert(t);
-        if t < a - fd / 4.0 {
+        if t < a - ahead_of_it {
             continue;
         }
         let data = packet.data().unwrap_or(&[]);
@@ -14270,6 +14514,30 @@ fn drain_encoder_shown(
     }
 }
 
+/// How far behind the picture before it one has to be shown at least, in the
+/// timeline's units (`field` seconds each).
+///
+/// One unit, but in a recording with edits 2 ms, or half the closest two of
+/// its pictures come (`least`) where that is less, and never under 1 ms. **An edit that begins
+/// inside a picture** -- a clip split between two of them, which is how an
+/// editor that counts in anything but pictures splits it -- has that picture
+/// stamped where it would have begun, up to its whole length before the
+/// joint: ahead of the last one of the edit in front. Written so, the times
+/// went back by some milliseconds once, and a reader on FFmpeg, met by that,
+/// takes the decode times for the shown ones from there on: everything after
+/// the joint 0.4 to 1.2 s ahead of its sound. Shown just after the picture
+/// before it, for the little there is of it, every picture behind it stays at
+/// its own time. And 2 ms, since a unit of a varying recording's timeline is
+/// far finer than the milliseconds a `.mkv` counts in, where two pictures a
+/// unit apart are on one instant again.
+fn edits_apart(edits: bool, least: f64, field: f64) -> i64 {
+    if !edits || !(field > 0.0) {
+        return 1;
+    }
+    // A hair off, so that a whole number of units is not rounded up to one more.
+    (((least / 2.0).clamp(1e-3, 2e-3) / field - 1e-6).ceil() as i64).max(1)
+}
+
 /// Decode the pictures this segment covers and encode them afresh.
 fn reencode_segment(
     src: &Source,
@@ -14531,6 +14799,8 @@ fn reencode_segment(
     let mut last_begins: i64 = 0;
     // The last picture placed: its time, and its place. See `place!`.
     let mut placed_last: Option<(f64, i64)> = None;
+    let edited = !src.edits.is_empty();
+    let apart = edits_apart(edited, least, field);
 
     macro_rules! place {
         ($f:expr, $t:expr) => {{
@@ -14549,10 +14819,10 @@ fn reencode_segment(
             // by their order from there on -- everything after the joint
             // 0.73 s ahead of its sound. The one after is two units on, so it
             // stays where it was. Not where the times go back, which is
-            // damage.
+            // damage, unless the recording has edits: see [`edits_apart`].
             if let Some((before, at)) = placed_last {
-                if t > before && display <= at {
-                    display = at + 1;
+                if t > before || edited {
+                    display = display.max(at + apart);
                 }
             }
             // Read by the next one, which the last use of this has none of.
@@ -19906,10 +20176,17 @@ fn cut_into(
                  wrong times, or with parts of it missing"
             } else if family == "avi" {
                 "has no WAVE format tag for it, which is how an AVI names its sound"
+            } else if family == "asf" && what == "pictures" {
+                "has no fourcc for it, which is how an ASF file names its pictures"
+            } else if family == "ps" && what == "pictures" {
+                "would be written without its codec named, which a program stream leaves to be \
+                 told from the pictures, and nobody could read them back"
             } else if family == "asf" {
                 "has no WAVE format tag for it, which is how an ASF file names its sound"
             } else if family == "ogg" {
                 "has no Ogg mapping for it"
+            } else if family == "nut" {
+                "drops the length of its blocks, without which nothing can decode it"
             } else {
                 "has no box for it"
             };
@@ -20413,11 +20690,20 @@ fn cut_into(
     //
     // A .mov has no place for it in this muxer at any setting, and a
     // transport stream only in the recording's own map.
+    //
+    // **Nor does a Matroska file keep it where they are not all Dolby
+    // Vision**: it needs no leave to write the record, and a phone's clip with
+    // a plain HDR one joined on claimed Dolby Vision to its end with an RPU on
+    // half its pictures.
+    let mut dovi_unsaid = false;
     let dovi_record = declares_dovi(&params) && !signalling.strip_dovi && {
         let throughout = !made && all_dovi(&params, reels, &reel_plans, master);
         let keeps = match octx.format().name() {
             "mp4" => throughout,
-            "matroska" | "webm" => true,
+            "matroska" | "webm" => {
+                dovi_unsaid = !throughout;
+                throughout
+            }
             _ => tables.as_ref().is_some_and(|t| {
                 let of = |t: &crate::si::Service| t.stream(ours).map(|es| es.descriptors.len());
                 of(t) != of(&t.without_stream_descriptor(ours, 0xB0))
@@ -20446,7 +20732,7 @@ fn cut_into(
     }
     // The containers that keep a ProRes or HAP fourcc. See `source_tag`.
     let keeps_fourcc = matches!(octx.format().name(), "mov" | "matroska");
-    let into_avi = octx.format().name() == "avi";
+    let (into_avi, into_asf) = (octx.format().name() == "avi", octx.format().name() == "asf");
     // DTS trails PTS by the stream's reorder depth. Being generous costs
     // nothing: the muxer writes an edit list for the negative lead-in,
     // just as it would for any encoder's output.
@@ -20559,7 +20845,7 @@ fn cut_into(
             // rewritten at a seam cannot carry it, the claim comes off with
             // them, and the copied pictures' RPUs with it. See
             // [`dovi_fallback`].
-            if signalling.strip_dovi {
+            if signalling.strip_dovi || dovi_unsaid {
                 drop_dovi(ost.parameters().as_mut_ptr());
             }
             // An `hvcC` from a muxer older than the standard says version 0.
@@ -20604,9 +20890,9 @@ fn cut_into(
             // 4:2:2, `ULRG` RGB ...). Left to the muxer every copy said
             // `ULRA`, the first tag listed for the codec, and a 4:2:0
             // recording cut into .mkv/.avi/.mov decoded as RGBA: "Insufficient
-            // data for a plane" on every picture. An AVI keeps a fourcc by its
-            // nature, and the recording's is looked for among the AVI tags as
-            // well as QuickTime's.
+            // data for a plane" on every picture. An AVI and an ASF file keep a
+            // fourcc by their nature, and the recording's is looked for among
+            // the AVI tags as well as QuickTime's.
             let source_tag = (*ost.parameters().as_mut_ptr()).codec_tag;
             let tag_is_the_codec = source_tag != 0
                 && match src.video.codec.as_str() {
@@ -20618,7 +20904,7 @@ fn cut_into(
                         }
                     }
                     "utvideo" => {
-                        (keeps_fourcc || into_avi) && {
+                        (keeps_fourcc || into_avi || into_asf) && {
                             let tables = [
                                 ff::ffi::avformat_get_mov_video_tags(),
                                 ff::ffi::avformat_get_riff_video_tags(),
@@ -24698,6 +24984,35 @@ mod tests {
         // And an ordinary picture is not asked at all.
         let after: Vec<f64> = (0..64).map(|k| (101 + k) as f64 * fd).collect();
         assert_eq!(stray_slot(101.0 * fd, None, fd, &recent, &after), None);
+    }
+
+    /// Pictures of a recording with edits are kept 1 to 2 ms apart; one unit,
+    /// as ever, without edits.
+    #[test]
+    fn pictures_across_an_edit_stay_apart() {
+        let us = 5e-7;
+        assert_eq!(edits_apart(false, 1.0 / 30.0, us), 1);
+        assert_eq!(edits_apart(true, 1.0 / 30.0, us), 4000);
+        // A field of a constant 25 a second is longer than that by itself.
+        assert_eq!(edits_apart(true, 1.0 / 25.0, 1.0 / 50.0), 1);
+        // 960 a second: a push must not outrun the pictures behind it.
+        let fast = edits_apart(true, 1.0 / 960.0, us) as f64 * us;
+        assert!(fast >= 1e-3 && fast < 1.0 / 960.0, "{fast}");
+        // Overlapping edits, whose pictures came out a hair apart: still a
+        // millisecond, which is what a `.mkv` can tell apart.
+        assert_eq!(edits_apart(true, 1e-4, us), 2000);
+        assert_eq!(edits_apart(true, f64::NAN, us), 1);
+    }
+
+    /// An Opus packet of one byte says the same in two.
+    #[test]
+    fn opus_silence_in_two_bytes() {
+        assert_eq!(opus_in_two_bytes(&[0x78]), Some([0x7B, 1]));
+        assert_eq!(opus_in_two_bytes(&[0x79]), Some([0x7B, 2]));
+        // Nothing whole is one byte of these, and nothing longer is touched.
+        assert_eq!(opus_in_two_bytes(&[0x7A]), None);
+        assert_eq!(opus_in_two_bytes(&[0x7B]), None);
+        assert_eq!(opus_in_two_bytes(&[0x78, 0]), None);
     }
 
     /// What damaged packets cost a segment is the pictures of it that did not

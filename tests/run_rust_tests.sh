@@ -295,5 +295,177 @@ else
   fail=$((fail+1))
 fi
 
+# A range kept wholly inside one slide opens on its own sound, and the range
+# after it does too: counted back from the next slide, the first had the slide's
+# whole 10 s under 5 s of picture and the second lost its first 5 s. The pitch
+# says the second it was recorded at, so 7 s in is 17 s of the show (640 Hz).
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x240:r=1/10:d=60 \
+  -f lavfi -i "aevalsrc='0.4*sin(2*PI*(300*t+10*t*t))':s=48000:d=60" \
+  -c:v libx264 -preset ultrafast -c:a libmp3lame -ac 2 "$OUT/tenth.mkv"
+rm -f "$OUT/tenth.cut.mkv"
+"$BIN" "$OUT/tenth.mkv" --keep 2.4-9 --keep 14.4-26 -o "$OUT/tenth.cut.mkv" >/dev/null 2>&1
+got=$(ffmpeg -nostdin -v error -ss 7 -t 0.2 -i "$OUT/tenth.cut.mkv" -map 0:a -ac 1 -ar 8000 -f s16le - 2>/dev/null | python3 -c '
+import array, sys
+x = array.array("h", sys.stdin.buffer.read())
+print(sum(a < 0 <= b for a, b in zip(x, x[1:])) * 8000 // max(len(x), 1))')
+if [ "${got:-0}" -ge 610 ] && [ "${got:-0}" -le 670 ]; then
+  printf "  ok    %-26s %s Hz\n" "range inside one slide" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s Hz where 640 was kept\n" "range inside one slide" "${got:-none}"; fail=$((fail+1))
+fi
+
+# An .avi keeps an empty chunk for each picture that was dropped, so its table
+# is one of 25 a second whatever is missing. Read as the rate of the pictures
+# there are, it was 24.2, and the later range of a cut began elsewhere.
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x240:r=25:d=8 \
+  -vf "select='not(eq(mod(n,33),20))'" -fps_mode vfr -c:v mpeg4 -bf 0 -g 25 "$OUT/dropped.avi"
+got=$("$BIN" "$OUT/dropped.avi" --keep 1-5 --analyze 2>&1 | grep -o '[0-9.]*fps' | head -1)
+if [ "$got" = 25.000fps ]; then
+  printf "  ok    %-26s %s\n" "pictures dropped, .avi" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s where 25.000fps was recorded\n" "pictures dropped, .avi" "${got:-none}"; fail=$((fail+1))
+fi
+
+# Two edits of one recording that share a key picture: shown in the first, and
+# hidden in front of the second. The hidden one was taken for the entry point,
+# the copy ended there, and one picture too many or too few was written.
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x240:r=30000/1001:d=12 \
+  -c:v libx264 -preset veryfast -g 60 -bf 2 -video_track_timescale 30000 "$OUT/whole.mp4"
+python3 - "$OUT/whole.mp4" "$OUT/shared.mp4" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+u32 = lambda o: struct.unpack('>I', d[o:o + 4])[0]
+def kid(at, kind):
+    o = at + 8
+    while d[o + 4:o + 8] != kind: o += u32(o)
+    return o
+o = 0
+while d[o + 4:o + 8] != b'moov': o += u32(o) or len(d)  # moov is last: no offset moves
+trak = kid(o, b'trak'); at = kid(trak, b'edts'); size = u32(at)
+scale = u32(kid(o, b'mvhd') + 20)
+first = u32(at + 28)
+body = b''.join(struct.pack('>IiI', round((b - a) * scale), first + round(a * 30000), 1 << 16)
+                for a, b in [(0, 2.127), (3.361, 8)])
+new = struct.pack('>I4sI4sII', 24 + len(body), b'edts', 16 + len(body), b'elst', 0, 2) + body
+d[at:at + size] = new
+for box in (o, trak): d[box:box + 4] = struct.pack('>I', u32(box) + len(new) - size)
+open(sys.argv[2], 'wb').write(d)
+PY
+rm -f "$OUT/shared.cut.mp4"
+"$BIN" "$OUT/shared.mp4" --keep 0-5 -o "$OUT/shared.cut.mp4" >/dev/null 2>&1
+got=$(ffprobe -v error -count_frames -select_streams v -show_entries stream=nb_read_frames -of csv=p=0 "$OUT/shared.cut.mp4" 2>/dev/null)
+want=$(ffprobe -v error -select_streams v -show_entries frame=best_effort_timestamp_time -of csv=p=0 "$OUT/shared.mp4" 2>/dev/null |
+       awk -F, '$1 < 4.9999 { n++ } END { print n + 0 }')
+if [ "$want" -gt 140 ] && [ "$got" = "$want" ]; then
+  printf "  ok    %-26s %s pictures\n" "two edits, one key picture" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s pictures of %s\n" "two edits, one key picture" "${got:-none}" "$want"; fail=$((fail+1))
+fi
+
+# A screen recording that mostly stands still, trimmed by ffmpeg one picture
+# past a key picture: the edit list hides that one. Its times were asked to
+# within half the average picture, a fifteenth of a second and more, so the
+# hidden one was taken for the first shown and the cut began on it.
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x240:r=30:d=6 \
+  -vf "settb=1/90000,setpts='(N/30+4*floor(N/40))*90000'" -fps_mode passthrough -enc_time_base 1/90000 \
+  -c:v libx264 -preset ultrafast -g 20 -sc_threshold 0 -bf 0 -video_track_timescale 90000 "$OUT/still.mp4"
+ffmpeg -nostdin -v error -y -ss 5.3343 -i "$OUT/still.mp4" -t 6 -c copy "$OUT/still.trim.mp4"
+rm -f "$OUT/still.cut.mp4"
+"$BIN" "$OUT/still.trim.mp4" --keep 0-99 -o "$OUT/still.cut.mp4" >/dev/null 2>&1
+shown() { ffprobe -v error -count_frames -select_streams v -show_entries stream=nb_read_frames -of csv=p=0 "$1" 2>/dev/null; }
+got=$(shown "$OUT/still.cut.mp4"); want=$(shown "$OUT/still.trim.mp4")
+if [ "${want:-0}" -gt 20 ] && [ "$got" = "$want" ]; then
+  printf "  ok    %-26s %s pictures\n" "trimmed just past a key" "$got"; pass=$((pass+1))
+else
+  printf "  FAIL  %-26s %s pictures of %s\n" "trimmed just past a key" "${got:-none}" "$want"; fail=$((fail+1))
+fi
+
+# Opus sends a byte at a time while nobody speaks (DTX). The mpegts muxer takes
+# no packet of one, and a cut to .ts ended there with an error; the same frames
+# go in as two bytes. Eight seconds of nothing else will do.
+python3 - "$OUT/dtx.ogg" <<'PY'
+import struct, sys
+def crc(b):
+    c = 0
+    for x in b:
+        c ^= x << 24
+        for _ in range(8): c = (c << 1 ^ 0x04c11db7 if c >> 31 else c << 1) & 0xffffffff
+    return c
+def page(n, flags, at, packets):
+    h = struct.pack('<4sBBqIIIB', b'OggS', 0, flags, at, 7, n, 0, len(packets)) + bytes(map(len, packets))
+    p = bytearray(h + b''.join(packets)); p[22:26] = struct.pack('<I', crc(p)); return p
+with open(sys.argv[1], 'wb') as f:
+    f.write(page(0, 2, 0, [struct.pack('<8sBBHIHB', b'OpusHead', 1, 1, 312, 48000, 0, 0)]))
+    f.write(page(1, 0, 0, [b'OpusTags' + struct.pack('<II', 0, 0)]))
+    for k in range(8): f.write(page(k + 2, 4 * (k == 7), (k + 1) * 48000, [b'\x48'] * 50))
+PY
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=160x120:r=25:d=8 -i "$OUT/dtx.ogg" \
+  -c:v libx264 -preset ultrafast -g 25 -c:a copy "$OUT/dtx.mkv"
+for ext in ts mkv; do
+  rm -f "$OUT/dtx.cut.$ext"
+  "$BIN" "$OUT/dtx.mkv" --keep 1.2-3.2 --keep 5-7 -o "$OUT/dtx.cut.$ext" >/dev/null 2>&1
+  got=$(ffprobe -v error -select_streams a -show_entries packet=size -of csv=p=0 "$OUT/dtx.cut.$ext" 2>/dev/null |
+        awk -F, '{ n++; if (!m || $1 < m) m = $1 } END { print n + 0, m + 0 }')
+  want=$([ $ext = ts ] && echo 2 || echo 1)
+  if [ "${got% *}" -ge 199 ] && [ "${got% *}" -le 202 ] && [ "${got#* }" = "$want" ]; then
+    printf "  ok    %-26s %s packets of silence\n" "opus dtx into .$ext" "${got% *}"; pass=$((pass+1))
+  else
+    printf "  FAIL  %-26s %s packets, the smallest of %s\n" "opus dtx into .$ext" $got; fail=$((fail+1))
+  fi
+done
+
+# Dolby Vision with a clip that is not, joined into .mkv: the file said Dolby
+# Vision of all of it. The record is put into an ordinary HEVC clip by hand;
+# nothing here reads what it promises.
+if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q " libx265 "; then
+  ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 -c:v libx265 -preset ultrafast \
+    -x265-params log-level=error:keyint=25 -tag:v hvc1 "$OUT/plain.mp4"
+  python3 - "$OUT/plain.mp4" "$OUT/dovi.mp4" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+u32 = lambda o: struct.unpack('>I', d[o:o + 4])[0]
+def kid(at, kind, skip=8):
+    o = at + skip
+    while d[o + 4:o + 8] != kind: o += u32(o)
+    return o
+o = 0
+while d[o + 4:o + 8] != b'moov': o += u32(o) or len(d)  # moov is last: no offset moves
+path = [o]
+for kind in (b'trak', b'mdia', b'minf', b'stbl', b'stsd'): path.append(kid(path[-1], kind))
+path.append(kid(path[-1], b'hvc1', 16))
+end = path[-1] + u32(path[-1])
+box = struct.pack('>I4s', 32, b'dvvC') + bytes([1, 0, 8 << 1, 1 << 3 | 5, 1 << 4]) + bytes(19)
+d[end:end] = box
+for b in path: d[b:b + 4] = struct.pack('>I', u32(b) + len(box))
+open(sys.argv[2], 'wb').write(d)
+PY
+  dovi() { ffprobe -v error -select_streams v -show_entries stream_side_data=dv_profile -of csv=p=0 "$1" 2>/dev/null | tr -cd 0-9; }
+  rm -f "$OUT/dovi.alone.mkv" "$OUT/dovi.join.mkv"
+  "$BIN" "$OUT/dovi.mp4" --keep 0-2 -o "$OUT/dovi.alone.mkv" >/dev/null 2>&1
+  "$BIN" "$OUT/dovi.mp4" --keep 0-2 --join "$OUT/plain.mp4" -o "$OUT/dovi.join.mkv" >/dev/null 2>&1
+  got="$(dovi "$OUT/dovi.alone.mkv")/$([ -s "$OUT/dovi.join.mkv" ] && dovi "$OUT/dovi.join.mkv" || echo none)"
+  if [ "$got" = 8/ ]; then
+    printf "  ok    %-26s stated alone, not in the join\n" "dolby vision and plain"; pass=$((pass+1))
+  else
+    printf "  FAIL  %-26s profile alone/joined: %s\n" "dolby vision and plain" "$got"; fail=$((fail+1))
+  fi
+fi
+
+# --analyze answers as the
+# run does where --master names a recording joined on. Up to 0.9.23 it said
+# nothing of what the container cannot hold of that one.
+ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=4 -f lavfi -i sine=d=4 \
+  -c:v libx264 -preset ultrafast -c:a aac "$OUT/am1.mp4"
+ffmpeg -nostdin -v error -y -i "$OUT/am1.mp4" -c:v copy -c:a flac "$OUT/am2.mkv"
+said=""
+for o in "ts" "mpg" "avi" "mkv" "mp4 --drop-stream 9" "mkv --drop-stream 1"; do
+  set -- $o; ext=$1; shift
+  "$BIN" "$OUT/am1.mp4" --keep 1-2 --join "$OUT/am2.mkv" --master 2 "$@" --analyze -o "$OUT/am.$ext" >/dev/null 2>&1; a=$?
+  "$BIN" "$OUT/am1.mp4" --keep 1-2 --join "$OUT/am2.mkv" --master 2 "$@" -o "$OUT/am.$ext" >/dev/null 2>&1; r=$?
+  [ $a = $r ] || said="$said $ext:$a/$r"; rm -f "$OUT/am.$ext"
+done
+if [ -z "$said" ]; then echo "  ok    --analyze and the run agree on --master 2"; pass=$((pass+1))
+else echo "  FAIL  --analyze/run with --master 2:$said"; fail=$((fail+1)); fi
+
 echo "=== $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

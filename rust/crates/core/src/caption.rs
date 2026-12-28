@@ -755,7 +755,7 @@ pub struct Written {
 /// The standard's full table is a hundred and twenty-eight colours across
 /// eight maps, and a caption reaches most of them through `COL`. These are
 /// the eight the code itself names -- `RDF`, `YLF` and the rest -- and the
-/// first eight of every map, which is what a broadcast's own text is
+/// first eight of the first map, which is what a broadcast's own text is
 /// written in.
 const COLOURS: [u32; 8] = [
     0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
@@ -1195,23 +1195,23 @@ impl Pen {
                     0x89 => self.size = Size::Middle,
                     0x8A => self.size = Size::Normal,
                     // Colour by number. `0x20` chooses a colour map, which
-                    // is read past -- the eight below are the first eight of
-                    // every map -- and 0x40 to 0x4F is the foreground, which
-                    // is the one this draws with. The background and the
-                    // half-tone colours are not followed: what stands behind
-                    // a caption here is the box the window draws, not the
-                    // one the broadcaster chose.
+                    // is read past -- no broadcast looked at here writes its
+                    // letters out of any but the first -- and 0x40 to 0x4F is
+                    // the foreground, which is the one this draws with. The
+                    // background and the half-tone colours are not followed:
+                    // what stands behind a caption here is the box the window
+                    // draws, not the one the broadcaster chose.
                     //
                     // 0x48 is transparent, which is not a colour to draw
                     // letters in, and 0x49 to 0x4F are the same seven at
-                    // half their brightness.
+                    // the table's lower level, 170 of 255.
                     0x90 => {
                         if params.first() != Some(&0x20) {
                             if let Some(&c) = params.first() {
                                 match c {
                                     0x40..=0x47 => self.colour = COLOURS[(c & 0x07) as usize],
                                     0x49..=0x4F => {
-                                        self.colour = (COLOURS[(c & 0x07) as usize] >> 1) & 0x7F7F7F
+                                        self.colour = COLOURS[(c & 0x07) as usize] & 0xAAAAAA
                                     }
                                     _ => {}
                                 }
@@ -1476,6 +1476,12 @@ mod tests {
         units.extend_from_slice(&KANJI);
         let written = layout.statement(&units);
         assert_eq!(only(&written)[0].colour, 0x00FFFF);
+        // The table's darker seven, which stand at 170.
+        let mut units = statement(5, 0, &[]);
+        units.extend_from_slice(&[0x90, 0x4B]);
+        units.extend_from_slice(&KANJI);
+        let written = layout.statement(&units);
+        assert_eq!(only(&written)[0].colour, 0xAAAA00);
     }
 
     #[test]

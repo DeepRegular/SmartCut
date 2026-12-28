@@ -108,8 +108,10 @@ where there is one. The release notes link here rather than listing these.
   and add it again.
 - In a join shaped like a slide show (one still every few seconds at a constant
   rate), a range of the slide show itself that starts or ends partway through a
-  still, with a fade beside it, puts the sound of a sound-only file up to a few
-  seconds off from there on. The output with pictures is right.
+  still, with a dissolve beside it, puts the sound of a sound-only file up to a
+  few seconds off from there on. With a fade through black there, in the output
+  with pictures, about a second of the sound at the crossing can be silent or
+  come from the clip before.
 - Theora pictures SmartCut re-encodes (seams, conformed clips, transitions) can
   show partly broken in players that decode with FFmpeg 7.1 on several threads,
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is

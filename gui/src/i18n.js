@@ -73,6 +73,7 @@ const CATALOG = {
     "project.newBody":
       "現在の一覧と編集内容は破棄されます。保存していない作業は失われます。続けますか？",
     "project.newDone": "新しいプロジェクトを始めました",
+    "project.savingFirst": "プロジェクト「{name}」の保存が終わるのを待っています。いつまでも終わらないときは、「名前を付けて保存」で別の場所に保存してください",
     "project.sharesTitle": "ネットワーク上の録画",
     "project.sharesBody": "このプロジェクトは、次のコンピューターの共有フォルダーにある録画を使っています。\n\n{hosts}\n\nWindows では、開いた時点で録画を読みに行くので、そのコンピューターにサインインの情報が送られます。自分で作ったプロジェクトか、信頼できる相手から受け取ったものだけを開いてください。\n\n開きますか？",
     "project.busyWriting": "出力中は、プロジェクトを開いたり新規作成したりできません。出力が終わるのを待つか、中止してください",
@@ -1109,7 +1110,8 @@ const CATALOG = {
     "out.verifyOkCount": "ベリファイ OK: {n} フレーム",
     "out.verifyOkSound": "ベリファイ OK: 音声 {secs} 秒",
     "out.verifyMind": "（注意: {what}）",
-    "out.verifySoundShort": "音声 #{i} が映像より {secs} 秒短い",
+    "out.logHangs": "実行ログの保存先が応答しないため、ログを残さずに出力します",
+    "out.verifySoundShort": "音声 #{i} が {secs} 秒足りない",
     "out.verifySoundLong": "音声 #{i} が映像より {secs} 秒長い",
     "out.verifySoundLate": "音声 #{i} が映像より {secs} 秒遅れている",
     "out.verifySoundEarly": "音声 #{i} が映像より {secs} 秒進んでいる",
@@ -1697,6 +1699,7 @@ const CATALOG = {
     "engine.noPictureAt": "{at} 秒にはピクチャがありません",
     "engine.anotherOpened": "その間に別の録画が開かれました",
     "engine.queueBusy": "ほかの SmartCut がバッチの一覧を使用中です。もう一度試してください",
+    "engine.queueAway": "バッチの一覧を読み込めません。設定を保存しているドライブが応答していないようです",
     "engine.listEmpty": "一覧が空なので、書き出すものがありません",
     "engine.tsPrivate":
       "{path} には {codec} の音声を入れられません（TS に入れると、どのプレーヤーでも再生できません）。拡張子を音声コーデックに合わせるか、.wav か .mka にしてください",
@@ -1868,6 +1871,7 @@ const CATALOG = {
     "project.newBody":
       "The list and everything cut in it will be discarded. Any work you have not saved will be lost. Continue?",
     "project.newDone": "Started a new project",
+    "project.savingFirst": "Waiting for the project {name} to be saved. If that does not finish, save it somewhere else with Save As",
     "project.sharesTitle": "Recordings on the network",
     "project.sharesBody": "This project uses recordings in shared folders on these computers:\n\n{hosts}\n\nOn Windows, opening it reads the recordings straight away, which sends your sign-in details to those computers. Open it only if you made it yourself or it came from someone you trust.\n\nOpen it?",
     "project.busyWriting": "A project cannot be opened or started while this one is being written. Wait for it to finish, or stop it",
@@ -2835,7 +2839,8 @@ const CATALOG = {
     "out.verifyOkCount": "Checked: {n} frame{n?s}",
     "out.verifyOkSound": "Checked: {secs}s of sound",
     "out.verifyMind": " (note: {what})",
-    "out.verifySoundShort": "sound #{i} is {secs}s shorter than the pictures",
+    "out.logHangs": "The run log's folder does not answer; writing without a log",
+    "out.verifySoundShort": "sound #{i} is {secs}s too short",
     "out.verifySoundLong": "sound #{i} is {secs}s longer than the pictures",
     "out.verifySoundLate": "sound #{i} is {secs}s behind the pictures",
     "out.verifySoundEarly": "sound #{i} is {secs}s ahead of the pictures",
@@ -3413,6 +3418,7 @@ const CATALOG = {
     "engine.noPictureAt": "no picture at {at}s",
     "engine.anotherOpened": "another recording was opened in the meantime",
     "engine.queueBusy": "another SmartCut is using the batch queue; try again",
+    "engine.queueAway": "the batch queue cannot be read: the drive your settings are on does not seem to answer",
     "engine.listEmpty": "nothing to write: the list is empty",
     "engine.tsPrivate":
       "{path} cannot carry {codec} sound: no player reads it in a transport stream. Name the file for the codec, or .wav or .mka",
@@ -4045,7 +4051,7 @@ const ENGINE = [
   [/^cannot open ([\s\S]*): ([^:]*)$/, "engine.cannotOpen", (m) => ({ path: m[1], e: m[2] })],
   // Handed over with its causes (`{e:#}`): what was being written, then why.
   [
-    /^(?:[\s\S]*: )?writing (?:picture \d|a repeated picture|sound |silence in a hole|the last of the sound|what was held back)[\s\S]*: ([^:]*)$/,
+    /^(?:[\s\S]*: )?writing (?:picture \d|a repeated picture|sound |silence in a hole|the (?:last of the sound|sound before a pause)|what was held back)[\s\S]*: ([^:]*)$/,
     "engine.writeFailed",
     (m) => ({ e: m[1] }),
   ],
@@ -4247,6 +4253,7 @@ const ENGINE = [
   [/^no picture at (-?[\d.]+)s(?: in [\s\S]*)?$/, "engine.noPictureAt", (m) => ({ at: m[1] })],
   [/^another recording was opened in the meantime$/, "engine.anotherOpened", () => ({})],
   [/^the batch queue is busy; try again$/, "engine.queueBusy", () => ({})],
+  [/^the batch queue does not answer$/, "engine.queueAway", () => ({})],
   [/^nothing to write: the list is empty$/, "engine.listEmpty", () => ({})],
   // Sound written on its own under a name typed by hand (sound.rs).
   [
@@ -4298,7 +4305,7 @@ const ENGINE = [
   [/^making ([\s\S]+?)(?:: ([^:]*\(os error \d+\)))?$/, "engine.making", (m) => ({ path: m[1], because: cause(m[2]) })],
   [
     new RegExp(
-      `^(?:cannot write|writing(?! (?:picture \\d|a repeated picture|sound |silence in a hole|the last of the sound|what was held back))) (?:the (?:index|playlist|arrival times) of )?([\\s\\S]+?)(?:: (${REASON}))?$`,
+      `^(?:cannot write|writing(?! (?:picture \\d|a repeated picture|sound |silence in a hole|the (?:last of the sound|sound before a pause)|what was held back))) (?:the (?:index|playlist|arrival times) of )?([\\s\\S]+?)(?:: (${REASON}))?$`,
     ),
     "engine.writing",
     (m) => ({ path: m[1], because: cause(m[2]) }),

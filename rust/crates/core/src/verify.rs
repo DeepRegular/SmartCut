@@ -87,6 +87,11 @@ fn alike(db: f64, before: Option<f64>, after: Option<f64>) -> bool {
 /// anything that comes of that.
 pub const SOUND_SLACK: f64 = 0.5;
 
+/// How many frames of the recording's rate the output's average picture has to
+/// run for that average to say nothing about the last one's length. Past two,
+/// which a rate stated in fields comes to.
+const SPARSE: f64 = 2.2;
+
 /// How closely the output can be lined up against its sources.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Compare {
@@ -134,6 +139,13 @@ pub struct Sound {
     /// clip has fewer (see [`crate::conform::Fit::audio`]): a bilingual
     /// recording joined with a single-track one has a second track that
     /// stops where the first recording does, which is what was asked for.
+    ///
+    /// Below nought where it has to run on past them: by what the recording's
+    /// own sound, or its last picture, runs on for past the output's pictures
+    /// ([`Sound::over`]), where that is more than a quarter of a second. Only
+    /// allowed that, a cut of a recording with 18 s of sound past its last
+    /// picture was OK with 3 s taken out of the middle, and one of a slide
+    /// show whose last picture a `.mkv` gives a frame with its last 6 s gone.
     pub short: f64,
     /// How far past the end of the last picture the track's last frame is
     /// placed, by its timestamps, where that is more than nothing.
@@ -306,6 +318,12 @@ impl Report {
     /// show with a clip joined on, its last picture counted a whole slide long
     /// or cut to the slides' rate, was "68.011s against 70.000s OFF" with all
     /// of the 68.008 s of sound there.
+    ///
+    /// Held to the whole of them ([`Kept::to`]), the last picture's hold
+    /// included: whatever length a container gives that picture, the sound
+    /// under it is the recording's. Held to [`Kept::from`], which leaves the
+    /// hold out for the pictures' sake, a cut of a slide show ending 6 s into
+    /// its last picture passed with those 6 s of sound gone.
     fn as_the_source(&self, s: &Sound) -> bool {
         self.pictures
             && self.seconds >= SOUND_SLACK * self.produced as f64
@@ -313,7 +331,7 @@ impl Report {
             && self.kept.is_some_and(|k| {
                 k.fits(self.seconds)
                     && s.past <= s.over + k.slack
-                    && s.seconds >= k.from - s.short - SOUND_SLACK
+                    && s.seconds >= k.to - s.short - SOUND_SLACK
                     && s.seconds <= k.to + s.over + SOUND_SLACK
             })
     }
@@ -326,7 +344,12 @@ impl Report {
             .filter(|s| s.measured && !self.as_the_source(s))
             .filter_map(|s| {
                 let d = s.seconds - self.seconds;
-                if d > s.over + SOUND_SLACK || d < -(s.short + SOUND_SLACK) {
+                if d < -(s.short + SOUND_SLACK) {
+                    // Against what it has to run on for as well: three seconds
+                    // lost out of six past the last picture are three short,
+                    // not three longer than the pictures.
+                    Some((s.index, d + s.short.min(0.0)))
+                } else if d > s.over + SOUND_SLACK {
                     Some((s.index, d))
                 } else if s.past > s.over + SOUND_SLACK {
                     // Long by where it is laid: see [`Sound::past`].
@@ -455,6 +478,8 @@ impl Report {
                 // Not for a sliver that prints as nought.
                 if s.short >= 0.0005 {
                     format!(" ({:.3}s with none of this track in the source)", s.short)
+                } else if off && s.short < 0.0 && d < -(s.short + SOUND_SLACK) {
+                    format!(" ({:.3}s missing)", -(d + s.short))
                 } else {
                     String::new()
                 },
@@ -830,6 +855,10 @@ pub fn check_placed(
     let mut begins: Vec<Option<f64>> = vec![None; sounds.len()];
     // And whether its packets' times rise packet by packet, and the last
     // one's. Where they do not, its ends say nothing about where it is laid.
+    // Two on one time are passed over but in an `.avi`: a Matroska clock rounds
+    // short frames onto one, and a `.mkv` made of an ffmpeg `.vob` has three
+    // such pairs of AC-3 in half a minute, for which the sound of a cut of it
+    // laid 0.2 s off was called OK.
     let mut rising: Vec<(bool, Option<i64>)> = vec![(true, None); sounds.len()];
     // And the longest packet of it. **Where the track's frame is not stated**
     // -- FLAC in Matroska states none, and its frames run 96 ms -- a packet
@@ -956,6 +985,11 @@ pub fn check_placed(
         && video
             .and_then(|i| ictx.stream(i))
             .is_some_and(|s| s.parameters().id() == ff::codec::Id::VC1);
+    // **A program stream (`.mpg`, `.vob`) has one time to a pack**: of two
+    // small pictures that begin in one, libav reads both at it, however they
+    // were written. Right cuts of MPEG-4 Part 2 were "1 frame(s) at the same
+    // time as the one before" MISMATCH.
+    let in_packs = ictx.format().name() == "mpeg";
     let v_tb = video.and_then(|i| ictx.stream(i)).map(|s| f64::from(s.time_base())).unwrap_or(0.0);
     // A frame of the output, by its own rate.
     let a_frame = 1.0 / frame_rate(&ictx, video, fps);
@@ -1009,6 +1043,10 @@ pub fn check_placed(
     // it, and the last picture's time on the way.
     let mut gone = 0.0;
     let mut shown: Option<i64> = None;
+    // The pictures of a program stream since then with no time of their own
+    // (see `in_packs`), a frame each: an HEVC `.mpg` of small pictures times
+    // two in three, and the rest were "1.268s with no picture" MISMATCH.
+    let mut untimed_since = 0u32;
     // Where the output's clock starts, which is where a player counts from:
     // a time said in the report is one to go and look at. A transport stream
     // written here opens at 0.05s and an .m2ts at 0.85s, and the raw times
@@ -1253,6 +1291,8 @@ pub fn check_placed(
         let mut sound = ff::frame::Audio::empty();
         let mut first_pts: Option<i64> = None;
         let mut last_pts: Option<i64> = None;
+        // And of the packets, decoded or not: see `last_length`.
+        let mut last_packet: Option<i64> = None;
         let mut said = 0.0;
         let mut tainted = false;
         // Whether a picture came out with no presentation time and was
@@ -1383,25 +1423,31 @@ pub fn check_placed(
             // The best guess where there is no presentation time: Matroska
             // holds VC-1 by its decode times alone, and every picture of one
             // comes out of the decoder without a pts.
-            guessed |= frame.pts().is_none();
+            //
+            // Nor where a program stream's go back: libavformat makes up those
+            // that lie in one pack with another's (see `in_packs`).
+            guessed |= frame.pts().is_none() || in_packs && shown.zip(frame.pts()).is_some_and(|(w, p)| p < w);
             let pts = frame.pts().or_else(|| frame.timestamp());
             let at = pts.map(|p| (p as f64 * v_tb - origin).max(0.0)).unwrap_or(0.0);
             // The time without a picture this one ends, as counted into `gone`.
             let mut counted = 0.0;
+            let untold = in_packs && frame.pts().is_none();
             if let Some(p) = pts {
                 first_pts = Some(first_pts.map_or(p, |f: i64| f.min(p)));
                 last_pts = Some(last_pts.map_or(p, |l: i64| l.max(p)));
-                if let Some(was) = shown.filter(|&w| p > w) {
-                    let gap = (p - was) as f64 * v_tb;
+                if let Some(was) = shown.filter(|&w| p > w && !untold) {
+                    let gap = (p - was) as f64 * v_tb - untimed_since as f64 * gap_frame;
                     if gap > 2.5 * gap_frame {
                         gone += gap - gap_frame;
                         counted = gap;
                     }
                 }
-                if shown.is_none_or(|w| p > w) {
+                if !untold && shown.is_none_or(|w| p > w) {
                     shown = Some(p);
+                    untimed_since = 0;
                 }
             }
+            untimed_since += u32::from(untold);
             report.produced += 1;
             let broken = damaged(frame);
             if broken {
@@ -1536,7 +1582,7 @@ pub fn check_placed(
                         report.damaged_in_source += 1;
                     }
                     if let (Some((src, out)), Some(p)) = (stood, frame.pts()) {
-                        if !seen.damaged && !broken && on_one_instant(seen.t - src, p - out, v_tb) {
+                        if !in_packs && !seen.damaged && !broken && on_one_instant(seen.t - src, p - out, v_tb) {
                             report.doubled += 1;
                             report.first_doubled.get_or_insert(at);
                         }
@@ -1616,7 +1662,11 @@ pub fn check_placed(
         let codec = video.and_then(|i| ictx.stream(i)).map_or(ff::codec::Id::None, |s| s.parameters().id());
         let frame_of = |p: &Piece| p.src.video.frame_duration();
         let least = pieces.iter().map(frame_of).filter(|f| f.is_finite() && *f > 0.0).fold(a_frame, f64::min);
-        let codec = if decoding_times { ff::codec::Id::None } else { codec };
+        // Nor by times libavformat made up, a P picture's of MPEG-4 Part 2 in
+        // a program stream behind the B picture before it: right cuts were "23
+        // frame(s) do not match the source's" MISMATCH.
+        let made_up = in_packs && codec == ff::codec::Id::MPEG4;
+        let codec = if decoding_times || made_up { ff::codec::Id::None } else { codec };
         let mut order = crate::preview::ShownOrder::new(codec, least);
         let mut packets = match &untimed {
             Some(u) => u.paired(ictx.read_packets(), video.unwrap_or(usize::MAX)),
@@ -1632,6 +1682,7 @@ pub fn check_placed(
                 if let Some(u) = untimed.as_mut() {
                     u.place(&mut packet, doubted);
                 }
+                last_packet = last_packet.max(packet.pts());
                 // Decoded all the same, which shows the picture before again
                 // and changes nothing a decoder keeps, so that `on_picture`
                 // can pair it with a still of the recording's own.
@@ -1673,7 +1724,7 @@ pub fn check_placed(
                     let at = p as f64 * tb - origin;
                     begins[k] = Some(begins[k].map_or(at, |b: f64| b.min(at)));
                     let (up, was) = &mut rising[k];
-                    *up &= was.is_none_or(|w| p > w);
+                    *up &= was.is_none_or(|w| p > w || p == w && !avi_out);
                     *was = Some(p);
                 }
                 // What this packet holds, by its samples; `None` where
@@ -1846,13 +1897,27 @@ pub fn check_placed(
         // that picture 40 ms on. Counted a whole frame of the average past
         // it, the pictures of a faithful .mp4 cut ran 1.1 s longer than they
         // do and its sound was called OFF.
+        //
+        // **Nor on pictures that come far slower than the last recording's
+        // rate**, for the same reason: a 30 fps recording of a dozen pictures,
+        // too few for its holds to call it a variable one, whose last came at
+        // 40 s of 60 s of sound, averaged 5.6 s a picture, and a right cut of
+        // it was called "5.592s ahead of the pictures" OFF. And a 25 fps one
+        // with 2.8 s of its pictures lost, two pieces of 5 s in all, averaged
+        // 0.093 s and was "0.059s ahead". What the track says where that is
+        // more (an `.mp4` counts its length on the decoding clock, which may
+        // end in front of the last picture), or a frame of the recording's.
+        let sparse = pieces
+            .last()
+            .map(|p| p.src.video.frame_rate)
+            .filter(|&rate| shaped_alike && rate.is_finite() && rate * a_frame > SPARSE);
         let last_length = match (last_pts, track_end(&ictx, video)) {
             (Some(l), Some(end)) => {
                 let held = end - l as f64 * v_tb;
                 if held > a_frame * 1.5 || (varies && held > 0.0 && held.is_finite()) {
                     held
                 } else {
-                    a_frame
+                    sparse.map_or(a_frame, |rate| if held.is_finite() { held.max(1.0 / rate) } else { a_frame })
                 }
             }
             // **Nor, where nothing states an end, the average either.** A
@@ -1864,10 +1929,19 @@ pub fn check_placed(
             // file says; a range ending in a hold, whose last picture a
             // stream of this kind does not hold to the end, still reads as
             // short of its sound.
-            (Some(_), None) => match pieces.last().map(|p| &p.src.video) {
-                Some(v) if v.variable_rate && v.least_gap() > 0.0 => v.least_gap().min(a_frame),
-                _ => a_frame,
-            },
+            //
+            // **And past the last picture that decodes, up to the last packet**,
+            // which a recording that breaks off in the middle of a picture ends
+            // on, copied with the rest: what it holds is counted by its packets
+            // (see [`held_in`]), and a right `.m2ts` cut to the end of one was
+            // "0.083s behind the pictures" OFF.
+            (Some(l), None) => {
+                let one = match pieces.last().map(|p| &p.src.video) {
+                    Some(v) if v.variable_rate && v.least_gap() > 0.0 => v.least_gap().min(a_frame),
+                    _ => sparse.map_or(a_frame, |rate| 1.0 / rate),
+                };
+                one + broken_off(last_packet.map_or(0.0, |p| (p - l) as f64 * v_tb), one)
+            }
             _ => a_frame,
         };
         report.seconds = if report.pictures {
@@ -2095,6 +2169,15 @@ pub fn check_placed(
                     // [`Sound::step`]. Only where the output's tracks can be
                     // told for the recordings' own.
                     let own = |p: &Piece| places.is_some() || written >= p.src.audios.len();
+                    // What of that the output's own pictures do not show, and
+                    // its sound has to run on for: see [`Sound::short`].
+                    let on = match (report.kept, heard.last()) {
+                        (Some(k), Some(p)) if own(p) && !crossings => {
+                            over + if with_pictures { k.to - report.seconds } else { 0.0 }
+                        }
+                        _ => 0.0,
+                    };
+                    let on = if on > SOUND_SLACK / 2.0 { on } else { 0.0 };
                     let over = over
                         + if with_pictures { unheld } else { lead_told }
                         + filled.get(k).copied().unwrap_or(0.0);
@@ -2140,8 +2223,25 @@ pub fn check_placed(
                     // where the pictures vary (see `last_length`). Early by
                     // what the track lacks elsewhere is allowed, as its
                     // length is.
+                    //
+                    // **But in an `.avi`**, which starts every track at nought
+                    // and so says nothing at the head: its pictures lie on a
+                    // grid of its own, a frame of the recording's more is
+                    // given, and a hold it does not show is `last_held` below
+                    // (nor does it say how long its last picture is: a right
+                    // cut was "0.055s behind"). ffmpeg leaves one
+                    // frame empty after the first picture where MP3 lies
+                    // beside it, which makes the recording a varying one, and
+                    // a cut of it with the sound 0.4 s early was called OK.
+                    let slack_there = if varies {
+                        let rate = heard.last().map_or(0.0, |p| p.src.video.frame_rate);
+                        slack + a_frame.max(if rate > 0.0 { 1.0 / rate } else { 0.0 })
+                    } else {
+                        slack
+                    };
                     let tail = || {
-                        let (_, h) = heard.last().zip(held.last()).filter(|(p, _)| timed && own(p) && !varies)?;
+                        let (_, h) =
+                            heard.last().zip(held.last()).filter(|(p, _)| timed && own(p) && (!varies || avi_out))?;
                         let e = h.tail.get(at).copied().flatten()?;
                         let elsewhere = before_the_end(elsewhere, e);
                         pictures_begin?;
@@ -2156,9 +2256,9 @@ pub fn check_placed(
                         // packet of both tracks in the recording's own place.
                         let half = longest.get(k).filter(|_| rounded.get(k) == Some(&true)).map_or(0.0, |l| l / 2.0);
                         let up = e + h.last_held;
-                        if lag > up + slack + half {
+                        if lag > up + slack_there + half {
                             Some(lag - up)
-                        } else if lag < e - elsewhere - h.rest - slack {
+                        } else if lag < e - elsewhere - h.rest - slack_there {
                             Some(lag - e + elsewhere + h.rest)
                         } else {
                             None
@@ -2181,7 +2281,7 @@ pub fn check_placed(
                         measured,
                         over,
                         step,
-                        short,
+                        short: short - on,
                         past: match (s.4, pictures_end) {
                             (Some(e), Some(p)) => (e - p).max(0.0),
                             _ => 0.0,
@@ -3456,9 +3556,9 @@ fn held_in(p: &Piece, last: bool, stop: &AtomicBool) -> Option<Held> {
                 // correct `--keep 0-6` was "0.087s ahead of the pictures" OFF.
                 held.opens_late[k] =
                     !seam && ahead <= 0.0 && !spans.iter().any(|s| s.1 > first - 0.25 && s.0 <= first);
-                held.head[k] = from(first).map(|hi| {
-                    let latest = after_a_sliver(spans, first, end).unwrap_or(hi);
-                    (from(early).unwrap_or(hi).min(first) - first, latest - first)
+                held.head[k] = from(first).and_then(|hi| {
+                    let latest = after_a_sliver(spans, first, end).unwrap_or(Some(hi))?;
+                    Some((from(early).unwrap_or(hi).min(first) - first, latest - first))
                 });
             }
         }
@@ -3498,6 +3598,14 @@ fn on_one_instant(apart: f64, ticks: i64, tb: f64) -> bool {
     ticks == 0 && apart > (1.5 * tb).max(0.002)
 }
 
+/// How much further a file's last picture runs than the last one that decodes,
+/// where its last packet is `past` that one's time and a frame is `one`: a
+/// second field, half a frame on, is the same picture, and half a second on
+/// (a damaged time) is no picture's place.
+fn broken_off(past: f64, one: f64) -> f64 {
+    if past > 0.75 * one && past < SOUND_SLACK { past } else { 0.0 }
+}
+
 /// Where the sound goes on after a hole, where a range opens at `first` in the
 /// last packet before it. **The cut leaves that packet out**: the output's
 /// first copied frame of sound is one that begins in the range (`min_start`
@@ -3505,10 +3613,15 @@ fn on_one_instant(apart: f64, ticks: i64, tb: f64) -> bool {
 /// 1.26 s, `--keep 0.80-3` was "0.458s behind the pictures" OFF with every
 /// frame in its place. A cut that re-encodes has the rest of the packet, so
 /// this is only the latest its sound may begin. `None` where no hole follows.
-fn after_a_sliver(spans: &[(f64, f64)], first: f64, end: f64) -> Option<f64> {
+///
+/// `Some(None)` where nothing begins in the rest of the range, which ends at
+/// `end`: the cut may have none of the track there, and its first sound is the
+/// next range's, wherever that has it. AAC lost from 0.52 s to 2.52 s, `--keep
+/// 0.51-1.12 --keep 6.884-9` was "0.606s behind the pictures" OFF.
+fn after_a_sliver(spans: &[(f64, f64)], first: f64, end: f64) -> Option<Option<f64>> {
     let (from, to) = spans.iter().copied().filter(|s| s.0 < first && s.1 > first).max_by(|x, y| x.1.total_cmp(&y.1))?;
-    let next = spans.iter().map(|s| s.0).filter(|&t| t >= first && t < end).reduce(f64::min)?;
-    (next > to + (to - from) / 2.0).then_some(next)
+    let next = spans.iter().map(|s| s.0).filter(|&t| t >= first && t < end).reduce(f64::min);
+    next.is_none_or(|next| next > to + (to - from) / 2.0).then_some(next)
 }
 
 /// How much sound a source's packet holds, for [`held_in`]: what it states,
@@ -4497,7 +4610,7 @@ fn frame_rate(ictx: &crate::input::Demux, video: Option<usize>, fallback: f64) -
 #[cfg(test)]
 mod tests {
     use super::{
-        after_a_sliver, before_a_hole, before_the_end, closest, copied_to_the_end, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, on_one_instant, own_ends, rest_of_the_last, run_on, silence_holds,
+        after_a_sliver, before_a_hole, before_the_end, broken_off, closest, copied_to_the_end, covered, empty_first, front_of, gap_step, held_on, hole_in, holes, in_front, late_start, on_one_instant, own_ends, rest_of_the_last, run_on, silence_holds,
         unstated_length, Held, Kept, Report, Sound, Stops,
     };
 
@@ -4720,6 +4833,21 @@ mod tests {
         assert_eq!(report(70.6, 14).sound_off().len(), 1);
         // Not where the pictures are close enough to say it.
         assert_eq!(report(68.011, 2100).sound_off().len(), 1);
+        // Nor with the sound under the last picture's hold gone.
+        let mut lost = report(58.0, 14);
+        lost.kept = Some(Kept { from: 56.0, to: 68.008, slack: 10.5, holes: None });
+        assert_eq!(lost.sound_off().len(), 1);
+        // Nor with some of what runs on past the last picture gone.
+        let past = |seconds: f64| Report {
+            sounds: vec![Sound { index: 1, seconds, measured: true, short: -17.946, past: 17.95, over: 17.946, step: None }],
+            kept: Some(Kept { from: 38.054, to: 38.054, slack: 6.0, holes: None }),
+            seconds: 38.05,
+            ..report(0.0, 5)
+        };
+        assert!(past(56.0).sound_off().is_empty());
+        let off = past(52.992).sound_off();
+        assert!(off.len() == 1 && (off[0].1 + 3.004).abs() < 0.001);
+        assert!(past(52.992).lines().iter().any(|l| l.contains("(3.004s missing)") && l.ends_with("OFF")));
     }
 
     /// A track laid 100 ms late holds all its samples and ends inside half a
@@ -4966,6 +5094,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_may_break_off_in_a_picture() {
+        let f = 1001.0 / 30000.0;
+        assert_eq!(broken_off(3.0 * f, f), 3.0 * f);
+        // All of it decoded, a second field, and a damaged time.
+        assert_eq!(broken_off(0.0, f), 0.0);
+        assert_eq!(broken_off(f / 2.0, f), 0.0);
+        assert_eq!(broken_off(23.0, f), 0.0);
+    }
+
+    #[test]
     fn a_range_may_open_on_the_last_of_the_sound_before_a_hole() {
         let f = 0.02;
         let run = |a: usize, b: usize| (a..b).map(|i| (i as f64 * f, (i + 1) as f64 * f)).collect::<Vec<_>>();
@@ -4973,13 +5111,14 @@ mod tests {
         assert_eq!(after_a_sliver(&spans, 0.395, 3.0), None);
         spans.extend(run(60, 100));
         // 5 ms of the last packet left, and 15; and in the one before it.
-        assert_eq!(after_a_sliver(&spans, 0.795, 3.0), Some(1.2));
-        assert_eq!(after_a_sliver(&spans, 0.785, 3.0), Some(1.2));
+        assert_eq!(after_a_sliver(&spans, 0.795, 3.0), Some(Some(1.2)));
+        assert_eq!(after_a_sliver(&spans, 0.785, 3.0), Some(Some(1.2)));
         assert_eq!(after_a_sliver(&spans, 0.775, 3.0), None);
-        // In the run, in the hole, and with nothing after it in the range.
+        // In the run and in the hole.
         assert_eq!(after_a_sliver(&spans, 0.395, 3.0), None);
         assert_eq!(after_a_sliver(&spans, 0.9, 3.0), None);
-        assert_eq!(after_a_sliver(&spans, 0.795, 1.1), None);
+        // With nothing after it in the range.
+        assert_eq!(after_a_sliver(&spans, 0.795, 1.1), Some(None));
     }
 
     #[test]

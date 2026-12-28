@@ -200,6 +200,102 @@ for rate in 64k 192k; do
   done
 done
 
+# --- MP3 decoded: the first frames of a range, from their own bytes -------
+# A VBR track, whose small frames point back over many, and a slow one.
+for enc in "-q:a 4" "-b:a 32k"; do
+  src="$OUT/mp3-afresh.mkv"
+  # shellcheck disable=SC2086
+  ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=s=160x120:r=25:d=20 \
+    -f lavfi -i "aevalsrc='0.35*sin(2*PI*(300+40*t)*t)+(0.1+0.4*gt(mod(t,1.3),0.8))*(random(0)-0.5)':d=20:s=48000" \
+    -c:v libx264 -preset ultrafast -g 12 -c:a libmp3lame -ac 2 $enc "$src" \
+    || { bad "mp3 $enc fixture" "ffmpeg"; continue; }
+  "$BIN" "$src" --keep 1.013-3.3 --keep 4.21-6.44 --keep 6.6-8.81 --keep 11.1-13.35 \
+    --keep 15.03-17.3 --sound-only -o "$OUT/mp3-afresh.wav" >"$OUT/mp3-afresh.log" 2>&1 \
+    || bad "mp3 $enc to .wav ran" "$(tail -2 "$OUT/mp3-afresh.log")"
+  res=$(python3 tests/mp3_afresh.py "$src" "$OUT/mp3-afresh.wav" 5)
+  if [[ "$res" == OK* ]]; then
+    ok "mp3 $enc decoded: every range opens on its own sound" "${res#OK|}"
+  else
+    bad "mp3 $enc decoded: every range opens on its own sound" "${res#BAD|}"
+  fi
+done
+
+# --- MP3 that stops before the pictures: its last frame in its own place --
+# A frame is kept back for the next one's bytes, and with no next one it was
+# written at the end of the file, 28 s behind the pictures beside it.
+src="$OUT/mp3-stops.mkv"
+# The two encoded apart: in one go ffmpeg stores the encoder's last four frames
+# as late as that itself.
+ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=s=160x120:r=25:d=60 \
+  -c:v libx264 -preset ultrafast -g 12 "$OUT/mp3-stops-v.mkv" &&
+  ffmpeg -nostdin -y -v error -f lavfi -i "sine=r=48000:d=20" \
+    -c:a libmp3lame -ac 2 "$OUT/mp3-stops-a.mkv" &&
+  ffmpeg -nostdin -y -v error -i "$OUT/mp3-stops-v.mkv" -i "$OUT/mp3-stops-a.mkv" \
+    -map 0:v -map 1:a -c copy "$src" || bad "mp3 that stops fixture" "ffmpeg"
+for ext in mkv mp4 avi; do
+  "$BIN" "$src" --keep 5.2-15.1 --keep 17.3-58 -o "$OUT/mp3-stops-cut.$ext" >"$OUT/mp3-stops.log" 2>&1 \
+    || bad "mp3 that stops to .$ext ran" "$(tail -2 "$OUT/mp3-stops.log")"
+  late=$(ffprobe -v error -show_entries packet=stream_index,dts_time,pos -of csv=p=0 "$OUT/mp3-stops-cut.$ext" | python3 -c '
+import sys
+r = [l.strip().split(",")[:3] for l in sys.stdin]
+r = sorted((int(p), int(i), float(t)) for i, t, p in r if t != "N/A" and p not in ("N/A", ""))
+seen, late, sounds = -1.0, 0.0, 0
+for _, i, t in r:
+    if i == 0:
+        seen = max(seen, t)
+    else:
+        sounds += 1
+        late = max(late, seen - t)
+print(round(late, 2) if sounds > 100 else "none")')
+  if [ "$late" != none ] && python3 -c "import sys; sys.exit(not float(sys.argv[1]) < 2)" "${late:-99}"; then
+    ok "mp3 that stops, .$ext: stored beside its pictures" "$late s behind at the most"
+  else
+    bad "mp3 that stops, .$ext: stored beside its pictures" "$late s behind"
+  fi
+done
+
+# --- Opus decoded: a quiet range after a loud one opens quiet -------------
+# An Opus frame is coded as what changed since the one before it. Copied after
+# a cut it follows the end of the range before instead: loud there, quiet here,
+# and the first of the quiet range came out many times too loud. Half a second
+# of noise and tone, one of a steady quiet tone, over and over; every range ends
+# in the one and opens in the other.
+for enc in "-ac 2 -b:a 96k" "-ac 1 -b:a 24k -application voip" "-ac 2 -b:a 96k -frame_duration 10" \
+           "-ac 2 -b:a 96k -frame_duration 60"; do
+  src="$OUT/opus-afresh.mkv"
+  # shellcheck disable=SC2086
+  ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=s=160x120:r=25:d=32 -f lavfi -i \
+    "aevalsrc='if(lt(mod(t,1.5),0.5),0.45*sin(2*PI*900*t)+0.35*sin(2*PI*5300*t)+0.3*(random(0)-0.5),0.02*sin(2*PI*700*t)+0.01*sin(2*PI*6100*t))':d=32:s=48000" \
+    -c:v libx264 -preset ultrafast -g 12 -c:a libopus $enc "$src" \
+    || { bad "opus $enc fixture" "ffmpeg"; continue; }
+  keeps=()
+  for k in $(seq 0 9); do
+    # From 0.8-ish into one period to 0.3 into the one after.
+    keeps+=(--keep "$(awk -v k="$k" 'BEGIN { a = k * 3 + 0.8 + k * 0.04; printf "%.3f-%.3f", a, k * 3 + 1.8 }')")
+  done
+  "$BIN" "$src" "${keeps[@]}" --sound-only -o "$OUT/opus-afresh.mka" >"$OUT/opus-afresh.log" 2>&1 \
+    || bad "opus $enc ran" "$(tail -2 "$OUT/opus-afresh.log")"
+  res=$(ffmpeg -nostdin -v error -i "$OUT/opus-afresh.mka" -ac 1 -ar 48000 -f s16le - | python3 -c '
+import array, sys
+y = array.array("h", sys.stdin.buffer.read())
+def rms(a): return (sum(v * v for v in y[a:a + 240]) / 240) ** 0.5
+at, seams = 0.0, []
+for k in range(9):
+    at += 1.0 - k * 0.04
+    s = int(at * 48000)
+    # What is left of the loud end is over a frame past the seam at the most.
+    quiet = sorted(rms(s + n) for n in range(9600, 14400, 240))[10]
+    seams.append(max(rms(s + n) for n in range(int(sys.argv[1]), 7200, 240)) / max(quiet, 1))
+worst = max(seams)
+print(("OK" if len(y) > 300000 and worst < 2 else "BAD") + "|%.1f times its level at the worst of 9 seams" % worst)' \
+    "$(case "$enc" in *60*) echo 4800;; *) echo 1200;; esac)")
+  if [[ "$res" == OK* ]]; then
+    ok "opus ${enc#-ac } after a loud end opens quiet" "${res#OK|}"
+  else
+    bad "opus ${enc#-ac } after a loud end opens quiet" "${res#BAD|}"
+  fi
+done
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

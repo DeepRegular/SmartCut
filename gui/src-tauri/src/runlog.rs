@@ -14,6 +14,7 @@
 //! headed and, once there are too many, cleared away.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::Manager;
 
@@ -54,9 +55,19 @@ fn prune(dir: &Path, open: &Path) {
 /// time somebody will look for the file by -- and becomes its name. `head`
 /// is what the window wants said first; what this program is and what it is
 /// running on is said above it here, since that is the same for every run.
-#[tauri::command(async)]
-pub fn run_log_open(app: tauri::AppHandle, stamp: String, head: Vec<String>) -> Result<String, String> {
-    let dir = dir(&app)?;
+#[tauri::command]
+pub async fn run_log_open(app: tauri::AppHandle, stamp: String, head: Vec<String>) -> Result<String, String> {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::off_thread(move || open_now(&app, &stamp, head, turn)).await
+}
+
+/// Moved on by every opening and by every close. The window goes on without a
+/// log whose folder does not answer (`openRunLog`), and one opened after that
+/// is not the log of whatever is running by then.
+static TURN: AtomicU64 = AtomicU64::new(0);
+
+fn open_now(app: &tauri::AppHandle, stamp: &str, head: Vec<String>, turn: u64) -> Result<String, String> {
+    let dir = dir(app)?;
     let stem: String = stamp
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -83,10 +94,19 @@ pub fn run_log_open(app: tauri::AppHandle, stamp: String, head: Vec<String>) -> 
             _ => break,
         }
     }
+    if TURN.load(Ordering::SeqCst) != turn {
+        let _ = std::fs::remove_file(&at);
+        return Err("given up for a later one".to_string());
+    }
     smartcut_core::log::open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
     // Once the new one is there, so that it is one of the hundred rather than
     // the hundred and first.
     prune(&dir, &at);
+    // Given up on in that, which reads the whole folder: closed since, and the
+    // lines below are not for the log of the run after it.
+    if TURN.load(Ordering::SeqCst) != turn {
+        return Err("given up for a later one".to_string());
+    }
     let libav = smartcut_core::libav();
     smartcut_core::log::write_only(&format!(
         "SmartCut {}  ({} {}; libavformat {}, libavcodec {}, libavutil {})",
@@ -114,6 +134,7 @@ pub fn run_log_line(lines: Vec<String>) {
 /// The run is over.
 #[tauri::command]
 pub fn run_log_close() {
+    TURN.fetch_add(1, Ordering::SeqCst);
     smartcut_core::log::close();
 }
 

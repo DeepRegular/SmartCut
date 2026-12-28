@@ -2088,7 +2088,9 @@ fn run() -> Result<()> {
     // longer chosen: `Unfit::Pictures` either way), as one of a joined
     // recording is below (`remade_joined`): up to 0.9.9 it was read and
     // never written, so a folder this user may not write in did not end the
-    // run over it.
+    // run over it. So is one of an earlier version whose pictures are placed
+    // or judged by another rule now (`Unfit::Older`), which that version read
+    // and cut from.
     let mut remade_pictures = false;
     let from_held = match held.as_ref().filter(|_| !as_proxy) {
         Some(ix) => match smartcut_core::scan_with(&input, ix) {
@@ -2102,7 +2104,9 @@ fn run() -> Result<()> {
                     );
                     None
                 }
-                Some(unfit @ smartcut_core::seek_index::Unfit::Pictures) => {
+                Some(
+                    unfit @ (smartcut_core::seek_index::Unfit::Pictures | smartcut_core::seek_index::Unfit::Older),
+                ) => {
                     smartcut_core::say!("note: {unfit}; it is made again");
                     remade_pictures = true;
                     None
@@ -2110,7 +2114,6 @@ fn run() -> Result<()> {
                 Some(
                     unfit @ (smartcut_core::seek_index::Unfit::Empty
                     | smartcut_core::seek_index::Unfit::Length
-                    | smartcut_core::seek_index::Unfit::Older
                     | smartcut_core::seek_index::Unfit::Clock),
                 ) => {
                     smartcut_core::say!("note: {unfit}; it is made again");
@@ -2248,7 +2251,12 @@ fn run() -> Result<()> {
         // said so twice, the second time as a thumbnail track not given to an
         // index that had never been written.
         if src.read_whole {
-            match smartcut_core::SeekIndex::of(&src, None).save(p) {
+            // Nor over one made read-only, as below (`track_due`).
+            let ours = match remade_pictures {
+                true => std::fs::OpenOptions::new().write(true).open(p).map(drop).map_err(anyhow::Error::from),
+                false => Ok(()),
+            };
+            match ours.and_then(|()| smartcut_core::SeekIndex::of(&src, None).save(p)) {
                 Err(e) if remade_joined || remade_pictures => {
                     smartcut_core::say!("note: {} was not made again: {e:#}", p.display());
                     not_made = true;
@@ -3528,13 +3536,27 @@ fn run() -> Result<()> {
                 bail!("{out} is the --transition-image; writing there would destroy it");
             }
         }
-        // The joined recordings' numbers and subpictures are read once they
-        // are open, which `--analyze` does not do. And only where the run
-        // would go on to write: with neither `-o` nor `--bdav` it stops at
-        // "nothing written" before asking, and ends well.
+        // The joined recordings' subpictures are read once they are open,
+        // which `--analyze` does not do. And only where the run would go on
+        // to write: with neither `-o` nor `--bdav` it stops at "nothing
+        // written" before asking, and ends well.
         let writes = output.is_some() || bdav.is_some();
-        if writes && master == 0 {
-            drop_streams_named(&src, &drop_streams)?;
+        // The recording the output is shaped like. One that is joined on is
+        // opened for what its container says and not walked: which streams it
+        // has and what they are coded as is all that is asked of it here.
+        let led = match joined.get(master.wrapping_sub(1)) {
+            Some(path) if writes => {
+                let at = smartcut_core::netpath::resolve(path)?.to_string_lossy().into_owned();
+                Some(smartcut_core::outline(&at)?.into_source())
+            }
+            _ => None,
+        };
+        let shaped_like = led.as_ref().unwrap_or(&src);
+        if writes {
+            if bdav.is_some() && master > 0 {
+                disc_can_hold(shaped_like, audio_codec, &drop_streams)?;
+            }
+            drop_streams_named(shaped_like, &drop_streams)?;
         }
         if writes && joined.is_empty() {
             drop_subpictures_named(&src, &[], &drop_subpictures)?;
@@ -3569,7 +3591,10 @@ fn run() -> Result<()> {
             }
             // And what the container has no room for, or would play at the
             // wrong times: `--analyze -o x.avi` of FLAC sound ended well.
-            if !sound_only && bdav.is_none() && master == 0 {
+            if !sound_only && bdav.is_none() {
+                if master > 0 {
+                    container_takes(out, &shaped_like.video.codec)?;
+                }
                 let written = Written {
                     codec: audio_codec,
                     mode: audio_mode,
@@ -3578,7 +3603,7 @@ fn run() -> Result<()> {
                     sample_rate: audio_sample_rate,
                     joined: !joined.is_empty(),
                 };
-                refused_by_container(out, &src, &drop_streams, &written)?;
+                refused_by_container(out, shaped_like, &drop_streams, &written)?;
             }
         }
         return Ok(());
@@ -5049,7 +5074,8 @@ fn refused_by_container(
     let family = carry::family(out);
     // What an .avi has a tag for and would time wrongly, asked as the cut
     // asks it: of what the recording states about the track, where its own
-    // frames go in.
+    // frames go in -- which with a recording joined on they may not: FLAC
+    // written afresh for one was refused here and cut well.
     let opened = (family == "avi").then(|| smartcut_core::input::demux(&src.input.url).ok()).flatten();
     let afresh = |a: &smartcut_core::AudioInfo, codec: &str| {
         want.mode == smartcut_core::AudioMode::Reencode
@@ -5061,7 +5087,7 @@ fn refused_by_container(
         let channels = want.channels.unwrap_or(a.channels);
         let own = opened
             .as_ref()
-            .filter(|_| !afresh(a, codec))
+            .filter(|_| !want.joined && !afresh(a, codec))
             .and_then(|i| i.stream(a.stream_index))
             .map(|s| s.parameters());
         family == "avi" && carry::avi_mistimes(codec, channels, own.as_ref())

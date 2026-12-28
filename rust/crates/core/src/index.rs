@@ -396,11 +396,12 @@ pub fn walk(
             reference,
             pos: p.position() as i64,
             unreferenced: None,
+            hidden: crate::hidden_by_edit(&p),
         };
         // Nor one an edit list hides, which would stand among the shown ones
         // of the edit beside it. Those ahead of the recording's start are
         // counted as they always were, being where nothing else is.
-        let unseen = crate::hidden_by_edit(&p);
+        let unseen = view.hidden;
         if unseen {
             run = true;
             run_key |= view.key;
@@ -514,11 +515,14 @@ pub fn walk(
     // screen, and a picture is on screen until the next one shown replaces
     // it.
     shown.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let fd = video.frame_duration();
+    let paced = closed_up(&shown, &edits);
+    let paced = if in_fields { without_lone_fields(&paced, fd).into() } else { paced };
     Ok(Index {
         points: points_from(&packets, &codec),
         leading_known: true,
         pulldown: Some(pulldown),
-        variable: Some(varies(&closed_up(&shown, &edits), video.frame_duration())),
+        variable: Some(varies(&paced, fd)),
         // **Not where the pictures came as fields.** A field-coded
         // recording's pictures are read off the pairs above, and one field
         // lost to damage (a recorder's 1080i with a dropout) leaves its
@@ -1111,6 +1115,21 @@ fn closed_up<'a>(shown: &'a [f64], edits: &[f64]) -> std::borrow::Cow<'a, [f64]>
         out.push(w[1] - off);
     }
     out.into()
+}
+
+/// `shown`, in order, of a recording coded in fields, without the pictures
+/// that come half a frame after the one before for a field that was lost.
+///
+/// Where reception loses the first field of a B picture, its second is half a
+/// frame from the next picture and reads as that one's pair ([`FieldPairs`]),
+/// up to the next reference: one gap of half a frame. A handful of those, in a
+/// recorder's 1080i of any length, and [`varies`] said its pictures vary.
+/// **Only a gap that stands alone**: pictures that really come twice as fast
+/// (a recording of 720p joined on) come so one after another.
+fn without_lone_fields(shown: &[f64], fd: f64) -> Vec<f64> {
+    let short = |i: usize| i > 0 && shown.get(i).is_some_and(|t| t - shown[i - 1] < 0.75 * fd);
+    let lone = |i: usize| short(i) && !short(i - 1) && !short(i + 1);
+    (0..shown.len()).filter(|&i| !lone(i)).map(|i| shown[i]).collect()
 }
 
 /// How few gaps have to be the wrong size before a stream counts as one
@@ -2226,6 +2245,8 @@ struct PacketView {
     /// [`crate::leadrefs`] followed the stream. `None` where that was not
     /// asked or could not be answered.
     unreferenced: Option<bool>,
+    /// Whether an MP4's edit list has it decoded and not shown.
+    hidden: bool,
 }
 
 /// The access point rooted at `i`, from the packets that follow it.
@@ -2278,6 +2299,43 @@ fn points_from(packets: &[PacketView], codec: &str) -> Vec<AccessPoint> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     points
+}
+
+/// Which of the packets of `window` is the key picture an index put at `time`
+/// and at byte `pos`, by the byte.
+///
+/// **An MP4 of two edits can hand one key picture over twice**, shown in the
+/// one and hidden in the other, at one byte. The first of them was taken: an
+/// entry point at 2.002 s moved to the hidden copy's 0.759, the copy ended
+/// there, and a picture was written twice. So never one that is hidden, whose
+/// entry points are taken away before ([`crate::EditKeys::take_hidden`]), and
+/// of several the one nearest to `time`; but one alone however far off, since
+/// behind a long hold the table's time is out by the hold. Two within a frame
+/// are the fields of one picture, and the first is meant.
+fn at_its_byte(window: &[PacketView], pos: i64, time: f64, fd: f64) -> Option<usize> {
+    let off = |i: usize| (window[i].pts - time).abs();
+    (0..window.len())
+        .filter(|&i| pos >= 0 && window[i].key && window[i].pos == pos && !window[i].hidden)
+        .reduce(|best, i| if off(i) + fd < off(best) { i } else { best })
+}
+
+/// The key picture of `window` shown nearest to `time`, where `i` is the one
+/// found and is itself shown within `half` a frame of it; `i` unless another
+/// is nearer by more than a millisecond. One found by its decode time or its
+/// byte, shown further off, is the one meant and stands.
+///
+/// Half a frame of the average holds two of them in a recording of key
+/// pictures alone that mostly stands still (13 a second on the average, 30
+/// where it moves), and the first was taken: the entry point moved onto the
+/// picture before it and its own was gone from the list.
+fn nearest_key(window: &[PacketView], i: usize, time: f64, half: f64) -> usize {
+    let off = |i: usize| (window[i].pts - time).abs();
+    if off(i) >= half {
+        return i;
+    }
+    (i + 1..window.len())
+        .filter(|&k| window[k].key && window[k].hidden == window[i].hidden)
+        .fold(i, |best, k| if off(k) + 1e-3 < off(best) { k } else { best })
 }
 
 /// Measure the leading pictures of the access points a cut will actually use.
@@ -2362,8 +2420,9 @@ pub fn refine_leading(
             continue;
         }
         let at = (byte_seek && slot.pos >= 0).then_some(slot.pos);
-        let window = window_at(&mut ictx, video, start_time, slot.time, at)?;
-        let half = video.frame_duration() / 2.0;
+        let mut window = window_at(&mut ictx, video, start_time, slot.time, at)?;
+        let fd = video.frame_duration();
+        let half = fd / 2.0;
         // Match on either clock: a walk reports presentation time, a
         // container's seek table reports decode time.
         //
@@ -2378,16 +2437,32 @@ pub fn refine_leading(
         // picture all the same, and an MP4 hands each packet over at the byte
         // its table names. Only where the clocks found nothing, so a point
         // they do find is read as it always was.
-        let hit = window
-            .iter()
-            .position(|p| {
-                p.key && ((p.pts - slot.time).abs() < half || (p.dts - slot.time).abs() < half)
-            })
-            .or_else(|| {
-                (slot.pos >= 0)
-                    .then(|| window.iter().position(|p| p.key && p.pos == slot.pos))
-                    .flatten()
-            });
+        let (pos, time) = (slot.pos, slot.time);
+        let find = |window: &[PacketView]| {
+            let here = |p: &PacketView| p.key && ((p.pts - time).abs() < half || (p.dts - time).abs() < half);
+            // One an edit list shows ahead of one it hides: what the next edit
+            // hides in front of itself is stamped among this one's pictures.
+            window
+                .iter()
+                .position(|p| here(p) && !p.hidden)
+                .or_else(|| window.iter().position(here))
+                .or_else(|| at_its_byte(window, pos, time, fd))
+        };
+        let mut hit = find(&window).map(|i| nearest_key(&window, i, time, half));
+        // Only its hidden copy ([`at_its_byte`]): a search of a table whose
+        // times go back at an edit can land in the edit after. From further
+        // ahead, then, until that is the front of the file.
+        if hit.is_none() && window.iter().any(|p| p.hidden && p.key && p.pos == pos) {
+            let mut read = 1.0;
+            for ahead in [4.0, 16.0, f64::INFINITY] {
+                if hit.is_some() || time <= read {
+                    break;
+                }
+                window = window_ahead(&mut ictx, video, start_time, time, ahead)?;
+                hit = find(&window).map(|i| nearest_key(&window, i, time, half));
+                read = ahead;
+            }
+        }
         if let Some(i) = hit {
             let found = point_at(&window, i, always_droppable);
             // The same floor [`crate::scan_with`] gives the walk's points: a
@@ -2980,11 +3055,22 @@ fn window_at(
             }
         }
     }
+    window_ahead(ictx, video, start_time, at, 1.0)
+}
+
+/// [`window_at`], read from a seek by time `ahead` seconds short of it.
+fn window_ahead(
+    ictx: &mut ff::format::context::Input,
+    video: &VideoInfo,
+    start_time: f64,
+    at: f64,
+    ahead: f64,
+) -> Result<Vec<PacketView>> {
     // The front of the file where that is at or before the start: a seek
     // aimed at the container's own start lands past the first entry picture
     // on a transport stream, and the first point was then never found.
-    let target = if at - 1.0 > 0.0 {
-        (((at - 1.0) + start_time) * ff::ffi::AV_TIME_BASE as f64) as i64
+    let target = if at - ahead > 0.0 {
+        (((at - ahead) + start_time) * ff::ffi::AV_TIME_BASE as f64) as i64
     } else {
         crate::input::head_seek(ictx)
     };
@@ -3073,6 +3159,7 @@ fn window_from(
             reference,
             pos: p.position() as i64,
             unreferenced: None,
+            hidden: crate::hidden_by_edit(&p),
         });
         // Stop at the *next* access point: everything between it and the
         // target is what the target's leading pictures could be. Matching on
@@ -3294,6 +3381,96 @@ mod tests {
         }
     }
 
+    /// A key picture two edits share is met at its byte where it is shown.
+    #[test]
+    fn a_key_two_edits_share_is_the_one_shown() {
+        let fd = 1.0 / 30.0;
+        let at = |pts: f64, pos: i64, hidden: bool| PacketView {
+            pts,
+            dts: pts - 2.0 * fd,
+            dts_stated: true,
+            key: true,
+            reference: true,
+            pos,
+            unreferenced: None,
+            hidden,
+        };
+        // Hidden in the second edit, ahead of or behind the copy shown.
+        let twice = [at(0.759, 700, true), at(0.0, 48, false), at(2.002, 700, false), at(2.761, 900, false)];
+        for time in [2.002, 2.05, 0.8, 12.0] {
+            assert_eq!(at_its_byte(&twice, 700, time, fd), Some(2), "{time}");
+        }
+        // Shown in both: the nearer.
+        let both = [at(0.759, 700, false), at(2.002, 700, false)];
+        assert_eq!(at_its_byte(&both, 700, 0.8, fd), Some(0));
+        assert_eq!(at_its_byte(&both, 700, 1.9, fd), Some(1));
+        // One alone, however far off behind a hold; only the hidden one; two
+        // fields; none.
+        assert_eq!(at_its_byte(&both[1..], 700, 60.0, fd), Some(0));
+        assert_eq!(at_its_byte(&twice[..2], 700, 2.0, fd), None);
+        let fields = [at(1.0, 700, false), at(1.0 + fd / 2.0, 700, false)];
+        assert_eq!(at_its_byte(&fields, 700, 1.1, fd), Some(0));
+        assert_eq!(at_its_byte(&both, 1, 2.0, fd), None);
+        assert_eq!(at_its_byte(&both, -1, 2.0, fd), None);
+    }
+
+    /// Of key pictures closer together than half the average frame, the one
+    /// the index means.
+    #[test]
+    fn the_nearest_key_is_the_entry_point() {
+        let at = |pts: f64, key: bool| PacketView {
+            pts,
+            dts: pts,
+            dts_stated: true,
+            key,
+            reference: true,
+            pos: -1,
+            unreferenced: None,
+            hidden: false,
+        };
+        let close: Vec<_> = (0..4).map(|n| at(9.0 + f64::from(n) / 30.0, true)).collect();
+        for (n, p) in close.iter().enumerate() {
+            assert_eq!(nearest_key(&close, 0, p.pts, 1.0 / 26.0 + 0.1), n);
+        }
+        // Not another a clock's rounding nearer, nor one that is no key; and
+        // one found by its byte or its decode time stands.
+        let even = [at(1.0, true), at(1.0005, true), at(1.02, false), at(1.04, true)];
+        assert_eq!(nearest_key(&even, 0, 1.0005, 0.02), 0);
+        assert_eq!(nearest_key(&even, 0, 1.019, 0.02), 0);
+        assert_eq!(nearest_key(&even, 0, 1.04, 0.02), 0);
+    }
+
+    /// Lost fields do not make a recorder's 1080i one whose pictures vary;
+    /// pictures that come twice as fast for a while do, fields or none.
+    #[test]
+    fn lost_fields_are_not_a_varying_rate() {
+        let fd = 1001.0 / 30000.0;
+        let (mut pairs, mut shown) = (FieldPairs::default(), Vec::new());
+        // P, B, B; the first field of the first B lost in every tenth group.
+        for g in 0..200 {
+            for (k, n) in [2.0, 0.0, 1.0].into_iter().enumerate() {
+                for half in [0.0, 0.5] {
+                    if g % 10 == 3 && k == 1 && half == 0.0 {
+                        continue;
+                    }
+                    let t = (f64::from(g) * 3.0 + n + half) * fd;
+                    // In ticks of 90 kHz, 1502 and 1501 in turn, as a recorder has them.
+                    let t = (t * 90_000.0 - 1e-6).ceil() / 90_000.0;
+                    let (second, was_first) = pairs.step(true, Some(t), fd);
+                    shown.extend(was_first);
+                    shown.extend((!second).then_some(t));
+                }
+            }
+        }
+        shown.sort_by(f64::total_cmp);
+        assert!(varies(&shown, fd));
+        assert!(!varies(&without_lone_fields(&shown, fd), fd));
+        let from = shown.len() as f64 * fd + 1.0;
+        shown.extend((0..20).map(|n| from + f64::from(n) * fd * 0.4999));
+        assert!(varies(&without_lone_fields(&shown, fd), fd));
+        assert!(without_lone_fields(&[], fd).is_empty());
+    }
+
     /// An IBBP stream at 30 fps in decode order (I/P shown three frames on,
     /// B pictures in their places), `n` pictures long.
     fn ibbp(n: usize) -> Vec<PacketView> {
@@ -3310,6 +3487,7 @@ mod tests {
                     reference: ip,
                     pos: i as i64,
                     unreferenced: None,
+                    hidden: false,
                 }
             })
             .collect()
@@ -3487,6 +3665,7 @@ mod tests {
                     reference: true,
                     pos: i as i64,
                     unreferenced: None,
+                    hidden: false,
                 })
                 .collect()
         };
@@ -3557,6 +3736,7 @@ mod tests {
                 reference: true,
                 pos: i as i64,
                 unreferenced: None,
+                hidden: false,
             })
             .collect();
         assert!(strays(&packets, 1.0 / 30.0).is_empty());
@@ -3579,6 +3759,7 @@ mod tests {
             reference: true,
             pos: i as i64,
             unreferenced: None,
+            hidden: false,
         };
         let first: Vec<f64> = (0..600).filter(|n| n % 3 != 1).map(|n| 1.4 + n as f64 * f).collect();
         for hold in [6.0, 8.0, 15.0, 40.0, 59.0] {
@@ -3642,6 +3823,7 @@ mod tests {
                 reference: true,
                 pos: i as i64,
                 unreferenced: None,
+                hidden: false,
             })
             .collect();
         assert!(strays(&slides, 0.5).is_empty());

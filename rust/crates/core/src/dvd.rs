@@ -176,7 +176,8 @@ pub fn read(at: &Path) -> Result<Disc> {
     for (t, part) in titles.into_iter().zip(pieces_named(&pieces)) {
         let sectors = t.last_sector + 1 - t.first_sector;
         let path = vol.stream(t.vts, t.first_sector, t.last_sector);
-        let label_row = format!("{label} {}{part}", t.number);
+        let which = format!(" {}{part}", t.number);
+        let label_row = format!("{label}{which}");
         entries.push(Entry {
             path,
             // A DVD has no clip numbers; the title set is the nearest thing
@@ -191,7 +192,7 @@ pub fn read(at: &Path) -> Result<Disc> {
             // A DVD title plays the cells it names, which is what is opened.
             plays: Vec::new(),
             home: home.clone(),
-            stem: crate::disc::filename(&label_row),
+            stem: crate::disc::row_filename(&label, &which),
             label: label_row,
             bytes: sectors * SECTOR,
             // A DVD's index has nowhere to write any of this: the format

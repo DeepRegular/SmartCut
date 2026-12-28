@@ -2485,9 +2485,114 @@ fn open_with(
         // One so short that every packet of it was hidden is no recording
         // to libavformat at all.
         Err(e) if e != ff::Error::Exit && opens_on_a_stamp(&name) => {}
-        opened => return Ok(Demux::plain(opened?)),
+        opened => {
+            let mut ictx = opened?;
+            mpeg_layers(&mut ictx);
+            return Ok(Demux::plain(ictx));
+        }
     }
     Ok(Demux::plain(input_past_the_stamp(&name, again)?))
+}
+
+/// How many of a track's frames [`mpeg_layers`] looks at, and the fewest it
+/// answers on.
+const LAYERS_ASKED: i32 = 16;
+const LAYERS_ENOUGH: usize = 4;
+
+/// Name MPEG sound in an MP4 or a QuickTime file by the layer it is in.
+///
+/// An MP4 has one object type for all three layers, and libavformat calls it
+/// MP3 whichever it holds. MP2 -- a DVB recording copied into an `.mp4`, or
+/// this program's own cut of one -- was taken for MP3: the cut put Layer III
+/// frames at the seams of the Layer II track, 12-24 ms of wrong sound at
+/// each, and `--sound-only` refused to write it to an `.mp2`.
+///
+/// Told by the frames themselves, at the places the sample table gives, and
+/// only where they agree: see [`layer_agreed`].
+fn mpeg_layers(ictx: &mut ff::format::context::Input) {
+    use ff::ffi::AVCodecID as I;
+    if !ictx.format().name().split(',').any(|n| n == "mov") {
+        return;
+    }
+    // SAFETY: the context is open and nothing else holds it; its entries are
+    // read by an index below their count, and the read position is put back.
+    unsafe {
+        let ctx = ictx.as_mut_ptr();
+        let pb = (*ctx).pb;
+        if pb.is_null() {
+            return;
+        }
+        for i in 0..(*ctx).nb_streams as usize {
+            let st = *(*ctx).streams.add(i);
+            if st.is_null() || (*st).codecpar.is_null() || (*(*st).codecpar).codec_id != I::AV_CODEC_ID_MP3 {
+                continue;
+            }
+            let back = ff::ffi::avio_seek(pb, 0, 1);
+            let n = ff::ffi::avformat_index_get_entries_count(st).min(LAYERS_ASKED);
+            let mut heads = Vec::new();
+            for k in 0..n {
+                let e = ff::ffi::avformat_index_get_entry(st, k);
+                if e.is_null() || ff::ffi::avio_seek(pb, (*e).pos, 0) < 0 {
+                    continue;
+                }
+                let mut head = [0u8; 4];
+                if ff::ffi::avio_read(pb, head.as_mut_ptr(), 4) == 4 {
+                    heads.push((head, (*e).size()));
+                }
+            }
+            if back >= 0 {
+                ff::ffi::avio_seek(pb, back, 0);
+            }
+            let par = (*st).codecpar;
+            match layer_agreed(&heads) {
+                Some(2) => (*par).codec_id = I::AV_CODEC_ID_MP2,
+                Some(1) => (*par).codec_id = I::AV_CODEC_ID_MP1,
+                _ => continue,
+            }
+            // As the open of the same track in a transport stream leaves it.
+            (*par).format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16P as i32;
+        }
+    }
+}
+
+/// The layer these frames are in, 1 to 3, by their first four bytes and
+/// their sizes: the one three in four of them state, of at least
+/// [`LAYERS_ENOUGH`]. A damaged header, or the few Layer III frames an
+/// earlier cut left at a seam, does not decide it.
+fn layer_agreed(heads: &[([u8; 4], i32)]) -> Option<u8> {
+    let layers: Vec<_> = heads.iter().filter_map(|&(h, size)| mpeg_layer(h, size)).collect();
+    (1..=3).find(|&l| {
+        let of = layers.iter().filter(|&&x| x == l).count();
+        of >= LAYERS_ENOUGH && of * 4 >= heads.len() * 3
+    })
+}
+
+/// The layer an MPEG sound frame's header states, where it is one: the sync,
+/// a version, bit rate and sampling rate there are, and a frame no longer
+/// than the `size` bytes it was stored in.
+fn mpeg_layer(h: [u8; 4], size: i32) -> Option<u8> {
+    let (version, layer) = (h[1] >> 3 & 3, 4 - (h[1] >> 1 & 3));
+    let (rate, hz) = (usize::from(h[2] >> 4), usize::from(h[2] >> 2 & 3));
+    if h[0] != 0xff || h[1] & 0xe0 != 0xe0 || version == 1 || layer == 4 || !(1..15).contains(&rate) || hz == 3 {
+        return None;
+    }
+    let mpeg1 = version == 3;
+    #[rustfmt::skip]
+    let kbps: [i32; 14] = match (mpeg1, layer) {
+        (true, 1) => [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        (true, 2) => [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        (true, _) => [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+        (false, 1) => [32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        (false, _) => [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    };
+    let hz = [44_100, 48_000, 32_000][hz] >> (3 - i32::from(version)).min(2);
+    let bits = kbps[rate - 1] * 1000;
+    let long = match layer {
+        1 => 12 * bits / hz * 4,
+        3 if !mpeg1 => 72 * bits / hz,
+        _ => 144 * bits / hz,
+    };
+    (long <= size).then_some(layer)
 }
 
 /// What [`Input::cache_salt`] ends with for a recording that opens on a stamp
@@ -4338,6 +4443,39 @@ mod tests {
         assert!(!opens_hidden(&stamped));
         stamped[2] = 0x47;
         assert!(opens_hidden(&stamped));
+    }
+
+    /// MPEG sound in an MP4 is named by its frames, not by one of them.
+    #[test]
+    fn mpeg_sound_is_named_by_the_layer_most_frames_state() {
+        // 48 kHz: MP2 at 192 kb/s, MP3 at 128 kb/s, MP1 at 384 kb/s; 24 kHz.
+        let (two, three, one) = (([0xff, 0xfd, 0xa4, 0], 576), ([0xff, 0xfb, 0x94, 0], 384), ([0xff, 0xff, 0xc4, 0], 384));
+        assert_eq!(mpeg_layer(two.0, two.1), Some(2));
+        assert_eq!(mpeg_layer(three.0, three.1), Some(3));
+        assert_eq!(mpeg_layer(one.0, one.1), Some(1));
+        assert_eq!(mpeg_layer([0xff, 0xf5, 0x84, 0], 384), Some(2));
+        assert_eq!(mpeg_layer([0xff, 0xf3, 0x84, 0], 192), Some(3));
+        // Longer than its sample, AAC in ADTS, no rate, nothing at all.
+        for (h, size) in [(two.0, 575), ([0xff, 0xf1, 0x4c, 0x80], 400), ([0xff, 0xfd, 0xf4, 0], 9999), ([0; 4], 400)] {
+            assert_eq!(mpeg_layer(h, size), None, "{h:?}");
+        }
+        assert_eq!(layer_agreed(&[two; 16]), Some(2));
+        assert_eq!(layer_agreed(&[one; 4]), Some(1));
+        assert_eq!(layer_agreed(&[two; 3]), None);
+        // A damaged header makes no MP3 an MP2, nor three of them.
+        let mut frames = vec![three; 16];
+        frames[0] = two;
+        assert_eq!(layer_agreed(&frames), Some(3));
+        frames[1] = two;
+        frames[2] = two;
+        assert_eq!(layer_agreed(&frames), Some(3));
+        // An earlier cut's Layer III frames at the head of an MP2 track.
+        let mut frames = vec![two; 16];
+        frames[..3].fill(three);
+        assert_eq!(layer_agreed(&frames), Some(2));
+        frames[..5].fill(([0; 4], 576));
+        assert_eq!(layer_agreed(&frames), None);
+        assert_eq!(layer_agreed(&[]), None);
     }
 
     /// A named pipe is refused, not opened: opening one waits for a writer.
