@@ -10,7 +10,7 @@ JAMMY=/path/to/root gui/jammy/build.sh    # AppImage と tar.gz
 # -> <root>/build/smartcut/gui/src-tauri/target/release/bundle/appimage/
 ```
 
-成果物は 180.1 MB で、共有ライブラリ 633 個を同梱している。WebKitGTK 4.1 も、
+成果物は 180.2 MB で、共有ライブラリ 633 個を同梱している。WebKitGTK 4.1 も、
 `libavcodec` / `libavformat` / `libavutil` / `libavfilter` / `libswscale` /
 `libswresample` も入っているので、**動かす側に ffmpeg を入れる必要はない**。
 ライブラリは linuxdeploy が `ldd` を辿って集める。
@@ -149,8 +149,8 @@ cargo のクレート名は `gui` なので、放っておくと Tauri はその
 
 | 成果物 | サイズ | FFmpeg | 必要条件 |
 |---|---|---|---|
-| `SmartCut-0.9.24-linux-x86_64.tar.gz` | 196.6 MB | 同梱 | glibc 2.35 以上。FUSE 不要 |
-| `smartcut_0.9.24_amd64.deb` | 32.4 MB | 同梱（`/usr/lib/smartcut`） | Ubuntu 22.04 以降、Debian 13 以降 |
+| `SmartCut-0.9.24-linux-x86_64.tar.gz` | 196.8 MB | 同梱 | glibc 2.35 以上。FUSE 不要 |
+| `smartcut_0.9.24_amd64.deb` | 32.5 MB | 同梱（`/usr/lib/smartcut`） | Ubuntu 22.04 以降、Debian 13 以降 |
 
 tar.gz の中身は、AppImage と同じ AppDir を展開したものである。linuxdeploy が
 `ldd` を辿って集めた 633 個のライブラリがそのまま `app/` にある。`./smartcut` は
@@ -382,8 +382,8 @@ Linux の開発 VM から `x86_64-pc-windows-msvc` へクロスビルドして�
 
 | 成果物 | サイズ | 内容 |
 |---|---|---|
-| NSIS インストーラ | 58.5 MB | インストール後 188.4 MB（GUI の exe、CLI の exe、FFmpeg の DLL 8 個） |
-| ポータブル zip | 73.3 MB | 同じ一式。GUI は `smartcut.exe`、コマンドライン版は `smartcut-cli.exe` を実行する |
+| NSIS インストーラ | 58.6 MB | インストール後 189.0 MB（GUI の exe、CLI の exe、FFmpeg の DLL 8 個） |
+| ポータブル zip | 73.4 MB | 同じ一式。GUI は `smartcut.exe`、コマンドライン版は `smartcut-cli.exe` を実行する |
 
 **コマンドライン版は、Linux のパッケージと同じ `smartcut-cli` という名前で
 入れている。** cargo が作る CLI のバイナリ名は `smartcut` で、Windows では GUI と
