@@ -1299,7 +1299,7 @@ project keeps is the settings a preset put in force, not the preset.
 
 | Mode | What happens |
 |---|---|
-| **Smart rendering** (default) | Rebuilds only the few frames a boundary falls inside, so nothing from the far side of a cut is heard. **Cut in silence and the result is byte-identical to a copy** (in MP3, the data the first frame after the seam needs is added to the unused end of the frame before it) |
+| **Smart rendering** (default) | Rebuilds only the few frames a boundary falls inside, so nothing from the far side of a cut is heard. **Cut in silence and the result is byte-identical to a copy** (in MP3, the data the first frame after the seam needs is added to the unused end of the frame before it; in Opus, the first one or two frames after it are rebuilt) |
 | **Copy through** | Lossless to the byte, but a little of the cut-away side survives at the join. MP3 can drop out for about 0.1 seconds there, or play a short noise |
 | **Re-encode everything** | Cuts to sample precision, at the price of rebuilding the whole track |
 

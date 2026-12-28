@@ -117,6 +117,9 @@ where there is one. The release notes link here rather than listing these.
   such as ffplay. The fault is in FFmpeg 7.1's Theora decoder; the file is
   written right, and players built on GStreamer, or ffmpeg with `-threads 1`,
   show it correctly.
+- In a broadcast recording whose very first sound frame carries a time far too early,
+  the editor shows an empty stretch at the head and the recording reads too long (12
+  and 131 seconds in the two seen). Cuts made in the editor come out right.
 
 ## The GUI and previews
 
@@ -171,6 +174,9 @@ where there is one. The release notes link here rather than listing these.
 
 - A disc holding only programmes listed as an un-numbered
   block「series」 is named after the block, not the series.
+- Two recordings on one disc with the same programme name share their `.trim.avs`,
+  `.keyframe` and other side files, so cuts saved for the first are loaded when the
+  second is first opened. Check the second one's cuts before exporting.
 
 ## Formats that cannot be cut
 

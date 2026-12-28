@@ -12,7 +12,7 @@ broadcast's two tracks are handled.
 | Mode | Boundary error | Left over at a seam | Frames re-encoded |
 |---|---|---|---|
 | `copy` | ±half a frame (10.7 ms for AAC at 48 kHz), no accumulation | up to 21.3 ms of the audio that was cut away | none |
-| `smart` (default) | as above | nothing (it is silence) | at most 2 per boundary, none when the seam is in silence |
+| `smart` (default) | as above | nothing (it is silence) | at most 2 per boundary, none when the seam is in silence (Opus: the first one or two of every range) |
 | `reencode` | **−0.02 ms** — one sample is 0.021 ms, so effectively zero | nothing | all of them |
 
 **The default is `smart`.** On an ordinary cut — a commercial break taken out in the
@@ -153,6 +153,9 @@ the range peak above −60 dBFS. On real material, a cut that takes out one comm
 block — all four boundaries inside the silence — re-encodes **no frames at all, and the
 output is byte-identical to `copy`**. The re-encode only engages where a cut lands in
 the middle of sound.
+
+Opus is the exception. Its decoder predicts from the frame before, so the first one or
+two frames of a range are rebuilt even in silence, except in most speech-coded Opus.
 
 ### Where the design came from
 
